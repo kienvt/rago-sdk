@@ -1,0 +1,595 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures::stream::StreamExt;
+use rago_agent::Agent;
+use rago_core::{
+    AuditRecord, Member, RagoError, RunContext, RunEvent, RunInput, Storage, TokenUsage,
+};
+use tokio::sync::{Mutex, RwLock, mpsc};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::coalescer::{DeltaCoalescer, DeltaCoalescerConfig};
+use crate::error::GatewayError;
+use crate::guard::{GatewayPolicy, IdempotencyCache, RateLimiter};
+use crate::plugin::{
+    ApprovalPrompt, ChannelTarget, GatewayPlugin, InboundApproval, InboundEvent, InboundMessage,
+    InboundSink,
+};
+
+/// Target Rago runtime hosted behind `GatewayHost`.
+#[derive(Clone)]
+pub enum GatewayRuntime {
+    /// Single `Agent` with full durable HITL `resume_stream_with_feedback` support.
+    Agent(Arc<Agent>),
+    /// Any composite `Member` (`Team`, `SwarmRunner`, Nested Team).
+    Member(Arc<dyn Member>),
+}
+
+#[derive(Debug, Clone)]
+struct PendingApprovalBinding {
+    conversation_key: String,
+    tenant_id: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ChatSessionStats {
+    session_id: String,
+    runs: u64,
+    total_usage: TokenUsage,
+}
+
+/// Thread-safe mapper tracking `(channel_id, chat_id) <-> rago_session_id`,
+/// active run cancellation tokens (`/stop`), and pending HITL checkpoint ownership.
+#[derive(Clone, Default)]
+pub struct SessionMapper {
+    sessions: Arc<RwLock<HashMap<String, ChatSessionStats>>>,
+    chat_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
+    active_cancels: Arc<RwLock<HashMap<String, CancellationToken>>>,
+    pending_approvals: Arc<RwLock<HashMap<String, PendingApprovalBinding>>>,
+}
+
+impl SessionMapper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn get_or_create_session(&self, target: &ChannelTarget) -> String {
+        let key = target.conversation_key();
+        if let Some(existing) = self.sessions.read().await.get(&key) {
+            return existing.session_id.clone();
+        }
+        let mut guard = self.sessions.write().await;
+        let entry = guard.entry(key).or_insert_with(|| ChatSessionStats {
+            session_id: format!("gw_{}", Uuid::new_v4()),
+            runs: 0,
+            total_usage: TokenUsage::default(),
+        });
+        entry.session_id.clone()
+    }
+
+    pub async fn reset_session(&self, target: &ChannelTarget) -> String {
+        let key = target.conversation_key();
+        let new_id = format!("gw_{}", Uuid::new_v4());
+        self.sessions.write().await.insert(
+            key,
+            ChatSessionStats {
+                session_id: new_id.clone(),
+                runs: 0,
+                total_usage: TokenUsage::default(),
+            },
+        );
+        new_id
+    }
+
+    pub async fn record_usage(&self, target: &ChannelTarget, usage: TokenUsage) {
+        let key = target.conversation_key();
+        if let Some(entry) = self.sessions.write().await.get_mut(&key) {
+            entry.runs = entry.runs.saturating_add(1);
+            entry.total_usage.add_assign(usage);
+        }
+    }
+
+    pub async fn status_summary(&self, target: &ChannelTarget) -> String {
+        let key = target.conversation_key();
+        match self.sessions.read().await.get(&key) {
+            Some(st) => format!(
+                "Session: {}\nRuns: {}\nTokens: {} (prompt: {}, completion: {})",
+                st.session_id,
+                st.runs,
+                st.total_usage.total_tokens,
+                st.total_usage.prompt_tokens,
+                st.total_usage.completion_tokens
+            ),
+            None => "No active session yet. Send any message to start.".to_string(),
+        }
+    }
+
+    async fn chat_mutex(&self, target: &ChannelTarget) -> Arc<Mutex<()>> {
+        let key = target.conversation_key();
+        if let Some(lock) = self.chat_locks.read().await.get(&key) {
+            return Arc::clone(lock);
+        }
+        let mut guard = self.chat_locks.write().await;
+        Arc::clone(guard.entry(key).or_insert_with(|| Arc::new(Mutex::new(()))))
+    }
+
+    async fn set_active_cancel(&self, target: &ChannelTarget, token: CancellationToken) {
+        self.active_cancels
+            .write()
+            .await
+            .insert(target.conversation_key(), token);
+    }
+
+    async fn clear_active_cancel(&self, target: &ChannelTarget) {
+        self.active_cancels
+            .write()
+            .await
+            .remove(&target.conversation_key());
+    }
+
+    pub async fn cancel_active_run(&self, target: &ChannelTarget) -> bool {
+        if let Some(token) = self
+            .active_cancels
+            .read()
+            .await
+            .get(&target.conversation_key())
+        {
+            token.cancel();
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn bind_approval(
+        &self,
+        checkpoint_id: String,
+        target: &ChannelTarget,
+        tenant_id: String,
+    ) {
+        self.pending_approvals.write().await.insert(
+            checkpoint_id,
+            PendingApprovalBinding {
+                conversation_key: target.conversation_key(),
+                tenant_id,
+            },
+        );
+    }
+
+    async fn verify_and_take_approval(
+        &self,
+        checkpoint_id: &str,
+        target: &ChannelTarget,
+    ) -> Result<PendingApprovalBinding, GatewayError> {
+        let binding = self
+            .pending_approvals
+            .read()
+            .await
+            .get(checkpoint_id)
+            .cloned()
+            .ok_or_else(|| {
+                GatewayError::InvalidApproval(format!(
+                    "no pending approval found for checkpoint '{checkpoint_id}'"
+                ))
+            })?;
+        if binding.conversation_key != target.conversation_key() {
+            return Err(GatewayError::CrossChannelApprovalDenied(
+                checkpoint_id.to_string(),
+            ));
+        }
+        self.pending_approvals.write().await.remove(checkpoint_id);
+        Ok(binding)
+    }
+}
+
+struct RegisteredPlugin {
+    plugin: Arc<dyn GatewayPlugin>,
+    coalescer: DeltaCoalescerConfig,
+}
+
+/// Transport-agnostic multi-channel Gateway Host bridging any number of external `GatewayPlugin`s
+/// to a single Rago `Agent` or `Team` runtime with full Guardian + HITL + Rate Limiting + Session Isolation.
+#[derive(Clone)]
+pub struct GatewayHost {
+    runtime: GatewayRuntime,
+    plugins: Arc<RwLock<HashMap<String, RegisteredPlugin>>>,
+    sessions: SessionMapper,
+    policy: GatewayPolicy,
+    rate_limiter: Arc<RateLimiter>,
+    idempotency: Arc<IdempotencyCache>,
+    audit_storage: Option<Arc<dyn Storage>>,
+    typing_interval: Duration,
+}
+
+impl GatewayHost {
+    pub fn new(runtime: GatewayRuntime) -> Self {
+        Self {
+            runtime,
+            plugins: Arc::new(RwLock::new(HashMap::new())),
+            sessions: SessionMapper::new(),
+            policy: GatewayPolicy::default(),
+            rate_limiter: Arc::new(RateLimiter::new()),
+            idempotency: Arc::new(IdempotencyCache::new()),
+            audit_storage: None,
+            typing_interval: Duration::from_secs(4),
+        }
+    }
+
+    pub fn with_policy(mut self, policy: GatewayPolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    pub fn with_audit_storage(mut self, storage: Arc<dyn Storage>) -> Self {
+        self.audit_storage = Some(storage);
+        self
+    }
+
+    pub fn with_typing_interval(mut self, interval: Duration) -> Self {
+        self.typing_interval = interval;
+        self
+    }
+
+    pub fn sessions(&self) -> &SessionMapper {
+        &self.sessions
+    }
+
+    pub async fn register_plugin(
+        &self,
+        plugin: Arc<dyn GatewayPlugin>,
+        coalescer: DeltaCoalescerConfig,
+    ) {
+        let id = plugin.channel_id().to_string();
+        self.plugins
+            .write()
+            .await
+            .insert(id, RegisteredPlugin { plugin, coalescer });
+    }
+
+    async fn get_plugin(&self, channel_id: &str) -> Result<RegisteredPlugin, GatewayError> {
+        let guard = self.plugins.read().await;
+        let reg = guard
+            .get(channel_id)
+            .ok_or_else(|| GatewayError::ChannelNotFound(channel_id.to_string()))?;
+        Ok(RegisteredPlugin {
+            plugin: Arc::clone(&reg.plugin),
+            coalescer: reg.coalescer,
+        })
+    }
+
+    /// Starts all registered `GatewayPlugin` listeners and pumps inbound events concurrently
+    /// until `cancel` is triggered.
+    pub async fn run(&self, cancel: CancellationToken) -> Result<(), GatewayError> {
+        let (tx, mut rx) = mpsc::channel::<InboundEvent>(256);
+        let sink = InboundSink::new(tx);
+
+        let snapshot: Vec<Arc<dyn GatewayPlugin>> = self
+            .plugins
+            .read()
+            .await
+            .values()
+            .map(|r| Arc::clone(&r.plugin))
+            .collect();
+
+        for plugin in snapshot {
+            let plugin_sink = sink.clone();
+            let plugin_cancel = cancel.child_token();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = plugin_cancel.cancelled() => {}
+                    res = plugin.start(plugin_sink) => {
+                        if let Err(err) = res {
+                            tracing::warn!(channel = %plugin.channel_id(), error = %err, "gateway plugin exited with error");
+                        }
+                    }
+                }
+            });
+        }
+
+        loop {
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                maybe_evt = rx.recv() => {
+                    let Some(evt) = maybe_evt else {
+                        break;
+                    };
+                    let host = self.clone();
+                    tokio::spawn(async move {
+                        if let Err(err) = host.handle_event(evt).await {
+                            tracing::warn!(error = %err, "gateway event handling error");
+                        }
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Processes a single inbound event (callable directly from HTTP webhook routes or tests).
+    #[tracing::instrument(skip_all)]
+    pub async fn handle_event(&self, event: InboundEvent) -> Result<(), GatewayError> {
+        match event {
+            InboundEvent::Message(msg) => self.handle_message(msg).await,
+            InboundEvent::Approval(approval) => self.handle_approval(approval).await,
+        }
+    }
+
+    async fn handle_message(&self, msg: InboundMessage) -> Result<(), GatewayError> {
+        if let Some(ref event_id) = msg.event_id {
+            self.idempotency
+                .check_and_mark(event_id, self.policy.idempotency_ttl)?;
+        }
+        self.policy.check_sender(&msg.target)?;
+
+        let reg = self.get_plugin(&msg.target.channel_id).await?;
+        let trimmed = msg.text.trim();
+
+        // `/stop` executes immediately WITHOUT waiting for the per-chat lock!
+        if trimmed.eq_ignore_ascii_case("/stop") || trimmed.eq_ignore_ascii_case("/cancel") {
+            let cancelled = self.sessions.cancel_active_run(&msg.target).await;
+            let notice = if cancelled {
+                "Stopped the active run."
+            } else {
+                "No active run to stop."
+            };
+            return reg.plugin.send_notice(&msg.target, notice).await;
+        }
+
+        self.rate_limiter
+            .check_and_record(&msg.target, self.policy.max_messages_per_minute)?;
+
+        // Per-chat ordering lock: sequential within a chat, concurrent across different chats.
+        let lock = self.sessions.chat_mutex(&msg.target).await;
+        let _guard = lock.lock().await;
+
+        // Built-in lightweight gateway commands.
+        if trimmed.eq_ignore_ascii_case("/help") {
+            return reg
+                .plugin
+                .send_notice(
+                    &msg.target,
+                    "Rago Gateway Commands:\n/help — Show commands\n/new — Start a fresh session\n/status — Show session token usage\n/stop — Cancel active run",
+                )
+                .await;
+        }
+        if trimmed.eq_ignore_ascii_case("/new") || trimmed.eq_ignore_ascii_case("/clear") {
+            let new_sid = self.sessions.reset_session(&msg.target).await;
+            return reg
+                .plugin
+                .send_notice(&msg.target, &format!("Started fresh session: {new_sid}"))
+                .await;
+        }
+        if trimmed.eq_ignore_ascii_case("/status") {
+            let summary = self.sessions.status_summary(&msg.target).await;
+            return reg.plugin.send_notice(&msg.target, &summary).await;
+        }
+
+        let session_id = self.sessions.get_or_create_session(&msg.target).await;
+        let cancel = CancellationToken::new();
+        self.sessions
+            .set_active_cancel(&msg.target, cancel.clone())
+            .await;
+
+        let mut ctx = RunContext::new();
+        ctx.session_id = session_id;
+        ctx.tenant_id = msg.tenant_id.clone();
+        ctx.principal = msg.principal.clone();
+        ctx.cancel = cancel.clone();
+
+        let mut prompt = msg.text.clone();
+        if !msg.attachments.is_empty() {
+            let att_list: Vec<String> = msg
+                .attachments
+                .iter()
+                .map(|a| format!("{} ({}, {} bytes)", a.filename, a.mime_type, a.size_bytes))
+                .collect();
+            prompt = format!("{prompt}\n\n[Attachments: {}]", att_list.join("; "));
+        }
+
+        let stream_res = match &self.runtime {
+            GatewayRuntime::Agent(agent) => {
+                agent.run_stream(ctx.clone(), RunInput::new(prompt)).await
+            }
+            GatewayRuntime::Member(member) => {
+                member.run_stream(ctx.clone(), RunInput::new(prompt)).await
+            }
+        };
+
+        let result = match stream_res {
+            Ok(stream) => {
+                self.pump_run_stream(
+                    stream,
+                    &reg,
+                    &msg.target,
+                    &ctx.run_id,
+                    &ctx.tenant_id,
+                    &cancel,
+                )
+                .await
+            }
+            Err(err) => Err(GatewayError::Runtime(err)),
+        };
+
+        self.sessions.clear_active_cancel(&msg.target).await;
+        result
+    }
+
+    async fn handle_approval(&self, approval: InboundApproval) -> Result<(), GatewayError> {
+        if let Some(ref event_id) = approval.event_id {
+            self.idempotency
+                .check_and_mark(event_id, self.policy.idempotency_ttl)?;
+        }
+        self.policy.check_sender(&approval.target)?;
+
+        let binding = self
+            .sessions
+            .verify_and_take_approval(&approval.checkpoint_id, &approval.target)
+            .await?;
+
+        let reg = self.get_plugin(&approval.target.channel_id).await?;
+        let lock = self.sessions.chat_mutex(&approval.target).await;
+        let _guard = lock.lock().await;
+
+        let GatewayRuntime::Agent(agent) = &self.runtime else {
+            return Err(GatewayError::InvalidApproval(
+                "HITL approval resume requires GatewayRuntime::Agent".to_string(),
+            ));
+        };
+
+        if let Some(store) = &self.audit_storage {
+            let actor = approval
+                .target
+                .user_id
+                .as_deref()
+                .unwrap_or(&approval.target.chat_id);
+            let record = AuditRecord::new(
+                &binding.tenant_id,
+                &approval.checkpoint_id,
+                format!("gateway:{}:{}", approval.target.channel_id, actor),
+                "gateway_hitl_decision",
+                format!("{:?}", approval.decision).to_lowercase(),
+            );
+            let _ = store.append_audit(&record).await;
+        }
+
+        let cancel = CancellationToken::new();
+        self.sessions
+            .set_active_cancel(&approval.target, cancel.clone())
+            .await;
+
+        let mut ctx = RunContext::new();
+        ctx.tenant_id = binding.tenant_id.clone();
+        ctx.cancel = cancel.clone();
+
+        let stream = agent
+            .resume_stream_with_feedback(
+                ctx.clone(),
+                &approval.checkpoint_id,
+                approval.decision,
+                approval.feedback,
+            )
+            .await
+            .map_err(GatewayError::Runtime)?;
+
+        let result = self
+            .pump_run_stream(
+                stream,
+                &reg,
+                &approval.target,
+                &ctx.run_id,
+                &binding.tenant_id,
+                &cancel,
+            )
+            .await;
+
+        self.sessions.clear_active_cancel(&approval.target).await;
+        result
+    }
+
+    async fn pump_run_stream(
+        &self,
+        mut stream: futures::stream::BoxStream<'static, Result<RunEvent, RagoError>>,
+        reg: &RegisteredPlugin,
+        target: &ChannelTarget,
+        run_id: &str,
+        tenant_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), GatewayError> {
+        // Optional periodic typing heartbeat while waiting for LLM/tools.
+        let typing_cancel = cancel.child_token();
+        let typing_plugin = Arc::clone(&reg.plugin);
+        let typing_target = target.clone();
+        let typing_every = self.typing_interval;
+        let typing_handle = tokio::spawn(async move {
+            let _ = typing_plugin.send_typing(&typing_target).await;
+            let mut ticker = tokio::time::interval(typing_every);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    _ = typing_cancel.cancelled() => break,
+                    _ = ticker.tick() => {
+                        let _ = typing_plugin.send_typing(&typing_target).await;
+                    }
+                }
+            }
+        });
+
+        let mut coalescer = DeltaCoalescer::new(run_id, reg.coalescer);
+        let mut out_err: Option<GatewayError> = None;
+
+        while let Some(evt_res) = stream.next().await {
+            match evt_res {
+                Ok(RunEvent::TextDelta { text }) => {
+                    if let Some(delta) = coalescer.push(&text)
+                        && let Err(e) = reg.plugin.send_delta(target, &delta).await
+                    {
+                        out_err = Some(e);
+                        break;
+                    }
+                }
+                Ok(RunEvent::ApprovalRequired {
+                    checkpoint_id,
+                    tool_name,
+                    capability,
+                    summary,
+                    diff_preview,
+                }) => {
+                    if let Some(delta) = coalescer.flush() {
+                        let _ = reg.plugin.send_delta(target, &delta).await;
+                    }
+                    self.sessions
+                        .bind_approval(checkpoint_id.clone(), target, tenant_id.to_string())
+                        .await;
+                    let prompt = ApprovalPrompt {
+                        checkpoint_id,
+                        run_id: run_id.to_string(),
+                        tool_name,
+                        capability,
+                        summary,
+                        diff_preview,
+                    };
+                    if let Err(e) = reg.plugin.send_approval_prompt(target, &prompt).await {
+                        out_err = Some(e);
+                        break;
+                    }
+                }
+                Ok(RunEvent::RunCompleted { output }) => {
+                    if let Some(delta) = coalescer.flush() {
+                        let _ = reg.plugin.send_delta(target, &delta).await;
+                    }
+                    self.sessions.record_usage(target, output.usage).await;
+                    if let Err(e) = reg.plugin.send_final(target, &output).await {
+                        out_err = Some(e);
+                    }
+                    break;
+                }
+                Ok(RunEvent::RunPaused { .. }) => {
+                    break;
+                }
+                Ok(RunEvent::RunFailed { safe_message, .. }) => {
+                    let _ = reg
+                        .plugin
+                        .send_notice(
+                            target,
+                            &format!("⚠ Request could not be completed: {safe_message}"),
+                        )
+                        .await;
+                }
+                Err(err) => {
+                    out_err = Some(GatewayError::Runtime(err));
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        typing_handle.abort();
+        match out_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+}

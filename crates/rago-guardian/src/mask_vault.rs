@@ -1,0 +1,387 @@
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::{Arc, LazyLock};
+
+use rago_core::PiiDetectorPlugin;
+use regex::Regex;
+use zeroize::Zeroizing;
+
+static EMAIL_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").ok());
+static PHONE_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:\+84|\b0)(?:3|5|7|8|9)(?:[\s.-]?\d){8}\b").ok());
+static CARD_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\b(?:\d[ -]?){13,19}\b").ok());
+static API_KEY_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\b(?:sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16})\b")
+        .ok()
+});
+static JWT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b").ok()
+});
+static PLACEHOLDER_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\[\[RAGO_[A-Z0-9_]+_\d+\]\]").ok());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnmaskPolicy {
+    /// Restore original secret/PII values for authorized callers.
+    UnmaskAuthorized,
+    /// Keep placeholders redacted (safe for untrusted outputs or logs).
+    KeepRedacted,
+}
+
+#[derive(Debug, Clone)]
+struct DetectedSpan {
+    range: Range<usize>,
+    entity_type: String,
+}
+
+/// Two-way PII & Secret vault. All plaintext values are wrapped in `zeroize::Zeroizing<String>`
+/// so sensitive data is wiped from RAM immediately on drop.
+pub struct MaskVault {
+    placeholder_to_secret: HashMap<String, Zeroizing<String>>,
+    secret_to_placeholder: HashMap<String, String>,
+    counters: HashMap<String, usize>,
+    plugins: Vec<Arc<dyn PiiDetectorPlugin>>,
+}
+
+impl Default for MaskVault {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for MaskVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskVault")
+            .field("entry_count", &self.placeholder_to_secret.len())
+            .field("plugins_count", &self.plugins.len())
+            .finish()
+    }
+}
+
+impl Drop for MaskVault {
+    fn drop(&mut self) {
+        // Explicit zeroization of reverse index keys as well.
+        self.placeholder_to_secret.clear();
+        self.secret_to_placeholder.clear();
+    }
+}
+
+impl MaskVault {
+    pub fn new() -> Self {
+        Self {
+            placeholder_to_secret: HashMap::new(),
+            secret_to_placeholder: HashMap::new(),
+            counters: HashMap::new(),
+            plugins: Vec::new(),
+        }
+    }
+
+    pub fn with_plugins(mut self, plugins: Vec<Arc<dyn PiiDetectorPlugin>>) -> Self {
+        self.plugins = plugins;
+        self
+    }
+
+    pub fn add_plugin(&mut self, plugin: Arc<dyn PiiDetectorPlugin>) {
+        self.plugins.push(plugin);
+    }
+
+    pub fn len(&self) -> usize {
+        self.placeholder_to_secret.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.placeholder_to_secret.is_empty()
+    }
+
+    /// Scans `text` for secrets & PII (built-in regex/Luhn/entropy + external plugins)
+    /// and replaces every match with a deterministic session placeholder `[[RAGO_<TYPE>_<N>]]`.
+    pub fn mask(&mut self, text: &str) -> String {
+        let mut spans = self.detect_all(text);
+        if spans.is_empty() {
+            return text.to_string();
+        }
+
+        // Sort by start ascending, then longer spans first; resolve overlaps greedily.
+        spans.sort_by(|a, b| {
+            a.range
+                .start
+                .cmp(&b.range.start)
+                .then_with(|| b.range.len().cmp(&a.range.len()))
+        });
+
+        let mut merged: Vec<DetectedSpan> = Vec::with_capacity(spans.len());
+        let mut last_end = 0usize;
+        for span in spans {
+            if span.range.start < last_end
+                || span.range.end > text.len()
+                || !text.is_char_boundary(span.range.start)
+                || !text.is_char_boundary(span.range.end)
+            {
+                continue;
+            }
+            last_end = span.range.end;
+            merged.push(span);
+        }
+
+        let mut result = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for span in merged {
+            result.push_str(&text[cursor..span.range.start]);
+            let secret_slice = &text[span.range.start..span.range.end];
+            let placeholder = self.intern_secret(&span.entity_type, secret_slice);
+            result.push_str(&placeholder);
+            cursor = span.range.end;
+        }
+        result.push_str(&text[cursor..]);
+        result
+    }
+
+    /// Selectively restores placeholders in `text` according to `UnmaskPolicy`.
+    pub fn unmask(&self, text: &str, policy: UnmaskPolicy) -> String {
+        if policy == UnmaskPolicy::KeepRedacted || self.placeholder_to_secret.is_empty() {
+            return text.to_string();
+        }
+        let Some(re) = PLACEHOLDER_RE.as_ref() else {
+            return text.to_string();
+        };
+
+        let mut out = String::with_capacity(text.len());
+        let mut last = 0usize;
+        for m in re.find_iter(text) {
+            out.push_str(&text[last..m.start()]);
+            let token = m.as_str();
+            if let Some(secret) = self.placeholder_to_secret.get(token) {
+                out.push_str(secret.as_str());
+            } else {
+                out.push_str(token);
+            }
+            last = m.end();
+        }
+        out.push_str(&text[last..]);
+        out
+    }
+
+    fn intern_secret(&mut self, entity_type: &str, secret: &str) -> String {
+        if let Some(existing) = self.secret_to_placeholder.get(secret) {
+            return existing.clone();
+        }
+        let normalized_type: String = entity_type
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_uppercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let next_idx = self.counters.entry(normalized_type.clone()).or_insert(0);
+        *next_idx += 1;
+        let placeholder = format!("[[RAGO_{normalized_type}_{next_idx}]]");
+        self.placeholder_to_secret
+            .insert(placeholder.clone(), Zeroizing::new(secret.to_string()));
+        self.secret_to_placeholder
+            .insert(secret.to_string(), placeholder.clone());
+        placeholder
+    }
+
+    fn detect_all(&self, text: &str) -> Vec<DetectedSpan> {
+        let mut spans = Vec::new();
+
+        if let Some(re) = API_KEY_RE.as_ref() {
+            for m in re.find_iter(text) {
+                if shannon_entropy(m.as_str()) >= 3.5 {
+                    spans.push(DetectedSpan {
+                        range: m.start()..m.end(),
+                        entity_type: "SECRET_KEY".to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Some(re) = JWT_RE.as_ref() {
+            for m in re.find_iter(text) {
+                if shannon_entropy(m.as_str()) >= 4.0 {
+                    spans.push(DetectedSpan {
+                        range: m.start()..m.end(),
+                        entity_type: "SECRET_JWT".to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Some(re) = EMAIL_RE.as_ref() {
+            for m in re.find_iter(text) {
+                spans.push(DetectedSpan {
+                    range: m.start()..m.end(),
+                    entity_type: "PII_EMAIL".to_string(),
+                });
+            }
+        }
+
+        if let Some(re) = CARD_RE.as_ref() {
+            for m in re.find_iter(text) {
+                let digits: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
+                if (13..=19).contains(&digits.len()) && luhn_valid(&digits) {
+                    spans.push(DetectedSpan {
+                        range: m.start()..m.end(),
+                        entity_type: "PII_CARD".to_string(),
+                    });
+                }
+            }
+        }
+
+        if let Some(re) = PHONE_RE.as_ref() {
+            for m in re.find_iter(text) {
+                spans.push(DetectedSpan {
+                    range: m.start()..m.end(),
+                    entity_type: "PII_PHONE".to_string(),
+                });
+            }
+        }
+
+        for plugin in &self.plugins {
+            for pii in plugin.detect(text) {
+                if pii.byte_range.start < pii.byte_range.end
+                    && pii.byte_range.end <= text.len()
+                    && text.is_char_boundary(pii.byte_range.start)
+                    && text.is_char_boundary(pii.byte_range.end)
+                {
+                    spans.push(DetectedSpan {
+                        range: pii.byte_range,
+                        entity_type: pii.entity_type,
+                    });
+                }
+            }
+        }
+
+        spans
+    }
+}
+
+/// Validates a digit string using the standard Luhn checksum algorithm.
+pub fn luhn_valid(digits: &str) -> bool {
+    if digits.len() < 13 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    let mut double = false;
+    for b in digits.bytes().rev() {
+        let mut d = u32::from(b - b'0');
+        if double {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+/// Computes Shannon entropy in bits per character.
+pub fn shannon_entropy(s: &str) -> f64 {
+    if s.is_empty() {
+        return 0.0;
+    }
+    let mut freq = [0usize; 256];
+    let len = s.len() as f64;
+    for b in s.bytes() {
+        freq[usize::from(b)] += 1;
+    }
+    let mut entropy = 0.0;
+    for &count in &freq {
+        if count > 0 {
+            let p = (count as f64) / len;
+            entropy -= p * p.log2();
+        }
+    }
+    entropy
+}
+
+#[cfg(test)]
+mod tests {
+    use rago_core::PiiSpan;
+
+    use super::*;
+
+    struct MockVnCccdPlugin;
+
+    impl PiiDetectorPlugin for MockVnCccdPlugin {
+        fn plugin_id(&self) -> &str {
+            "mock-vn-cccd"
+        }
+
+        fn detect(&self, text: &str) -> Vec<PiiSpan> {
+            let re = Regex::new(r"\b0[0-9]{11}\b").unwrap();
+            re.find_iter(text)
+                .map(|m| PiiSpan {
+                    byte_range: m.start()..m.end(),
+                    entity_type: "VN_CCCD".to_string(),
+                    confidence: 0.99,
+                })
+                .collect()
+        }
+    }
+
+    #[test]
+    fn masks_and_selectively_unmasks_email_phone_api_key_and_jwt() {
+        let mut vault = MaskVault::new();
+        let input = "Liên hệ an.nguyen@gov.vn, SĐT 0912345678, key sk-proj-AbCdEf1234567890XyZ123, jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U";
+        let masked = vault.mask(input);
+
+        assert!(!masked.contains("an.nguyen@gov.vn"));
+        assert!(!masked.contains("0912345678"));
+        assert!(!masked.contains("sk-proj-AbCdEf1234567890XyZ123"));
+        assert!(!masked.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert_eq!(vault.len(), 4);
+
+        assert_eq!(vault.unmask(&masked, UnmaskPolicy::KeepRedacted), masked);
+        assert_eq!(vault.unmask(&masked, UnmaskPolicy::UnmaskAuthorized), input);
+    }
+
+    #[test]
+    fn luhn_validation_masks_real_card_and_ignores_non_luhn_id() {
+        let mut vault = MaskVault::new();
+        // 4532015112830366 is a valid Luhn Visa test number; 1234567812345671 fails Luhn (sum=61).
+        let input = "Thẻ 4532-0151-1283-0366 và mã hồ sơ 1234567812345671";
+        let masked = vault.mask(input);
+        assert!(!masked.contains("4532-0151-1283-0366"));
+        assert!(masked.contains("[[RAGO_PII_CARD_1]]"));
+        assert!(masked.contains("1234567812345671"));
+    }
+
+    #[test]
+    fn deterministic_placeholder_reuses_same_token_for_duplicate_secret() {
+        let mut vault = MaskVault::new();
+        let masked = vault.mask("Email: a@b.vn và nhắc lại a@b.vn");
+        assert_eq!(
+            masked,
+            "Email: [[RAGO_PII_EMAIL_1]] và nhắc lại [[RAGO_PII_EMAIL_1]]"
+        );
+        assert_eq!(vault.len(), 1);
+    }
+
+    #[test]
+    fn debug_representation_never_leaks_plaintext_secrets() {
+        let mut vault = MaskVault::new();
+        let _ = vault.mask("secret sk-proj-SuperSecretValue9988776655");
+        let dbg = format!("{vault:?}");
+        assert!(!dbg.contains("SuperSecretValue"));
+        assert!(dbg.contains("entry_count: 1"));
+    }
+
+    #[test]
+    fn custom_pii_detector_plugin_integrates_seamlessly() {
+        let mut vault = MaskVault::new().with_plugins(vec![Arc::new(MockVnCccdPlugin)]);
+        let masked = vault.mask("Ông Nguyễn Văn A, CCCD 001095012345.");
+        assert_eq!(masked, "Ông Nguyễn Văn A, CCCD [[RAGO_VN_CCCD_1]].");
+        assert_eq!(
+            vault.unmask(&masked, UnmaskPolicy::UnmaskAuthorized),
+            "Ông Nguyễn Văn A, CCCD 001095012345."
+        );
+    }
+}

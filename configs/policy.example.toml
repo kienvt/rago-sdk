@@ -1,0 +1,39 @@
+# Rago SDK — PolicyGate Configuration Example
+# Evaluation precedence is strictly: Deny > Ask > Allow.
+# SessionApprovalCache can only approve Ask rules and NEVER overrides Deny.
+
+default_decision = "ask"
+
+[[rules]]
+id = "deny-secrets-files"
+decision = "deny"
+capabilities = ["read_fs", "write_fs"]
+path_globs = ["**/.env", "**/.env.*", "**/.ssh/**", "**/id_rsa*", "**/*.pem", "**/credentials.json"]
+reason = "Reading or writing secret credential files is strictly prohibited."
+
+[[rules]]
+id = "deny-destructive-shell"
+decision = "deny"
+capabilities = ["exec_shell"]
+command_patterns = ["rm -rf /", "mkfs", "dd if=", ":(){:|:&};:", "shutdown", "reboot"]
+reason = "Destructive system shell commands are strictly prohibited."
+
+[[rules]]
+id = "allow-workspace-read"
+decision = "allow"
+capabilities = ["read_fs"]
+path_globs = ["**/*"]
+reason = "Non-sensitive workspace file reads are allowed by default."
+
+[[rules]]
+id = "ask-workspace-write"
+decision = "ask"
+capabilities = ["write_fs"]
+path_globs = ["**/*"]
+reason = "Modifying files requires human approval."
+
+[[rules]]
+id = "ask-shell-and-external"
+decision = "ask"
+capabilities = ["exec_shell", "network", "external_write"]
+reason = "Shell execution and external writes require human approval."

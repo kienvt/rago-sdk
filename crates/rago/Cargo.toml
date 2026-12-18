@@ -1,0 +1,86 @@
+[package]
+name = "rago"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["standard"]
+provider-openai = ["rago-provider/openai"]
+provider-openai-compat = ["rago-provider/openai-compat"]
+guardian = ["dep:rago-guardian"]
+security = ["dep:rago-security"]
+sqlite = ["dep:rago-storage", "rago-storage/sqlite"]
+postgres = ["dep:rago-storage", "rago-storage/postgres"]
+harness = ["dep:rago-harness"]
+docker-sandbox = ["harness", "rago-harness/docker-sandbox"]
+ml-guard = ["guardian", "rago-guardian/ml-guard"]
+mcp = ["dep:rago-mcp"]
+skills = ["dep:rago-skills"]
+team = ["dep:rago-team"]
+workflow = ["dep:rago-workflow"]
+knowledge = ["dep:rago-knowledge"]
+pgvector = ["knowledge", "rago-knowledge/pgvector"]
+qdrant = ["knowledge", "rago-knowledge/qdrant"]
+gateway-sdk = ["dep:rago-gateway-sdk"]
+server = ["dep:rago-server"]
+
+enterprise-routing = ["dep:rago-enterprise", "rago-enterprise/enterprise-routing"]
+enterprise-iam = ["dep:rago-enterprise", "rago-enterprise/enterprise-iam"]
+enterprise-audit = ["dep:rago-enterprise", "rago-enterprise/enterprise-audit"]
+gov-vn-compliance = ["dep:rago-gov-vn", "rago-gov-vn/gov-vn-compliance"]
+gov-vn-data-sec = ["dep:rago-gov-vn", "rago-gov-vn/gov-vn-data-sec"]
+gov-vn-docs = ["dep:rago-gov-vn", "rago-gov-vn/gov-vn-docs"]
+
+standard = [
+    "provider-openai",
+    "guardian",
+    "security",
+    "sqlite",
+    "harness",
+    "mcp",
+    "skills",
+    "team",
+    "workflow",
+    "knowledge",
+    "gateway-sdk",
+]
+enterprise = [
+    "standard",
+    "provider-openai-compat",
+    "postgres",
+    "pgvector",
+    "qdrant",
+    "docker-sandbox",
+    "enterprise-routing",
+    "enterprise-iam",
+    "enterprise-audit",
+]
+gov-vn = [
+    "enterprise",
+    "gov-vn-compliance",
+    "gov-vn-data-sec",
+    "gov-vn-docs",
+]
+
+[dependencies]
+rago-core.workspace = true
+rago-macros.workspace = true
+rago-provider = { workspace = true, default-features = false }
+rago-guardian = { workspace = true, optional = true }
+rago-security = { workspace = true, optional = true }
+rago-storage = { workspace = true, default-features = false, optional = true }
+rago-harness = { workspace = true, optional = true }
+rago-mcp = { workspace = true, optional = true }
+rago-skills = { workspace = true, optional = true }
+rago-team = { workspace = true, optional = true }
+rago-workflow = { workspace = true, optional = true }
+rago-knowledge = { workspace = true, default-features = false, optional = true }
+rago-gateway-sdk = { workspace = true, optional = true }
+rago-enterprise = { workspace = true, default-features = false, optional = true }
+rago-gov-vn = { workspace = true, default-features = false, optional = true }
+rago-server = { workspace = true, default-features = false, optional = true }
+rago-agent.workspace = true

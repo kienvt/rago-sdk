@@ -1,0 +1,22 @@
+# Rust build artifacts (root workspace + standalone apps & gateway plugins)
+target/
+**/*.rs.bk
+
+# Local databases, checkpoints & runtime spill directories
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+*.db-shm
+*.db-wal
+.rago/
+.rago_spill/
+
+# Secrets & environment files
+.env
+.env.*
+
+# OS & Python tooling
+.DS_Store
+__pycache__/
+*.pyc

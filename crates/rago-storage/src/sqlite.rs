@@ -1,0 +1,502 @@
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use chrono::{DateTime, Utc};
+use rago_core::{
+    AuditRecord, DataClassification, ErasureReport, Message, RagoError, Role, RunCheckpoint,
+    Storage, TaintLevel,
+};
+use sqlx::Row;
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+
+use crate::memory::MemoryEntry;
+
+/// Durable SQLite storage backend (`sqlx`) with WAL mode and automatic migrations
+/// for single-node, CLI, and TUI deployments.
+#[derive(Debug, Clone)]
+pub struct SqliteStore {
+    pool: SqlitePool,
+}
+
+impl SqliteStore {
+    /// Connects to a SQLite database URL (e.g. `sqlite::memory:` or `sqlite:///tmp/rago.db?mode=rwc`),
+    /// enables WAL mode + foreign keys, and runs embedded schema migrations automatically.
+    pub async fn connect(url: &str) -> Result<Self, RagoError> {
+        let is_memory = url.contains(":memory:");
+        let mut opts = SqliteConnectOptions::from_str(url)
+            .map_err(|e| RagoError::Storage(format!("invalid sqlite url: {e}")))?
+            .create_if_missing(true)
+            .foreign_keys(true);
+        if !is_memory {
+            opts = opts.journal_mode(SqliteJournalMode::Wal);
+        }
+
+        let max_conns = if is_memory { 1 } else { 8 };
+        let pool = SqlitePoolOptions::new()
+            .max_connections(max_conns)
+            .connect_with(opts)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed connecting to sqlite: {e}")))?;
+
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    pub async fn connect_file(path: impl AsRef<std::path::Path>) -> Result<Self, RagoError> {
+        let opts = SqliteConnectOptions::new()
+            .filename(path.as_ref())
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal);
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(8)
+            .connect_with(opts)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed opening sqlite file: {e}")))?;
+
+        let store = Self { pool };
+        store.migrate().await?;
+        Ok(store)
+    }
+
+    async fn migrate(&self) -> Result<(), RagoError> {
+        sqlx::migrate!("./migrations/sqlite")
+            .run(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("sqlite migration failed: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn journal_mode(&self) -> Result<String, RagoError> {
+        let row = sqlx::query("PRAGMA journal_mode;")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("pragma query failed: {e}")))?;
+        let mode: String = row
+            .try_get(0)
+            .map_err(|e| RagoError::Storage(format!("pragma read failed: {e}")))?;
+        Ok(mode)
+    }
+
+    pub async fn append_message_with_subject(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        let role = role_to_str(msg.role);
+        let content_json = serde_json::to_string(&msg.content)?;
+        let created_at = msg.timestamp.to_rfc3339();
+
+        sqlx::query(
+            "INSERT OR IGNORE INTO sessions (session_id, tenant_id, subject_id, data_classification, created_at)
+             VALUES (?, ?, ?, 1, ?)",
+        )
+        .bind(session_id)
+        .bind(tenant_id)
+        .bind(subject_id)
+        .bind(&created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed inserting session: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO messages (session_id, tenant_id, subject_id, role, content_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(session_id)
+        .bind(tenant_id)
+        .bind(subject_id)
+        .bind(role)
+        .bind(content_json)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed inserting message: {e}")))?;
+
+        Ok(())
+    }
+
+    pub async fn save_checkpoint_with_subject(
+        &self,
+        cp: &RunCheckpoint,
+        subject_id: Option<&str>,
+    ) -> Result<(), RagoError> {
+        let state_json = serde_json::to_string(&cp.state_json)?;
+        let taint = taint_to_int(cp.taint);
+        let classification = i64::from(u8::from(cp.data_classification));
+        let created_at = cp.created_at.to_rfc3339();
+
+        sqlx::query(
+            "INSERT INTO run_checkpoints
+             (checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(checkpoint_id) DO UPDATE SET
+               state_json = excluded.state_json,
+               taint = excluded.taint,
+               data_classification = excluded.data_classification",
+        )
+        .bind(&cp.checkpoint_id)
+        .bind(&cp.run_id)
+        .bind(&cp.session_id)
+        .bind(&cp.tenant_id)
+        .bind(subject_id)
+        .bind(&cp.agent_id)
+        .bind(state_json)
+        .bind(taint)
+        .bind(classification)
+        .bind(created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed saving checkpoint: {e}")))?;
+
+        Ok(())
+    }
+
+    pub async fn delete_checkpoint(&self, checkpoint_id: &str) -> Result<bool, RagoError> {
+        let res = sqlx::query("DELETE FROM run_checkpoints WHERE checkpoint_id = ?")
+            .bind(checkpoint_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed deleting checkpoint: {e}")))?;
+        Ok(res.rows_affected() > 0)
+    }
+
+    pub async fn save_memory(&self, entry: &MemoryEntry) -> Result<(), RagoError> {
+        let value_json = serde_json::to_string(&entry.value)?;
+        sqlx::query(
+            "INSERT INTO memories (memory_id, tenant_id, subject_id, agent_id, key, value_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(memory_id) DO UPDATE SET value_json = excluded.value_json",
+        )
+        .bind(&entry.memory_id)
+        .bind(&entry.tenant_id)
+        .bind(&entry.subject_id)
+        .bind(&entry.agent_id)
+        .bind(&entry.key)
+        .bind(value_json)
+        .bind(entry.created_at.to_rfc3339())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed saving memory: {e}")))?;
+        Ok(())
+    }
+
+    pub async fn list_memories(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+    ) -> Result<Vec<MemoryEntry>, RagoError> {
+        let rows = sqlx::query(
+            "SELECT memory_id, tenant_id, subject_id, agent_id, key, value_json, created_at
+             FROM memories
+             WHERE tenant_id = ? AND subject_id = ?
+             ORDER BY created_at ASC",
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed listing memories: {e}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let value_str: String = row
+                .try_get("value_json")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let created_str: String = row
+                .try_get("created_at")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let created_at = DateTime::parse_from_rfc3339(&created_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(MemoryEntry {
+                memory_id: row
+                    .try_get("memory_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                tenant_id: row
+                    .try_get("tenant_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                subject_id: row
+                    .try_get("subject_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                agent_id: row
+                    .try_get("agent_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                key: row
+                    .try_get("key")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                value: serde_json::from_str(&value_str)?,
+                created_at,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn list_audit_logs(&self, tenant_id: &str) -> Result<Vec<AuditRecord>, RagoError> {
+        let rows = sqlx::query(
+            "SELECT event_id, timestamp, tenant_id, run_id, actor, action, outcome, details_json
+             FROM audit_logs
+             WHERE tenant_id = ?
+             ORDER BY seq_no ASC",
+        )
+        .bind(tenant_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed listing audit logs: {e}")))?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let ts_str: String = row
+                .try_get("timestamp")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let details_str: String = row
+                .try_get("details_json")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let timestamp = DateTime::parse_from_rfc3339(&ts_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            out.push(AuditRecord {
+                event_id: row
+                    .try_get("event_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                timestamp,
+                tenant_id: row
+                    .try_get("tenant_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                run_id: row
+                    .try_get("run_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                actor: row
+                    .try_get("actor")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                action: row
+                    .try_get("action")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                outcome: row
+                    .try_get("outcome")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                details: serde_json::from_str(&details_str)?,
+            });
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait]
+impl Storage for SqliteStore {
+    async fn append_message(&self, session_id: &str, msg: &Message) -> Result<(), RagoError> {
+        self.append_message_with_subject(session_id, "default", None, msg)
+            .await
+    }
+
+    async fn list_messages(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<Vec<Message>, RagoError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = sqlx::query(
+            "SELECT role, content_json, created_at FROM (
+                 SELECT id, role, content_json, created_at
+                 FROM messages
+                 WHERE session_id = ?
+                 ORDER BY id DESC
+                 LIMIT ?
+             ) ORDER BY id ASC",
+        )
+        .bind(session_id)
+        .bind(limit_i64)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed listing messages: {e}")))?;
+
+        let mut msgs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let role_str: String = row
+                .try_get("role")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let content_str: String = row
+                .try_get("content_json")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let created_str: String = row
+                .try_get("created_at")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let timestamp = DateTime::parse_from_rfc3339(&created_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            msgs.push(Message {
+                role: str_to_role(&role_str),
+                content: serde_json::from_str(&content_str)?,
+                timestamp,
+            });
+        }
+        Ok(msgs)
+    }
+
+    async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
+        self.save_checkpoint_with_subject(cp, None).await
+    }
+
+    async fn load_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<RunCheckpoint>, RagoError> {
+        let row_opt = sqlx::query(
+            "SELECT checkpoint_id, run_id, session_id, tenant_id, agent_id, state_json, taint, data_classification, created_at
+             FROM run_checkpoints
+             WHERE checkpoint_id = ?",
+        )
+        .bind(checkpoint_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading checkpoint: {e}")))?;
+
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+
+        let state_str: String = row
+            .try_get("state_json")
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+        let taint_int: i64 = row
+            .try_get("taint")
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+        let class_int: i64 = row
+            .try_get("data_classification")
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+        let created_str: String = row
+            .try_get("created_at")
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+        let created_at = DateTime::parse_from_rfc3339(&created_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+
+        let class_u8 = u8::try_from(class_int).unwrap_or(1);
+        let data_classification =
+            DataClassification::try_from(class_u8).unwrap_or(DataClassification::Level1Public);
+
+        Ok(Some(RunCheckpoint {
+            checkpoint_id: row
+                .try_get("checkpoint_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?,
+            run_id: row
+                .try_get("run_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?,
+            session_id: row
+                .try_get("session_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?,
+            tenant_id: row
+                .try_get("tenant_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?,
+            agent_id: row
+                .try_get("agent_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?,
+            state_json: serde_json::from_str(&state_str)?,
+            taint: int_to_taint(taint_int),
+            data_classification,
+            created_at,
+        }))
+    }
+
+    async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError> {
+        let details_json = serde_json::to_string(&event.details)?;
+        sqlx::query(
+            "INSERT INTO audit_logs (event_id, timestamp, tenant_id, run_id, actor, action, outcome, details_json)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&event.event_id)
+        .bind(event.timestamp.to_rfc3339())
+        .bind(&event.tenant_id)
+        .bind(&event.run_id)
+        .bind(&event.actor)
+        .bind(&event.action)
+        .bind(&event.outcome)
+        .bind(details_json)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed inserting audit record: {e}")))?;
+        Ok(())
+    }
+
+    async fn erase_subject(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+    ) -> Result<ErasureReport, RagoError> {
+        let msg_res = sqlx::query("DELETE FROM messages WHERE tenant_id = ? AND subject_id = ?")
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing messages: {e}")))?;
+
+        let cp_res =
+            sqlx::query("DELETE FROM run_checkpoints WHERE tenant_id = ? AND subject_id = ?")
+                .bind(tenant_id)
+                .bind(subject_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| RagoError::Storage(format!("failed erasing checkpoints: {e}")))?;
+
+        let mem_res = sqlx::query("DELETE FROM memories WHERE tenant_id = ? AND subject_id = ?")
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing memories: {e}")))?;
+
+        let _ = sqlx::query("DELETE FROM sessions WHERE tenant_id = ? AND subject_id = ?")
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&self.pool)
+            .await;
+
+        Ok(ErasureReport {
+            tenant_id: tenant_id.to_string(),
+            subject_id: subject_id.to_string(),
+            messages_deleted: msg_res.rows_affected(),
+            checkpoints_deleted: cp_res.rows_affected(),
+            memories_deleted: mem_res.rows_affected(),
+            vectors_deleted: 0,
+        })
+    }
+}
+
+fn role_to_str(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+fn str_to_role(s: &str) -> Role {
+    match s {
+        "system" => Role::System,
+        "assistant" => Role::Assistant,
+        "tool" => Role::Tool,
+        _ => Role::User,
+    }
+}
+
+fn taint_to_int(taint: TaintLevel) -> i64 {
+    match taint {
+        TaintLevel::Trusted => 0,
+        TaintLevel::External => 1,
+        TaintLevel::Untrusted => 2,
+    }
+}
+
+fn int_to_taint(v: i64) -> TaintLevel {
+    match v {
+        1 => TaintLevel::External,
+        2 => TaintLevel::Untrusted,
+        _ => TaintLevel::Trusted,
+    }
+}

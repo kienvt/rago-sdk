@@ -1,0 +1,33 @@
+# Rago SDK — Gov-VN Sovereign Compliance Profile Runtime Configuration (Dual-Toggle)
+# Tuân thủ: Luật AI 134/2025/QH15, Luật ANDL 39/2026/QH16, Luật BVDLCN 91/2025/QH15
+# Compile with: cargo build -p rago-server --features gov-vn
+
+[server]
+bind_addr = "0.0.0.0:8443"
+agent_specs_dir = "configs"
+require_auth = true
+profile = "gov-vn"
+
+[telemetry]
+enabled = true
+service_name = "rago-gov-vn-server"
+otlp_endpoint = "http://otel-collector.internal.gov.vn:4318/v1/traces"
+json_logs = true
+
+[modules]
+enterprise_routing = true
+air_gapped_only = true
+enterprise_iam = true
+document_acl = true
+enterprise_audit = true
+tamper_evident_audit = true
+
+[gov_vn]
+enforce_ai_risk_tier = true
+data_classification_hwm = true
+vn_pii_pack = true
+strict_grounded_mode = true
+admin_docs = true
+
+[gateways.channel_secrets]
+# eoffice_bridge = "replace-via-hsm-or-vault"

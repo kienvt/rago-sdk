@@ -1,0 +1,182 @@
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use rago_agent::{Agent, AgentFactory, ToolRegistry};
+use rago_core::{AgentSpec, HookRegistry, Model, RagoError, Storage};
+use rago_provider::ProviderRegistry;
+use rago_security::SecurityGuard;
+
+/// Factory callback that instantiates a runnable `Agent` from an `AgentSpec`
+/// during hot-reload or dynamic `POST /v1/agents` registration.
+pub type AgentBuilderFn = Arc<dyn Fn(&AgentSpec) -> Result<Arc<Agent>, RagoError> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct RegisteredAgent {
+    pub spec: AgentSpec,
+    pub agent: Arc<Agent>,
+}
+
+/// Lock-free hot-reloadable registry of live `Agent` instances backed by `ArcSwap`.
+#[derive(Clone)]
+pub struct AgentRegistry {
+    agents: Arc<ArcSwap<BTreeMap<String, RegisteredAgent>>>,
+    builder: AgentBuilderFn,
+}
+
+impl AgentRegistry {
+    pub fn new(builder: AgentBuilderFn) -> Self {
+        Self {
+            agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            builder,
+        }
+    }
+
+    /// Convenience builder creating agents using a shared `ProviderRegistry`, `ToolRegistry`,
+    /// `HookRegistry`, optional `SecurityGuard`, and optional `Storage`.
+    pub fn with_factory(
+        providers: ProviderRegistry,
+        tools: ToolRegistry,
+        hooks: HookRegistry,
+        security: Option<SecurityGuard>,
+        storage: Option<Arc<dyn Storage>>,
+    ) -> Self {
+        let builder: AgentBuilderFn = Arc::new(move |spec: &AgentSpec| {
+            let mut agent =
+                AgentFactory::from_spec(spec.clone(), &providers, tools.clone(), hooks.clone())?;
+            if let Some(sec) = &security {
+                agent = agent.with_security(sec.clone());
+            }
+            if let Some(store) = &storage {
+                agent = agent.with_storage(Arc::clone(store));
+            }
+            Ok(Arc::new(agent))
+        });
+        Self::new(builder)
+    }
+
+    /// Convenience builder using a single shared `Model` (ideal for tests or fixed on-prem deployments).
+    pub fn with_fixed_model(
+        model: Arc<dyn Model>,
+        tools: ToolRegistry,
+        hooks: HookRegistry,
+        security: Option<SecurityGuard>,
+        storage: Option<Arc<dyn Storage>>,
+    ) -> Self {
+        let builder: AgentBuilderFn = Arc::new(move |spec: &AgentSpec| {
+            let mut agent = Agent::new(
+                spec.clone(),
+                Arc::clone(&model),
+                tools.clone(),
+                hooks.clone(),
+            );
+            if let Some(sec) = &security {
+                agent = agent.with_security(sec.clone());
+            }
+            if let Some(store) = &storage {
+                agent = agent.with_storage(Arc::clone(store));
+            }
+            Ok(Arc::new(agent))
+        });
+        Self::new(builder)
+    }
+
+    /// Atomically upserts an `Agent` built from `spec` without blocking readers.
+    pub fn upsert_spec(&self, spec: AgentSpec) -> Result<AgentSpec, RagoError> {
+        spec.validate()?;
+        let agent = (self.builder)(&spec)?;
+        self.upsert_agent(spec.clone(), agent);
+        Ok(spec)
+    }
+
+    /// Atomically inserts a pre-built `Agent` into the `ArcSwap` map.
+    pub fn upsert_agent(&self, spec: AgentSpec, agent: Arc<Agent>) {
+        let mut next = (**self.agents.load()).clone();
+        next.insert(spec.id.clone(), RegisteredAgent { spec, agent });
+        self.agents.store(Arc::new(next));
+    }
+
+    pub fn get(&self, agent_id: &str) -> Option<RegisteredAgent> {
+        self.agents.load().get(agent_id).cloned()
+    }
+
+    pub fn list_specs(&self) -> Vec<AgentSpec> {
+        self.agents
+            .load()
+            .values()
+            .map(|r| r.spec.clone())
+            .collect()
+    }
+
+    /// Loads all `*.yaml`, `*.yml`, and `*.json` `AgentSpec` files from `dir` and atomically swaps
+    /// them into the live registry (zero-downtime hot reload).
+    pub fn reload_from_dir(&self, dir: impl AsRef<Path>) -> Result<usize, RagoError> {
+        let dir = dir.as_ref();
+        if !dir.exists() {
+            return Ok(0);
+        }
+        let entries = std::fs::read_dir(dir).map_err(|e| {
+            RagoError::InvalidSpec(format!(
+                "failed reading agent spec dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+
+        let mut next = (**self.agents.load()).clone();
+        let mut loaded = 0usize;
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| RagoError::InvalidSpec(e.to_string()))?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let spec = match ext.as_str() {
+                "yaml" | "yml" => AgentSpec::from_yaml_file(&path)?,
+                "json" => {
+                    let raw = std::fs::read_to_string(&path).map_err(|e| {
+                        RagoError::InvalidSpec(format!("failed reading {}: {e}", path.display()))
+                    })?;
+                    AgentSpec::from_json_str(&raw)?
+                }
+                _ => continue,
+            };
+            let agent = (self.builder)(&spec)?;
+            next.insert(spec.id.clone(), RegisteredAgent { spec, agent });
+            loaded += 1;
+        }
+
+        self.agents.store(Arc::new(next));
+        Ok(loaded)
+    }
+
+    /// Starts a filesystem watcher (`notify`) on `dir` that automatically triggers `reload_from_dir`
+    /// whenever an agent spec YAML/JSON file is created or modified.
+    /// Keep the returned `RecommendedWatcher` alive for the lifetime of the server.
+    pub fn watch_dir(&self, dir: impl AsRef<Path>) -> Result<RecommendedWatcher, RagoError> {
+        let watch_path: PathBuf = dir.as_ref().to_path_buf();
+        let registry = self.clone();
+        let dir_for_cb = watch_path.clone();
+
+        let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if res.is_ok()
+                && let Err(err) = registry.reload_from_dir(&dir_for_cb)
+            {
+                tracing::warn!(error = %err, "hot-reload of agent specs failed");
+            }
+        })
+        .map_err(|e| RagoError::Internal(format!("failed creating spec watcher: {e}")))?;
+
+        watcher
+            .watch(&watch_path, RecursiveMode::NonRecursive)
+            .map_err(|e| RagoError::Internal(format!("failed watching spec dir: {e}")))?;
+        Ok(watcher)
+    }
+}

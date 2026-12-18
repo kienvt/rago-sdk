@@ -1,0 +1,13 @@
+error: #[tool] can only be applied to an `async fn`
+ --> tests/ui/fail_sync_fn.rs:5:1
+  |
+5 | fn not_async_tool(x: i32) -> Result<String, RagoError> {
+  | ^^
+
+warning: unused import: `rago_core::RagoError`
+ --> tests/ui/fail_sync_fn.rs:1:5
+  |
+1 | use rago_core::RagoError;
+  |     ^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

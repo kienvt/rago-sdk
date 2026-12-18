@@ -1,0 +1,1171 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use futures::future::join_all;
+use futures::stream::{BoxStream, StreamExt};
+use rago_core::{
+    AgentSpec, AuditRecord, ComplianceIncident, ContentPart, DataClassification, HookRegistry,
+    Member, Message, Model, ModelRequest, ModelStreamChunk, RagoError, RouteRequest, RunCheckpoint,
+    RunContext, RunEvent, RunInput, RunOutput, Storage, StructuredOutputSpec, TokenUsage, Tool,
+    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
+};
+use rago_guardian::{GuardedSession, GuardianConfig, ScrubAction, UnmaskPolicy};
+use rago_provider::ProviderRegistry;
+use rago_security::{
+    ApprovalDecision, AuditSink, BudgetSnapshot, BudgetTracker, PolicyAction, PolicyDecision,
+    SecurityGuard,
+};
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::compaction::{ContextCompactor, SlidingWindowCompactor, floor_char_boundary};
+
+/// Default global UTF-8 byte cap applied to any tool result (including MCP/RAG/custom tools)
+/// before appending to conversation history, preventing runaway context token explosions.
+pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 16_384;
+
+/// Registry of tools available to an `Agent`.
+#[derive(Clone, Default)]
+pub struct ToolRegistry {
+    tools: BTreeMap<String, Arc<dyn Tool>>,
+}
+
+impl ToolRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register<T: Tool + 'static>(&mut self, tool: T) -> &mut Self {
+        self.register_arc(Arc::new(tool))
+    }
+
+    pub fn register_arc(&mut self, tool: Arc<dyn Tool>) -> &mut Self {
+        let name = tool.definition().name;
+        self.tools.insert(name, tool);
+        self
+    }
+
+    pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        self.tools.get(name).cloned()
+    }
+
+    pub fn definitions(&self) -> Vec<ToolDefinition> {
+        self.tools.values().map(|t| t.definition()).collect()
+    }
+
+    pub fn capabilities(&self) -> Vec<ToolCapability> {
+        let mut caps: Vec<ToolCapability> = self
+            .tools
+            .values()
+            .flat_map(|t| t.definition().capabilities)
+            .collect();
+        caps.sort();
+        caps.dedup();
+        caps
+    }
+}
+
+/// Serialized checkpoint payload stored in `Storage` when an `Agent` pauses for HITL approval.
+/// Plaintext PII/secrets are NEVER persisted here — messages contain only masked placeholders.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AgentCheckpointState {
+    messages: Vec<Message>,
+    pending_tool_calls: Vec<ToolCallRequest>,
+    approved_prefix_results: Vec<(String, ToolOutput)>,
+    budget_snapshot: BudgetSnapshot,
+    total_usage: TokenUsage,
+    structured_output: Option<StructuredOutputSpec>,
+    approval_target_tool: String,
+    approval_cache_key: String,
+}
+
+/// Single-Agent runtime executing multi-turn streaming loops with:
+/// - Ingress/Egress `rago-guardian` defense (`GuardedSession` / `GuardedStream`)
+/// - `rago-security` governance (`PolicyGate`, `Taint`, `BudgetTracker`, `CircuitBreaker`, `AuditSink`)
+/// - Durable HITL `pause` & `resume` via `Storage`
+/// - Parallel tool calls (`join_all`) and context compaction
+#[derive(Clone)]
+pub struct Agent {
+    spec: AgentSpec,
+    model: Arc<dyn Model>,
+    providers: Option<ProviderRegistry>,
+    tools: ToolRegistry,
+    hooks: HookRegistry,
+    compactor: Arc<dyn ContextCompactor>,
+    capabilities: Vec<ToolCapability>,
+    guardian_config: Option<GuardianConfig>,
+    security: Option<SecurityGuard>,
+    storage: Option<Arc<dyn Storage>>,
+    max_tool_output_bytes: usize,
+}
+
+impl Agent {
+    pub fn new(
+        spec: AgentSpec,
+        model: Arc<dyn Model>,
+        tools: ToolRegistry,
+        hooks: HookRegistry,
+    ) -> Self {
+        let capabilities = tools.capabilities();
+        let guardian_config = if spec.guardian.enabled {
+            Some(guardian_config_from_spec(&spec))
+        } else {
+            None
+        };
+        Self {
+            spec,
+            model,
+            providers: None,
+            tools,
+            hooks,
+            compactor: Arc::new(SlidingWindowCompactor::default()),
+            capabilities,
+            guardian_config,
+            security: None,
+            storage: None,
+            max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+        }
+    }
+
+    /// Sets the global UTF-8 byte cap applied to every tool result before appending to history.
+    /// Set to `0` to disable global truncation.
+    pub fn with_max_tool_output_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_tool_output_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_provider_registry(mut self, providers: ProviderRegistry) -> Self {
+        self.providers = Some(providers);
+        self
+    }
+
+    pub fn with_compactor(mut self, compactor: Arc<dyn ContextCompactor>) -> Self {
+        self.compactor = compactor;
+        self
+    }
+
+    pub fn with_guardian_config(mut self, config: Option<GuardianConfig>) -> Self {
+        self.guardian_config = config;
+        self
+    }
+
+    pub fn with_security(mut self, security: SecurityGuard) -> Self {
+        self.security = Some(security);
+        self
+    }
+
+    pub fn with_storage(mut self, storage: Arc<dyn Storage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Returns a cloned `Agent` switched to a different `Model` implementation and updated spec model IDs
+    /// (used by TUI `/model` switching without mutating other sessions).
+    pub fn with_model(mut self, model: Arc<dyn Model>) -> Self {
+        self.spec.model.provider = model.provider_id().to_string();
+        self.spec.model.model_id = model.model_id().to_string();
+        self.model = model;
+        self
+    }
+
+    /// Returns a reference to the agent's active `SecurityGuard` (if configured).
+    pub fn security(&self) -> Option<&SecurityGuard> {
+        self.security.as_ref()
+    }
+
+    pub fn spec(&self) -> &AgentSpec {
+        &self.spec
+    }
+
+    /// Executes the agent and deserializes the structured JSON output into `T`.
+    pub async fn run_typed<T>(&self, ctx: RunContext, input: RunInput) -> Result<T, RagoError>
+    where
+        T: DeserializeOwned + JsonSchema,
+    {
+        let schema = schemars::schema_for!(T);
+        let schema_value = serde_json::to_value(schema)?;
+        let raw_name = std::any::type_name::<T>()
+            .rsplit("::")
+            .next()
+            .unwrap_or("TypedOutput");
+        let sanitized_name: String = raw_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+
+        let structured = StructuredOutputSpec {
+            name: sanitized_name,
+            schema: schema_value,
+            strict: true,
+        };
+        let output = self
+            .run(ctx, input.with_structured_output(structured))
+            .await?;
+        let parsed: T = serde_json::from_str(&output.text)?;
+        Ok(parsed)
+    }
+
+    /// Resumes a paused HITL run from durable `Storage` using the human `ApprovalDecision`.
+    /// Works identically even after a full process restart in a fresh `Agent` instance.
+    pub async fn resume(
+        &self,
+        ctx: RunContext,
+        checkpoint_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<RunOutput, RagoError> {
+        self.resume_with_feedback(ctx, checkpoint_id, decision, None)
+            .await
+    }
+
+    /// Resumes a paused HITL run with optional human guidance/feedback (used by `[E]` Deny + Feedback
+    /// in `rago-tui` and `/deny <cp> <reason>` in gateways).
+    pub async fn resume_with_feedback(
+        &self,
+        ctx: RunContext,
+        checkpoint_id: &str,
+        decision: ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Result<RunOutput, RagoError> {
+        let mut stream = self
+            .resume_stream_with_feedback(ctx, checkpoint_id, decision, feedback)
+            .await?;
+        collect_stream_output(&mut stream).await
+    }
+
+    /// Streaming variant of `resume()`.
+    pub async fn resume_stream(
+        &self,
+        ctx: RunContext,
+        checkpoint_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        self.resume_stream_with_feedback(ctx, checkpoint_id, decision, None)
+            .await
+    }
+
+    /// Streaming variant of `resume_with_feedback()`.
+    pub async fn resume_stream_with_feedback(
+        &self,
+        mut ctx: RunContext,
+        checkpoint_id: &str,
+        decision: ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        let storage = self.storage.as_ref().ok_or_else(|| {
+            RagoError::Storage("cannot resume checkpoint without configured Storage".to_string())
+        })?;
+        let cp = storage
+            .load_checkpoint(checkpoint_id)
+            .await?
+            .ok_or_else(|| RagoError::Storage(format!("checkpoint '{checkpoint_id}' not found")))?;
+
+        let state: AgentCheckpointState = serde_json::from_value(cp.state_json)?;
+        ctx.run_id = cp.run_id;
+        ctx.session_id = cp.session_id;
+        ctx.tenant_id = cp.tenant_id;
+        ctx.elevate_taint(cp.taint);
+        ctx.elevate_data_classification(cp.data_classification);
+
+        let agent = self.clone();
+        let (tx, rx) = mpsc::channel::<Result<RunEvent, RagoError>>(128);
+
+        tokio::spawn(async move {
+            let result =
+                execute_resumed_loop(&agent, &mut ctx, state, decision, feedback, &tx).await;
+            handle_loop_result(&agent, &ctx, result, &tx).await;
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(stream.boxed())
+    }
+
+    fn resolve_routed_model(
+        &self,
+        provider_id: &str,
+        model_id: &str,
+    ) -> Result<Arc<dyn Model>, RagoError> {
+        if provider_id == self.model.provider_id() && model_id == self.model.model_id() {
+            return Ok(Arc::clone(&self.model));
+        }
+        if let Some(providers) = &self.providers {
+            let mut spec = self.spec.model.clone();
+            spec.provider = provider_id.to_string();
+            spec.model_id = model_id.to_string();
+            return providers.resolve_model(&spec);
+        }
+        Ok(Arc::clone(&self.model))
+    }
+
+    fn effective_audit_sink(&self) -> AuditSink {
+        if let Some(sec) = &self.security {
+            sec.audit_sink.clone()
+        } else {
+            AuditSink::new(self.storage.clone(), Arc::clone(&self.hooks.audit_exporter))
+        }
+    }
+}
+
+fn guardian_config_from_spec(spec: &AgentSpec) -> GuardianConfig {
+    GuardianConfig {
+        brand_name: spec.brand_name.clone(),
+        enable_mask_vault: spec.guardian.mask_pii,
+        enable_canary: spec.guardian.canary,
+        model_identity_action: ScrubAction::Rewrite,
+        unmask_policy: UnmaskPolicy::UnmaskAuthorized,
+        ..Default::default()
+    }
+}
+
+async fn collect_stream_output(
+    stream: &mut BoxStream<'static, Result<RunEvent, RagoError>>,
+) -> Result<RunOutput, RagoError> {
+    let mut final_output: Option<RunOutput> = None;
+    let mut paused_cp: Option<String> = None;
+
+    while let Some(evt) = stream.next().await {
+        match evt? {
+            RunEvent::RunCompleted { output } => {
+                final_output = Some(output);
+            }
+            RunEvent::RunPaused { checkpoint_id } => {
+                paused_cp = Some(checkpoint_id);
+            }
+            RunEvent::RunFailed { .. } => {
+                // The concrete `Err(RagoError)` follows right after `RunFailed` in the channel.
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(output) = final_output {
+        return Ok(output);
+    }
+    if let Some(checkpoint_id) = paused_cp {
+        return Err(RagoError::ApprovalRequired { checkpoint_id });
+    }
+    Err(RagoError::Internal(
+        "agent stream ended without RunCompleted or RunPaused event".to_string(),
+    ))
+}
+
+async fn handle_loop_result(
+    agent: &Agent,
+    ctx: &RunContext,
+    result: Result<(), RagoError>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) {
+    if let Err(err) = result {
+        if let RagoError::GuardianBlocked { ref reason_code } = err {
+            let _ = tx
+                .send(Ok(RunEvent::GuardianIntervention {
+                    kind: "guardian".to_string(),
+                    action: "block".to_string(),
+                    reason_code: reason_code.clone(),
+                }))
+                .await;
+            let severity = if ctx.data_classification >= DataClassification::Level3Confidential
+                || matches!(
+                    reason_code.as_str(),
+                    "canary_leak" | "canary_tool_exfiltration" | "system_prompt_ngram_leak"
+                ) {
+                "critical"
+            } else {
+                "high"
+            };
+            let incident = ComplianceIncident {
+                incident_id: format!("inc_{}", Uuid::new_v4()),
+                severity: severity.to_string(),
+                category: format!("guardian_block:{reason_code}"),
+                summary: format!(
+                    "Guardian blocked execution (reason_code={reason_code}, data_level={})",
+                    u8::from(ctx.data_classification)
+                ),
+                tenant_id: ctx.tenant_id.clone(),
+                run_id: ctx.run_id.clone(),
+            };
+            let _ = agent.hooks.compliance.on_incident(&incident).await;
+        }
+        let _ = tx
+            .send(Ok(RunEvent::RunFailed {
+                error_code: err.safe_code().to_string(),
+                safe_message: err.to_string(),
+            }))
+            .await;
+        let _ = tx.send(Err(err)).await;
+    }
+}
+
+#[async_trait]
+impl Member for Agent {
+    fn id(&self) -> &str {
+        &self.spec.id
+    }
+
+    fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    fn capabilities(&self) -> &[ToolCapability] {
+        &self.capabilities
+    }
+
+    #[tracing::instrument(skip_all, fields(agent_id = %self.spec.id, run_id = %ctx.run_id))]
+    async fn run(&self, ctx: RunContext, input: RunInput) -> Result<RunOutput, RagoError> {
+        let mut stream = self.run_stream(ctx, input).await?;
+        collect_stream_output(&mut stream).await
+    }
+
+    #[tracing::instrument(skip_all, fields(agent_id = %self.spec.id, run_id = %ctx.run_id))]
+    async fn run_stream(
+        &self,
+        mut ctx: RunContext,
+        input: RunInput,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        let agent = self.clone();
+        let (tx, rx) = mpsc::channel::<Result<RunEvent, RagoError>>(128);
+
+        tokio::spawn(async move {
+            let result = execute_fresh_loop(&agent, &mut ctx, input, &tx).await;
+            handle_loop_result(&agent, &ctx, result, &tx).await;
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        Ok(stream.boxed())
+    }
+}
+
+async fn execute_fresh_loop(
+    agent: &Agent,
+    ctx: &mut RunContext,
+    input: RunInput,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    ctx.elevate_data_classification(agent.spec.data_classification);
+
+    let _ = tx
+        .send(Ok(RunEvent::RunStarted {
+            run_id: ctx.run_id.clone(),
+            session_id: ctx.session_id.clone(),
+            agent_id: agent.spec.id.clone(),
+        }))
+        .await;
+
+    let directive = agent
+        .hooks
+        .compliance
+        .on_run_start(ctx, &agent.spec)
+        .await?;
+    if let Some(level) = directive.elevated_classification {
+        ctx.elevate_data_classification(level);
+    }
+    if directive.force_hitl {
+        ctx.metadata.insert(
+            "rago.compliance.force_hitl".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    if directive.require_watermark {
+        ctx.metadata.insert(
+            "rago.compliance.require_watermark".to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+    for (k, v) in directive.metadata {
+        ctx.metadata.insert(k, serde_json::Value::String(v));
+    }
+
+    let guardian = agent.guardian_config.as_ref().map(|cfg| {
+        GuardedSession::new(
+            cfg.clone(),
+            &agent.spec.instructions,
+            agent.hooks.pii_detectors.clone(),
+        )
+    });
+
+    // Ingress Guardian: normalize, block prompt injections, mask PII/secrets.
+    let user_text = if let Some(g) = &guardian {
+        let res = g.guard_ingress(&input.message).await?;
+        res.sanitized_text
+    } else {
+        input.message
+    };
+
+    let mut messages = input.history;
+    let user_msg = Message::user(user_text);
+    if let Some(store) = &agent.storage {
+        store.append_message(&ctx.session_id, &user_msg).await?;
+    }
+    messages.push(user_msg);
+
+    let mut effective_budget = agent.spec.budget.clone();
+    if let Some(v) = ctx
+        .metadata
+        .get("rago.budget.max_turns")
+        .and_then(|v| v.as_u64())
+        && let Ok(turns) = u32::try_from(v)
+    {
+        effective_budget.max_turns = effective_budget.max_turns.min(turns);
+    }
+    if let Some(tokens) = ctx
+        .metadata
+        .get("rago.budget.max_tokens")
+        .and_then(|v| v.as_u64())
+        && tokens > 0
+    {
+        effective_budget.max_tokens = if effective_budget.max_tokens == 0 {
+            tokens
+        } else {
+            effective_budget.max_tokens.min(tokens)
+        };
+    }
+    if let Some(cost) = ctx
+        .metadata
+        .get("rago.budget.max_cost_usd")
+        .and_then(|v| v.as_f64())
+        && cost > 0.0
+    {
+        effective_budget.max_cost_usd = if effective_budget.max_cost_usd <= 0.0 {
+            cost
+        } else {
+            effective_budget.max_cost_usd.min(cost)
+        };
+    }
+
+    let budget = BudgetTracker::from_spec(&effective_budget);
+    run_turns(
+        agent,
+        ctx,
+        guardian,
+        messages,
+        budget,
+        TokenUsage::default(),
+        input.structured_output,
+        tx,
+    )
+    .await
+}
+
+async fn execute_resumed_loop(
+    agent: &Agent,
+    ctx: &mut RunContext,
+    mut state: AgentCheckpointState,
+    decision: ApprovalDecision,
+    feedback: Option<String>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    let _ = tx
+        .send(Ok(RunEvent::RunStarted {
+            run_id: ctx.run_id.clone(),
+            session_id: ctx.session_id.clone(),
+            agent_id: agent.spec.id.clone(),
+        }))
+        .await;
+
+    let audit_sink = agent.effective_audit_sink();
+    let audit = AuditRecord::new(
+        &ctx.tenant_id,
+        &ctx.run_id,
+        &agent.spec.id,
+        "hitl_resume",
+        format!("{decision:?}").to_lowercase(),
+    );
+    audit_sink.emit(&audit).await?;
+
+    if decision == ApprovalDecision::ApproveSession
+        && let Some(sec) = &agent.security
+    {
+        sec.session_cache.approve(&state.approval_cache_key);
+    }
+
+    // Apply previously completed prefix results from the paused turn.
+    for (call_id, out) in state.approved_prefix_results.drain(..) {
+        ctx.elevate_taint(out.taint);
+        let msg = Message::tool_result(call_id, out.content, out.is_error);
+        if let Some(store) = &agent.storage {
+            store.append_message(&ctx.session_id, &msg).await?;
+        }
+        state.messages.push(msg);
+    }
+
+    // Handle pending tool calls according to human ApprovalDecision.
+    let pending = std::mem::take(&mut state.pending_tool_calls);
+    match decision {
+        ApprovalDecision::Deny => {
+            for call in pending {
+                let denied_msg = match feedback.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(fb) => format!(
+                        "Human operator denied execution of tool '{}' with guidance: {fb}",
+                        call.name
+                    ),
+                    None => format!("Human operator denied execution of tool '{}'.", call.name),
+                };
+                let _ = tx
+                    .send(Ok(RunEvent::ToolCallCompleted {
+                        call_id: call.call_id.clone(),
+                        tool_name: call.name.clone(),
+                        is_error: true,
+                        duration_ms: 0,
+                    }))
+                    .await;
+                let msg = Message::tool_result(call.call_id, denied_msg, true);
+                if let Some(store) = &agent.storage {
+                    store.append_message(&ctx.session_id, &msg).await?;
+                }
+                state.messages.push(msg);
+            }
+        }
+        ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
+            // Execute the approved pending calls (first call was the one requiring approval).
+            execute_approved_tool_batch(agent, ctx, &pending, &mut state.messages, tx).await?;
+        }
+    }
+
+    // Fresh Guardian session in resumed process (placeholders not in RAM stay safely redacted).
+    let guardian = agent.guardian_config.as_ref().map(|cfg| {
+        GuardedSession::new(
+            cfg.clone(),
+            &agent.spec.instructions,
+            agent.hooks.pii_detectors.clone(),
+        )
+    });
+
+    let budget = BudgetTracker::from_snapshot(state.budget_snapshot);
+    run_turns(
+        agent,
+        ctx,
+        guardian,
+        state.messages,
+        budget,
+        state.total_usage,
+        state.structured_output,
+        tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_turns(
+    agent: &Agent,
+    ctx: &mut RunContext,
+    guardian: Option<GuardedSession>,
+    mut messages: Vec<Message>,
+    budget: BudgetTracker,
+    mut total_usage: TokenUsage,
+    structured_output: Option<StructuredOutputSpec>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    // Pre-filter tool definitions by `ctx.allowed_capabilities` so restricted sub-agents
+    // never pay prompt schema tokens for tools they cannot call (runtime gate still enforces defense-in-depth).
+    let tool_defs: Vec<ToolDefinition> = agent
+        .tools
+        .definitions()
+        .into_iter()
+        .filter(|def| match &ctx.allowed_capabilities {
+            Some(allowed) => def.capabilities.iter().all(|c| allowed.contains(c)),
+            None => true,
+        })
+        .collect();
+    let prompt_cache_key = format!("rago:{}:{}", ctx.tenant_id, agent.spec.id);
+    let max_parallel = agent.spec.budget.max_parallel_tools.max(1);
+    let audit_sink = agent.effective_audit_sink();
+
+    loop {
+        if ctx.cancel.is_cancelled() {
+            return Err(RagoError::Cancelled);
+        }
+
+        let turn = budget.record_turn()?;
+        agent.compactor.compact(&mut messages);
+
+        let route = agent
+            .hooks
+            .model_router
+            .select_route(
+                ctx,
+                &RouteRequest {
+                    default_provider: agent.spec.model.provider.clone(),
+                    default_model_id: agent.spec.model.model_id.clone(),
+                    data_classification: ctx.data_classification,
+                    tenant_id: ctx.tenant_id.clone(),
+                },
+            )
+            .await?;
+
+        let active_model = agent.resolve_routed_model(&route.provider_id, &route.model_id)?;
+
+        let effective_instructions = match &guardian {
+            Some(g) => g.protected_system_prompt(&agent.spec.instructions),
+            None => agent.spec.instructions.clone(),
+        };
+
+        let req = ModelRequest {
+            model_id: route.model_id,
+            instructions: Some(effective_instructions),
+            messages: messages.clone(),
+            tools: tool_defs.clone(),
+            temperature: agent.spec.model.temperature,
+            max_output_tokens: agent.spec.model.max_output_tokens,
+            structured_output: structured_output.clone(),
+            prompt_cache_key: Some(prompt_cache_key.clone()),
+        };
+
+        let stream_cancel = ctx.cancel.child_token();
+        let raw_stream = active_model
+            .generate_stream(req, stream_cancel.clone())
+            .await?;
+
+        let mut model_stream = match &guardian {
+            Some(g) => g.guard_stream(raw_stream, stream_cancel.clone()),
+            None => raw_stream,
+        };
+
+        let mut turn_text = String::new();
+        let mut turn_tool_calls = Vec::new();
+        let mut turn_usage = TokenUsage::default();
+
+        while let Some(chunk_res) = model_stream.next().await {
+            let chunk = chunk_res?;
+            if ctx.cancel.is_cancelled() {
+                return Err(RagoError::Cancelled);
+            }
+            match chunk {
+                ModelStreamChunk::TextDelta(delta) => {
+                    turn_text.push_str(&delta);
+                    let _ = tx.send(Ok(RunEvent::TextDelta { text: delta })).await;
+                }
+                ModelStreamChunk::ToolCall(tc) => {
+                    turn_tool_calls.push(tc);
+                }
+                ModelStreamChunk::Usage(u) => {
+                    turn_usage.add_assign(u);
+                }
+                ModelStreamChunk::Done => break,
+            }
+        }
+
+        total_usage.add_assign(turn_usage);
+        budget.record_usage(turn_usage, 0.0)?;
+        if turn_usage.total_tokens > 0 {
+            let _ = tx
+                .send(Ok(RunEvent::UsageUpdated {
+                    usage: total_usage,
+                    estimated_cost_usd: budget.snapshot().cost_usd_used,
+                }))
+                .await;
+        }
+
+        if turn_tool_calls.is_empty() {
+            let assistant_msg = Message::assistant(turn_text.clone());
+            if let Some(store) = &agent.storage {
+                store
+                    .append_message(&ctx.session_id, &assistant_msg)
+                    .await?;
+            }
+            messages.push(assistant_msg);
+
+            let raw_output = RunOutput {
+                run_id: ctx.run_id.clone(),
+                text: turn_text,
+                usage: total_usage,
+                turns: turn,
+                messages,
+                metadata: BTreeMap::new(),
+            };
+            let finalized = agent
+                .hooks
+                .compliance
+                .on_egress_finalize(ctx, raw_output)
+                .await?;
+
+            let audit = AuditRecord::new(
+                &ctx.tenant_id,
+                &ctx.run_id,
+                &agent.spec.id,
+                "agent_run",
+                "completed",
+            );
+            audit_sink.emit(&audit).await?;
+
+            let _ = tx
+                .send(Ok(RunEvent::RunCompleted { output: finalized }))
+                .await;
+            return Ok(());
+        }
+
+        // Record assistant turn containing text + tool calls.
+        let mut assistant_parts = Vec::new();
+        if !turn_text.is_empty() {
+            assistant_parts.push(ContentPart::Text { text: turn_text });
+        }
+        for tc in &turn_tool_calls {
+            assistant_parts.push(ContentPart::ToolCall(tc.clone()));
+            let _ = tx
+                .send(Ok(RunEvent::ToolCallRequested {
+                    call_id: tc.call_id.clone(),
+                    tool_name: tc.name.clone(),
+                    args_redacted: tc.arguments.clone(),
+                }))
+                .await;
+        }
+        let assistant_msg = Message::assistant_with_parts(assistant_parts);
+        if let Some(store) = &agent.storage {
+            store
+                .append_message(&ctx.session_id, &assistant_msg)
+                .await?;
+        }
+        messages.push(assistant_msg);
+
+        // Evaluate security policies, circuit breaker, and taint escalation BEFORE executing tools.
+        let mut allowed_calls = Vec::new();
+        let mut immediate_denied: Vec<(ToolCallRequest, String)> = Vec::new();
+        let mut pause_request: Option<(usize, ToolCapability, String, String)> = None;
+
+        for (idx, tc) in turn_tool_calls.iter().enumerate() {
+            let caps = agent
+                .tools
+                .get(&tc.name)
+                .map(|t| t.definition().capabilities)
+                .unwrap_or_default();
+
+            // Enforce Least-Privilege Inheritance: a sub-agent can NEVER invoke a capability
+            // outside `ctx.allowed_capabilities`, regardless of local PolicyGate settings.
+            if let Some(ref allowed_caps) = ctx.allowed_capabilities
+                && let Some(forbidden_cap) = caps.iter().find(|c| !allowed_caps.contains(c))
+            {
+                let reason = format!(
+                    "capability {forbidden_cap:?} is not permitted by parent least-privilege context"
+                );
+                let audit = AuditRecord::new(
+                    &ctx.tenant_id,
+                    &ctx.run_id,
+                    &agent.spec.id,
+                    format!("least_privilege_deny:{}", tc.name),
+                    "denied",
+                );
+                audit_sink.emit(&audit).await?;
+                immediate_denied.push((tc.clone(), reason));
+                continue;
+            }
+
+            let compliance_force_hitl = ctx
+                .metadata
+                .get("rago.compliance.force_hitl")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let is_mutating_or_external = caps.iter().any(|c| {
+                matches!(
+                    c,
+                    ToolCapability::WriteFs
+                        | ToolCapability::ExecShell
+                        | ToolCapability::Network
+                        | ToolCapability::ExternalWrite
+                )
+            });
+
+            if let Some(sec) = &agent.security {
+                sec.circuit_breaker.check_call(&tc.name, &tc.arguments)?;
+                let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments);
+                let eval = sec.evaluate_action(&action, ctx.taint);
+
+                let effective_decision = if compliance_force_hitl
+                    && is_mutating_or_external
+                    && eval.decision == PolicyDecision::Allow
+                {
+                    PolicyDecision::Ask
+                } else {
+                    eval.decision
+                };
+
+                match effective_decision {
+                    PolicyDecision::Allow => {
+                        allowed_calls.push(tc.clone());
+                    }
+                    PolicyDecision::Deny => {
+                        let audit = AuditRecord::new(
+                            &ctx.tenant_id,
+                            &ctx.run_id,
+                            &agent.spec.id,
+                            format!("tool_deny:{}", tc.name),
+                            "denied",
+                        );
+                        audit_sink.emit(&audit).await?;
+                        immediate_denied.push((tc.clone(), eval.reason));
+                    }
+                    PolicyDecision::Ask => {
+                        let primary_cap = caps
+                            .first()
+                            .copied()
+                            .unwrap_or(ToolCapability::ExternalWrite);
+                        let ask_reason = if compliance_force_hitl
+                            && eval.decision == PolicyDecision::Allow
+                        {
+                            format!(
+                                "Mandatory HITL required by compliance directive (high-risk AI tier) for tool '{}'",
+                                tc.name
+                            )
+                        } else {
+                            eval.reason
+                        };
+                        pause_request =
+                            Some((idx, primary_cap, ask_reason, action.approval_cache_key()));
+                        break;
+                    }
+                }
+            } else if compliance_force_hitl && is_mutating_or_external {
+                let primary_cap = caps
+                    .first()
+                    .copied()
+                    .unwrap_or(ToolCapability::ExternalWrite);
+                let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments);
+                pause_request = Some((
+                    idx,
+                    primary_cap,
+                    format!(
+                        "Mandatory HITL required by compliance directive (high-risk AI tier) for tool '{}'",
+                        tc.name
+                    ),
+                    action.approval_cache_key(),
+                ));
+                break;
+            } else {
+                allowed_calls.push(tc.clone());
+            }
+        }
+
+        // If any call requires human approval, save checkpoint and pause cleanly!
+        if let Some((ask_idx, primary_cap, reason, cache_key)) = pause_request {
+            let mut prefix_results = Vec::new();
+            for (denied_call, denied_reason) in immediate_denied {
+                prefix_results.push((
+                    denied_call.call_id,
+                    ToolOutput::error(format!("Policy denied: {denied_reason}")),
+                ));
+            }
+
+            // Execute any already-approved earlier calls before pausing if desired, or keep simple:
+            if !allowed_calls.is_empty() {
+                let mut temp_msgs = Vec::new();
+                execute_approved_tool_batch(agent, ctx, &allowed_calls, &mut temp_msgs, tx).await?;
+                for m in temp_msgs {
+                    for part in m.content {
+                        if let ContentPart::ToolResult {
+                            call_id,
+                            output,
+                            is_error,
+                        } = part
+                        {
+                            prefix_results.push((
+                                call_id,
+                                ToolOutput {
+                                    content: output,
+                                    is_error,
+                                    taint: ctx.taint,
+                                    metadata: BTreeMap::new(),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+
+            let pending_calls = turn_tool_calls[ask_idx..].to_vec();
+            let target_tool = pending_calls
+                .first()
+                .map(|c| c.name.clone())
+                .unwrap_or_default();
+
+            let checkpoint_id = format!("cp_{}", Uuid::new_v4());
+            let cp_state = AgentCheckpointState {
+                messages,
+                pending_tool_calls: pending_calls,
+                approved_prefix_results: prefix_results,
+                budget_snapshot: budget.snapshot(),
+                total_usage,
+                structured_output,
+                approval_target_tool: target_tool.clone(),
+                approval_cache_key: cache_key,
+            };
+
+            let checkpoint = RunCheckpoint {
+                checkpoint_id: checkpoint_id.clone(),
+                run_id: ctx.run_id.clone(),
+                session_id: ctx.session_id.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                agent_id: agent.spec.id.clone(),
+                state_json: serde_json::to_value(&cp_state)?,
+                taint: ctx.taint,
+                data_classification: ctx.data_classification,
+                created_at: Utc::now(),
+            };
+
+            if let Some(store) = &agent.storage {
+                store.save_checkpoint(&checkpoint).await?;
+            } else {
+                return Err(RagoError::Storage(
+                    "PolicyGate returned Ask, but no Storage backend is configured for HITL checkpoint"
+                        .to_string(),
+                ));
+            }
+
+            let audit = AuditRecord::new(
+                &ctx.tenant_id,
+                &ctx.run_id,
+                &agent.spec.id,
+                format!("hitl_pause:{target_tool}"),
+                "paused",
+            );
+            audit_sink.emit(&audit).await?;
+
+            let _ = tx
+                .send(Ok(RunEvent::ApprovalRequired {
+                    checkpoint_id: checkpoint_id.clone(),
+                    tool_name: target_tool,
+                    capability: primary_cap,
+                    summary: reason,
+                    diff_preview: None,
+                }))
+                .await;
+            let _ = tx.send(Ok(RunEvent::RunPaused { checkpoint_id })).await;
+            return Ok(());
+        }
+
+        // Emit denied tool results first.
+        for (call, reason) in immediate_denied {
+            let _ = tx
+                .send(Ok(RunEvent::ToolCallCompleted {
+                    call_id: call.call_id.clone(),
+                    tool_name: call.name.clone(),
+                    is_error: true,
+                    duration_ms: 0,
+                }))
+                .await;
+            let msg = Message::tool_result(
+                call.call_id,
+                format!("Policy denied execution: {reason}"),
+                true,
+            );
+            if let Some(store) = &agent.storage {
+                store.append_message(&ctx.session_id, &msg).await?;
+            }
+            messages.push(msg);
+        }
+
+        // Execute all allowed tool calls in parallel batches.
+        for batch in allowed_calls.chunks(max_parallel) {
+            execute_approved_tool_batch(agent, ctx, batch, &mut messages, tx).await?;
+        }
+    }
+}
+
+async fn execute_approved_tool_batch(
+    agent: &Agent,
+    ctx: &mut RunContext,
+    batch: &[ToolCallRequest],
+    messages: &mut Vec<Message>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    let ctx_snapshot = ctx.clone();
+    let futs = batch.iter().map(|tc| {
+        let tools = agent.tools.clone();
+        let call = tc.clone();
+        let call_ctx = ctx_snapshot.clone();
+        async move {
+            let started = Instant::now();
+            let outcome = match tools.get(&call.name) {
+                Some(tool) => tool.execute(&call_ctx, call.arguments.clone()).await,
+                None => Err(RagoError::ToolNotFound {
+                    tool: call.name.clone(),
+                }),
+            };
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (call, outcome, duration_ms)
+        }
+    });
+
+    let results = join_all(futs).await;
+    for (call, outcome, duration_ms) in results {
+        let tool_output = match outcome {
+            Ok(out) => out,
+            Err(err) => ToolOutput::error(err.to_string()),
+        };
+
+        if let Some(sec) = &agent.security {
+            sec.circuit_breaker.record_outcome(tool_output.is_error)?;
+        }
+
+        ctx.elevate_taint(tool_output.taint);
+
+        // Dynamic High-Water Mark propagation from tool outputs (e.g., RAG retrieved docs).
+        if let Some(raw_level) = tool_output
+            .metadata
+            .get("max_data_classification")
+            .or_else(|| tool_output.metadata.get("data_classification"))
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u8::try_from(n).ok())
+            .and_then(|n| DataClassification::try_from(n).ok())
+        {
+            ctx.elevate_data_classification(raw_level);
+        }
+
+        // Accumulate retrieved citation anchors for Strict Grounded Citation verification.
+        if let Some(serde_json::Value::Array(new_citations)) =
+            tool_output.metadata.get("retrieved_citations")
+        {
+            let entry = ctx
+                .metadata
+                .entry("rago.retrieved_citations".to_string())
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+            if let serde_json::Value::Array(existing) = entry {
+                existing.extend(new_citations.iter().cloned());
+            }
+        }
+
+        let _ = tx
+            .send(Ok(RunEvent::ToolCallCompleted {
+                call_id: call.call_id.clone(),
+                tool_name: call.name.clone(),
+                is_error: tool_output.is_error,
+                duration_ms,
+            }))
+            .await;
+
+        let content = truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
+        let msg = Message::tool_result(call.call_id, content, tool_output.is_error);
+        if let Some(store) = &agent.storage {
+            store.append_message(&ctx.session_id, &msg).await?;
+        }
+        messages.push(msg);
+    }
+
+    Ok(())
+}
+
+fn truncate_tool_output_utf8(content: String, max_bytes: usize) -> String {
+    if max_bytes == 0 || content.len() <= max_bytes {
+        return content;
+    }
+    let original_bytes = content.len();
+    let cut = floor_char_boundary(&content, max_bytes);
+    let preview = &content[..cut];
+    format!(
+        "{preview}\n\n[tool output truncated: showing {cut}/{original_bytes} bytes to protect context budget]"
+    )
+}

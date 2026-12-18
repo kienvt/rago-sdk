@@ -1,0 +1,38 @@
+[package]
+name = "rago-harness"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+docker-sandbox = ["dep:bollard", "dep:futures"]
+
+[dependencies]
+rago-core.workspace = true
+rago-security.workspace = true
+async-trait.workspace = true
+bollard = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+globset.workspace = true
+ignore.workspace = true
+libc.workspace = true
+portable-pty.workspace = true
+regex.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tree-sitter.workspace = true
+tree-sitter-bash.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rago-agent.workspace = true
+rago-provider.workspace = true
+tempfile.workspace = true

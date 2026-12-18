@@ -1,0 +1,6 @@
+{
+  "name": "rago-security-guardian",
+  "version": "1.0.0",
+  "description": "Streaming Guardian defense (UTF-8 holdback, Canary, N-gram, MaskVault, ONNX) and PolicyGate/Taint/OS Sandbox harness security for Rago SDK.",
+  "author": "Rago SDK Team"
+}

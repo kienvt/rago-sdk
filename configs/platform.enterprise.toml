@@ -1,0 +1,34 @@
+# Rago SDK — Enterprise Profile Runtime Configuration (Dual-Toggle)
+# Compile with: cargo build -p rago-server --features enterprise
+
+[server]
+bind_addr = "0.0.0.0:8080"
+agent_specs_dir = "configs"
+require_auth = true
+profile = "enterprise"
+
+[telemetry]
+enabled = true
+service_name = "rago-enterprise-server"
+otlp_endpoint = "http://otel-collector.internal:4318/v1/traces"
+json_logs = true
+
+[modules]
+enterprise_routing = true
+air_gapped_only = false
+enterprise_iam = true
+document_acl = true
+enterprise_audit = true
+tamper_evident_audit = true
+
+[gov_vn]
+enforce_ai_risk_tier = false
+data_classification_hwm = false
+vn_pii_pack = false
+strict_grounded_mode = false
+admin_docs = false
+
+[gateways.channel_secrets]
+# Shared HMAC-SHA256 secrets for polyglot external gateways (Python/Go/Node)
+# telegram = "replace-via-env-or-vault"
+# zalo = "replace-via-env-or-vault"

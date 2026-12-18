@@ -1,0 +1,63 @@
+[package]
+name = "rago-examples"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "m1_cli_demo"
+path = "m1_cli_demo.rs"
+
+[[bin]]
+name = "m2_guardian_demo"
+path = "m2_guardian_demo.rs"
+
+[[bin]]
+name = "m2_hitl_resume_demo"
+path = "m2_hitl_resume_demo.rs"
+
+[[bin]]
+name = "m3_harness_sandbox_demo"
+path = "m3_harness_sandbox_demo.rs"
+
+[[bin]]
+name = "m3_mcp_skills_demo"
+path = "m3_mcp_skills_demo.rs"
+
+[[bin]]
+name = "m4_team_workflow_demo"
+path = "m4_team_workflow_demo.rs"
+
+[[bin]]
+name = "m4_rag_knowledge_demo"
+path = "m4_rag_knowledge_demo.rs"
+
+[[bin]]
+name = "m5_gateway_host_demo"
+path = "m5_gateway_host_demo.rs"
+
+[[bin]]
+name = "m6_enterprise_gov_demo"
+path = "m6_enterprise_gov_demo.rs"
+required-features = ["gov-vn"]
+
+[features]
+default = []
+gov-vn = ["rago/gov-vn", "rago/server"]
+
+[dependencies]
+rago = { path = "../crates/rago", features = ["standard"] }
+async-trait.workspace = true
+base64.workspace = true
+futures.workspace = true
+rago-core.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

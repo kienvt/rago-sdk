@@ -1,0 +1,26 @@
+[package]
+name = "rago-team"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rago-core.workspace = true
+rago-security.workspace = true
+async-trait.workspace = true
+futures.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+rago-agent.workspace = true
+rago-macros.workspace = true
+rago-provider.workspace = true
+schemars.workspace = true

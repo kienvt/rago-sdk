@@ -1,0 +1,135 @@
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use rago_core::RagoError;
+use serde::{Deserialize, Serialize};
+
+/// Top-level dual-toggle runtime configuration (`platform.toml`) for `rago-server`
+/// and Enterprise / Gov-VN modules.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlatformConfig {
+    #[serde(default)]
+    pub server: ServerConfig,
+    #[serde(default)]
+    pub telemetry: OtlpConfig,
+    #[serde(default)]
+    pub modules: EnterpriseModulesToggle,
+    #[serde(default)]
+    pub gov_vn: GovVnModulesToggle,
+    #[serde(default)]
+    pub gateways: GatewayBridgeConfig,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerConfig {
+    #[serde(default = "default_bind_addr")]
+    pub bind_addr: String,
+    #[serde(default)]
+    pub agent_specs_dir: Option<String>,
+    #[serde(default)]
+    pub require_auth: bool,
+    #[serde(default = "default_profile")]
+    pub profile: String,
+}
+
+fn default_bind_addr() -> String {
+    "127.0.0.1:8080".to_string()
+}
+
+fn default_profile() -> String {
+    "standard".to_string()
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            bind_addr: default_bind_addr(),
+            agent_specs_dir: None,
+            require_auth: false,
+            profile: default_profile(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OtlpConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    #[serde(default = "default_otlp_endpoint")]
+    pub otlp_endpoint: String,
+    #[serde(default)]
+    pub json_logs: bool,
+}
+
+fn default_service_name() -> String {
+    "rago-server".to_string()
+}
+
+fn default_otlp_endpoint() -> String {
+    "http://127.0.0.1:4318/v1/traces".to_string()
+}
+
+impl Default for OtlpConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            service_name: default_service_name(),
+            otlp_endpoint: default_otlp_endpoint(),
+            json_logs: false,
+        }
+    }
+}
+
+/// Runtime dual-toggle flags for `rago-enterprise`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnterpriseModulesToggle {
+    #[serde(default)]
+    pub enterprise_routing: bool,
+    #[serde(default)]
+    pub air_gapped_only: bool,
+    #[serde(default)]
+    pub enterprise_iam: bool,
+    #[serde(default)]
+    pub document_acl: bool,
+    #[serde(default)]
+    pub enterprise_audit: bool,
+    #[serde(default)]
+    pub tamper_evident_audit: bool,
+}
+
+/// Runtime dual-toggle flags for `rago-gov-vn`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovVnModulesToggle {
+    #[serde(default)]
+    pub enforce_ai_risk_tier: bool,
+    #[serde(default)]
+    pub data_classification_hwm: bool,
+    #[serde(default)]
+    pub vn_pii_pack: bool,
+    #[serde(default)]
+    pub strict_grounded_mode: bool,
+    #[serde(default)]
+    pub admin_docs: bool,
+}
+
+/// HMAC shared secrets per external polyglot gateway channel (`channel_id -> secret`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GatewayBridgeConfig {
+    #[serde(default)]
+    pub channel_secrets: BTreeMap<String, String>,
+}
+
+impl PlatformConfig {
+    pub fn from_toml_str(raw: &str) -> Result<Self, RagoError> {
+        toml::from_str(raw)
+            .map_err(|e| RagoError::InvalidSpec(format!("invalid platform.toml: {e}")))
+    }
+
+    pub fn from_toml_file(path: impl AsRef<Path>) -> Result<Self, RagoError> {
+        let content = std::fs::read_to_string(path.as_ref())
+            .map_err(|e| RagoError::InvalidSpec(format!("failed reading platform.toml: {e}")))?;
+        Self::from_toml_str(&content)
+    }
+}

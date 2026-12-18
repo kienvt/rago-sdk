@@ -1,0 +1,6 @@
+{
+  "name": "rago-rust-engineering",
+  "version": "1.0.0",
+  "description": "Rust workspace architecture, async OpenAI Responses provider SDK, proc-macro tools, and cargo quality/safety hooks for Rago SDK.",
+  "author": "Rago SDK Team"
+}

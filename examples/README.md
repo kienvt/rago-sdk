@@ -1,0 +1,55 @@
+# Rago SDK — Runnable Examples (`rago-examples`)
+
+Tất cả ví dụ chạy thử được tách riêng tại thư mục này và gọi trực tiếp qua public facade crate **`rago`** (giống hệt cách ứng dụng bên ngoài tích hợp Rago SDK).
+
+## Danh sách Ví dụ
+
+### Milestone 1 — Streaming Agent + `#[tool]` CLI Demo
+```bash
+cargo run -p rago-examples --bin m1_cli_demo -- --config configs/agent.example.yaml --mock
+```
+
+### Milestone 2 — Guardian Streaming Defense & SQLite HITL Resume
+```bash
+cargo run -p rago-examples --bin m2_guardian_demo
+cargo run -p rago-examples --bin m2_hitl_resume_demo -- --demo-all
+```
+
+### Milestone 3 — Terminal Harness OS Sandbox, MCP (`rmcp`) & `SKILL.md`
+```bash
+cargo run -p rago-examples --bin m3_harness_sandbox_demo
+cargo run -p rago-examples --bin m3_mcp_skills_demo
+```
+
+### Milestone 4 — Multi-Agent (`Team`, `Workflow`) & Pre-Filtered RAG (`KnowledgeBase`)
+```bash
+# Team 3 Agent (Coordinate + Least-Privilege) & Workflow (Parallel + Loop + SQLite Checkpoint)
+cargo run -p rago-examples --bin m4_team_workflow_demo
+
+# Dynamic Multi-Agent Autonomy (Supervisor Reflection, Swarm Handoff, Dynamic TaskBoard) & Cyclic StateGraph + Time-Travel Fork
+cargo run -p rago-examples --bin m4_autonomy_demo
+
+# Pre-Filtered RAG tiếng Việt (Điều/Khoản chunking + RagFilterHook ACL + search_knowledge)
+cargo run -p rago-examples --bin m4_rag_knowledge_demo
+```
+
+### Milestone 5 — Headless `GatewayHost` Demo & Standalone Coding-Agent Harness (`apps/rago-cli`)
+```bash
+# 1. Pure Headless SDK Multi-Channel GatewayHost Demo (cùng 1 AgentSpec cho Telegram + Zalo OA)
+cargo run -p rago-examples --bin m5_gateway_host_demo
+
+# 2. Standalone Coding-Agent Harness (`apps/rago-cli` — tách rời hoàn toàn khỏi SDK lõi)
+cargo run --manifest-path apps/rago-cli/Cargo.toml -- doctor
+cargo run --manifest-path apps/rago-cli/Cargo.toml -- debug-config
+cargo run --manifest-path apps/rago-cli/Cargo.toml -- --demo-headless
+cargo run --manifest-path apps/rago-cli/Cargo.toml
+```
+
+### Milestone 6 — Enterprise & Gov-VN Compliance Pack + `rago-server` Control Plane
+```bash
+# 1. End-to-End Enterprise & Gov-VN Compliance Demo (Air-Gapped, Doc-ACL, Multi-HITL, Luật AI, HWM, VN PII, Erasure, blake3 Audit)
+cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
+
+# 2. Khởi chạy AI Platform Control Plane (`rago-server` REST/SSE + OpenAPI + Hot-Reload)
+cargo run -p rago-server --features gov-vn -- configs/platform.gov-vn.toml
+```

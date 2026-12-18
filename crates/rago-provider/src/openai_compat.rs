@@ -1,0 +1,535 @@
+use std::collections::{BTreeMap, HashMap};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use eventsource_stream::Eventsource;
+use futures::stream::{BoxStream, StreamExt};
+use rago_core::{
+    ContentPart, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk, ProviderErrorCode,
+    RagoError, Role, TokenUsage, ToolCallRequest,
+};
+use reqwest::Client;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::retry::RetryPolicy;
+use crate::schema::normalize_strict_json_schema;
+use crate::scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CompatApiMode {
+    #[default]
+    ChatCompletions,
+}
+
+#[derive(Clone)]
+pub struct OpenAiCompatConfig {
+    pub base_url: String,
+    pub model_id: String,
+    pub api_key: Option<String>,
+    pub extra_headers: BTreeMap<String, String>,
+    pub mode: CompatApiMode,
+    pub timeout: Duration,
+    pub retry: RetryPolicy,
+}
+
+impl std::fmt::Debug for OpenAiCompatConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenAiCompatConfig")
+            .field("base_url", &self.base_url)
+            .field("model_id", &self.model_id)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("mode", &self.mode)
+            .finish()
+    }
+}
+
+impl OpenAiCompatConfig {
+    pub fn new(base_url: impl Into<String>, model_id: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            model_id: model_id.into(),
+            api_key: None,
+            extra_headers: BTreeMap::new(),
+            mode: CompatApiMode::ChatCompletions,
+            timeout: Duration::from_secs(60),
+            retry: RetryPolicy::default(),
+        }
+    }
+
+    pub fn with_api_key(mut self, key: impl Into<String>) -> Self {
+        self.api_key = Some(key.into());
+        self
+    }
+
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.insert(name.into(), value.into());
+        self
+    }
+
+    pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
+        self.retry = retry;
+        self
+    }
+}
+
+/// OpenAI-compatible driver for vLLM, SGLang, Ollama, LiteLLM, and Azure OpenAI
+/// supporting hybrid cloud/on-prem and 100% air-gapped local deployments.
+pub struct OpenAiCompatModel {
+    client: Client,
+    config: OpenAiCompatConfig,
+}
+
+impl OpenAiCompatModel {
+    pub fn new(config: OpenAiCompatConfig) -> Result<Self, RagoError> {
+        let client = Client::builder()
+            .timeout(config.timeout)
+            .build()
+            .map_err(|_| {
+                RagoError::provider(
+                    ProviderErrorCode::UpstreamUnavailable,
+                    "failed to initialize HTTP client",
+                )
+            })?;
+        Ok(Self { client, config })
+    }
+
+    fn chat_completions_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/chat/completions")
+        } else {
+            format!("{base}/v1/chat/completions")
+        }
+    }
+
+    async fn send_with_retry(
+        &self,
+        url: &str,
+        body: &Value,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response, RagoError> {
+        let mut attempt = 0u32;
+        loop {
+            if cancel.is_cancelled() {
+                return Err(RagoError::Cancelled);
+            }
+
+            let mut builder = self.client.post(url).json(body);
+            if let Some(key) = &self.config.api_key {
+                builder = builder.bearer_auth(key);
+            }
+            for (k, v) in &self.config.extra_headers {
+                builder = builder.header(k, v);
+            }
+
+            let resp_res = tokio::select! {
+                _ = cancel.cancelled() => return Err(RagoError::Cancelled),
+                res = builder.send() => res,
+            };
+
+            match resp_res {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        return Ok(resp);
+                    }
+                    if is_retryable_status(status) && attempt < self.config.retry.max_retries {
+                        if !self.config.retry.sleep_before_retry(attempt, cancel).await {
+                            return Err(RagoError::Cancelled);
+                        }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(scrub_http_status(status));
+                }
+                Err(err) => {
+                    let retryable = err.is_timeout() || err.is_connect();
+                    if retryable && attempt < self.config.retry.max_retries {
+                        if !self.config.retry.sleep_before_retry(attempt, cancel).await {
+                            return Err(RagoError::Cancelled);
+                        }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(scrub_transport_error(&err));
+                }
+            }
+        }
+    }
+}
+
+fn build_chat_completions_payload(req: &ModelRequest, default_model: &str, stream: bool) -> Value {
+    let model = if req.model_id.trim().is_empty() {
+        default_model
+    } else {
+        req.model_id.as_str()
+    };
+
+    let mut messages = Vec::new();
+    if let Some(inst) = &req.instructions
+        && !inst.trim().is_empty()
+    {
+        messages.push(json!({ "role": "system", "content": inst }));
+    }
+    for msg in &req.messages {
+        encode_message_for_chat(msg, &mut messages);
+    }
+
+    let mut payload = json!({
+        "model": model,
+        "messages": messages,
+        "stream": stream,
+    });
+
+    if let Some(obj) = payload.as_object_mut() {
+        if let Some(temp) = req.temperature {
+            obj.insert("temperature".to_string(), json!(temp));
+        }
+        if let Some(max_tokens) = req.max_output_tokens {
+            obj.insert("max_tokens".to_string(), json!(max_tokens));
+        }
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    let mut params = t.parameters_schema.clone();
+                    normalize_strict_json_schema(&mut params);
+                    json!({
+                        "type": "function",
+                        "function": {
+                            "name": t.name,
+                            "description": t.description,
+                            "parameters": params,
+                        }
+                    })
+                })
+                .collect();
+            obj.insert("tools".to_string(), Value::Array(tools));
+        }
+        if let Some(structured) = &req.structured_output {
+            let mut schema = structured.schema.clone();
+            if structured.strict {
+                normalize_strict_json_schema(&mut schema);
+            }
+            obj.insert(
+                "response_format".to_string(),
+                json!({
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": structured.name,
+                        "strict": structured.strict,
+                        "schema": schema,
+                    }
+                }),
+            );
+        }
+    }
+
+    payload
+}
+
+fn encode_message_for_chat(msg: &Message, out: &mut Vec<Value>) {
+    match msg.role {
+        Role::System => out.push(json!({ "role": "system", "content": msg.text_content() })),
+        Role::User => out.push(json!({ "role": "user", "content": msg.text_content() })),
+        Role::Assistant => {
+            let text = msg.text_content();
+            let mut tool_calls = Vec::new();
+            for part in &msg.content {
+                if let ContentPart::ToolCall(tc) = part {
+                    let args_str =
+                        serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string());
+                    tool_calls.push(json!({
+                        "id": tc.call_id,
+                        "type": "function",
+                        "function": {
+                            "name": tc.name,
+                            "arguments": args_str,
+                        }
+                    }));
+                }
+            }
+            let mut item = json!({ "role": "assistant" });
+            if let Some(obj) = item.as_object_mut() {
+                if !text.is_empty() {
+                    obj.insert("content".to_string(), json!(text));
+                }
+                if !tool_calls.is_empty() {
+                    obj.insert("tool_calls".to_string(), Value::Array(tool_calls));
+                }
+            }
+            out.push(item);
+        }
+        Role::Tool => {
+            for part in &msg.content {
+                if let ContentPart::ToolResult {
+                    call_id, output, ..
+                } = part
+                {
+                    out.push(json!({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": output,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+fn parse_chat_usage(val: Option<&Value>) -> TokenUsage {
+    let Some(u) = val else {
+        return TokenUsage::default();
+    };
+    let prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+    let completion_tokens = u
+        .get("completion_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let total_tokens = u
+        .get("total_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or_else(|| prompt_tokens.saturating_add(completion_tokens));
+
+    TokenUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+    }
+}
+
+#[derive(Debug, Default)]
+struct PendingChatCall {
+    call_id: String,
+    name: String,
+    arguments_buf: String,
+}
+
+#[async_trait]
+impl Model for OpenAiCompatModel {
+    fn provider_id(&self) -> &str {
+        "openai-compat"
+    }
+
+    fn model_id(&self) -> &str {
+        &self.config.model_id
+    }
+
+    #[tracing::instrument(skip_all, fields(provider = "openai-compat"))]
+    async fn generate(&self, req: ModelRequest) -> Result<ModelResponse, RagoError> {
+        let url = self.chat_completions_url();
+        let payload = build_chat_completions_payload(&req, &self.config.model_id, false);
+        let cancel = CancellationToken::new();
+        let resp = self.send_with_retry(&url, &payload, &cancel).await?;
+        let body: Value = resp.json().await.map_err(|_| {
+            RagoError::provider(
+                ProviderErrorCode::InvalidResponse,
+                "failed to parse compatible backend JSON response",
+            )
+        })?;
+
+        let choice_msg = body
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"));
+
+        let text = choice_msg
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+
+        let mut tool_calls = Vec::new();
+        if let Some(calls) = choice_msg
+            .and_then(|m| m.get("tool_calls"))
+            .and_then(Value::as_array)
+        {
+            for tc in calls {
+                let call_id = tc
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let func = tc.get("function");
+                let name = func
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let raw_args = func
+                    .and_then(|f| f.get("arguments"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
+                let arguments = serde_json::from_str::<Value>(raw_args).map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::InvalidResponse,
+                        "invalid tool arguments returned by compatible backend",
+                    )
+                })?;
+                tool_calls.push(ToolCallRequest {
+                    call_id,
+                    name,
+                    arguments,
+                });
+            }
+        }
+
+        Ok(ModelResponse {
+            text,
+            tool_calls,
+            usage: parse_chat_usage(body.get("usage")),
+        })
+    }
+
+    #[tracing::instrument(skip_all, fields(provider = "openai-compat"))]
+    async fn generate_stream(
+        &self,
+        req: ModelRequest,
+        cancel: CancellationToken,
+    ) -> Result<BoxStream<'static, Result<ModelStreamChunk, RagoError>>, RagoError> {
+        let url = self.chat_completions_url();
+        let payload = build_chat_completions_payload(&req, &self.config.model_id, true);
+        let resp = self.send_with_retry(&url, &payload, &cancel).await?;
+
+        let (tx, rx) = mpsc::channel::<Result<ModelStreamChunk, RagoError>>(64);
+        let byte_stream = resp.bytes_stream();
+
+        tokio::spawn(async move {
+            let mut event_stream = byte_stream.eventsource();
+            let mut pending_calls: HashMap<u64, PendingChatCall> = HashMap::new();
+
+            loop {
+                let next_evt = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        let _ = tx.send(Err(RagoError::Cancelled)).await;
+                        return;
+                    }
+                    evt = event_stream.next() => evt,
+                };
+
+                let Some(evt_res) = next_evt else {
+                    break;
+                };
+
+                let event = match evt_res {
+                    Ok(e) => e,
+                    Err(_) => {
+                        let _ = tx
+                            .send(Err(RagoError::provider(
+                                ProviderErrorCode::StreamInterrupted,
+                                "compatible backend stream interrupted",
+                            )))
+                            .await;
+                        return;
+                    }
+                };
+
+                let trimmed = event.data.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed == "[DONE]" {
+                    break;
+                }
+
+                let Ok(data) = serde_json::from_str::<Value>(trimmed) else {
+                    continue;
+                };
+
+                if let Some(usage) = data.get("usage")
+                    && !usage.is_null()
+                    && tx
+                        .send(Ok(ModelStreamChunk::Usage(parse_chat_usage(Some(usage)))))
+                        .await
+                        .is_err()
+                {
+                    return;
+                }
+
+                if let Some(delta) = data
+                    .get("choices")
+                    .and_then(Value::as_array)
+                    .and_then(|arr| arr.first())
+                    .and_then(|c| c.get("delta"))
+                {
+                    if let Some(content) = delta.get("content").and_then(Value::as_str)
+                        && !content.is_empty()
+                        && tx
+                            .send(Ok(ModelStreamChunk::TextDelta(content.to_string())))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+
+                    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                        for tc in calls {
+                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+                            let entry = pending_calls.entry(idx).or_default();
+                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                entry.call_id = id.to_string();
+                            }
+                            if let Some(func) = tc.get("function") {
+                                if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                    entry.name.push_str(name);
+                                }
+                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                                    entry.arguments_buf.push_str(args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Flush accumulated tool calls in deterministic index order.
+            let mut indices: Vec<u64> = pending_calls.keys().copied().collect();
+            indices.sort_unstable();
+            for idx in indices {
+                if let Some(call) = pending_calls.remove(&idx) {
+                    let raw = if call.arguments_buf.is_empty() {
+                        "{}"
+                    } else {
+                        call.arguments_buf.as_str()
+                    };
+                    match serde_json::from_str::<Value>(raw) {
+                        Ok(arguments) => {
+                            if tx
+                                .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
+                                    call_id: call.call_id,
+                                    name: call.name,
+                                    arguments,
+                                })))
+                                .await
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(RagoError::provider(
+                                    ProviderErrorCode::InvalidResponse,
+                                    "malformed streamed tool arguments from compatible backend",
+                                )))
+                                .await;
+                            return;
+                        }
+                    }
+                }
+            }
+
+            let _ = tx.send(Ok(ModelStreamChunk::Done)).await;
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+
+        Ok(stream.boxed())
+    }
+}

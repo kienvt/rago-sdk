@@ -1,0 +1,27 @@
+id: assistant-demo
+name: Rago Demo Assistant
+brand_name: Rago AI
+instructions: >-
+  Bạn là trợ lý kỹ thuật Rago AI. Trả lời ngắn gọn, chính xác bằng tiếng Việt
+  và sử dụng các công cụ được cung cấp khi cần tính toán hoặc kiểm tra thông tin.
+
+model:
+  provider: openai
+  model_id: gpt-5-mini
+  temperature: 0.2
+  max_output_tokens: 1024
+
+budget:
+  max_turns: 8
+  max_tokens: 16000
+  max_cost_usd: 1.0
+
+guardian:
+  enabled: true
+  block_model_identity: true
+  mask_pii: true
+  canary: true
+
+ai_risk_tier: low
+data_classification: 1
+strict_grounded: false

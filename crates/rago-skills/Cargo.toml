@@ -1,0 +1,28 @@
+[package]
+name = "rago-skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rago-core.workspace = true
+rago-harness.workspace = true
+rago-security.workspace = true
+async-trait.workspace = true
+blake3.workspace = true
+ignore.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml_ng.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+rago-agent.workspace = true
+rago-provider.workspace = true
+rago-storage.workspace = true
+tempfile.workspace = true

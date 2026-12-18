@@ -1,0 +1,21 @@
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
+
+pub mod registry;
+pub mod retry;
+pub mod schema;
+pub mod scrub;
+
+#[cfg(feature = "openai")]
+pub mod openai;
+
+#[cfg(feature = "openai-compat")]
+pub mod openai_compat;
+
+#[cfg(feature = "openai")]
+pub use openai::{OpenAiConfig, OpenAiEmbeddingModel, OpenAiResponsesModel};
+#[cfg(feature = "openai-compat")]
+pub use openai_compat::{CompatApiMode, OpenAiCompatConfig, OpenAiCompatModel};
+pub use registry::{ModelFactory, ProviderRegistry};
+pub use retry::RetryPolicy;
+pub use schema::normalize_strict_json_schema;
+pub use scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
