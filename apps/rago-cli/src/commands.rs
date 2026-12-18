@@ -331,6 +331,12 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandDef> {
         ),
         // 9. Help
         SlashCommandDef::builtin(
+            "/setup",
+            "model",
+            "/setup",
+            "Open interactive Provider Setup Wizard (OpenAI, Ollama, OpenRouter, DeepSeek, vLLM)",
+        ),
+        SlashCommandDef::builtin(
             "/help",
             "help",
             "/help [category]",
@@ -406,6 +412,7 @@ pub enum ParsedCommand {
     AddDir(String),
     Mention(String),
     // Model & Style
+    SetupOpen,
     ModelOpen,
     ModelSelect(String),
     ModelAdd {
@@ -455,6 +462,7 @@ pub enum ParsedCommand {
         rest: String,
     },
     Init,
+    InitWizard,
     Memory(Option<String>),
     // Ecosystem
     Agents,
@@ -607,7 +615,11 @@ pub fn parse_command(raw: &str, custom_commands: &[SlashCommandDef]) -> Option<P
                 rest: remainder,
             }
         }
-        "/init" => ParsedCommand::Init,
+        "/setup" | "/onboard" => ParsedCommand::SetupOpen,
+        "/init" => match args.as_slice() {
+            ["--wizard"] | ["wizard"] | ["-w"] => ParsedCommand::InitWizard,
+            _ => ParsedCommand::Init,
+        },
         "/memory" => ParsedCommand::Memory(args.first().map(|s| (*s).to_string())),
 
         "/agents" => ParsedCommand::Agents,

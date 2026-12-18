@@ -15,9 +15,10 @@ use rago::{
     all_harness_tools,
 };
 use rago_cli::{
-    ApprovalPolicy, HarnessAction, HarnessAppState, HarnessRunner, HarnessRuntime, LoadedSettings,
-    LoadedSkillInfo, ModelProfileEntry, ParsedCommand, build_unified_diff, format_diagnostics,
-    render_harness, run_diagnostics,
+    ActiveModal, ApprovalPolicy, HarnessAction, HarnessAppState, HarnessRunner, HarnessRuntime,
+    InitWizardState, LoadedSettings, LoadedSkillInfo, ModelProfileEntry, ParsedCommand,
+    WorkspaceTrustStore, build_unified_diff, format_diagnostics, load_private_dotenv,
+    needs_first_run_setup, render_harness, run_diagnostics,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -58,6 +59,8 @@ struct CliOptions {
     base_url: Option<String>,
     api_key_env: Option<String>,
     force_mock: bool,
+    auto_trust: bool,
+    yes_init: bool,
     demo_headless: bool,
     show_help: bool,
     subcommand: Option<String>,
@@ -74,6 +77,8 @@ fn parse_cli_args(args: &[String]) -> CliOptions {
                 return opts;
             }
             "--mock" => opts.force_mock = true,
+            "--trust" => opts.auto_trust = true,
+            "--yes" | "-y" => opts.yes_init = true,
             "--demo-headless" => opts.demo_headless = true,
             "--provider" | "-p" if i + 1 < args.len() => {
                 opts.provider = Some(args[i + 1].clone());
@@ -92,7 +97,9 @@ fn parse_cli_args(args: &[String]) -> CliOptions {
                 i += 1;
             }
             other => {
-                if opts.subcommand.is_none() && matches!(other, "doctor" | "debug-config" | "run") {
+                if opts.subcommand.is_none()
+                    && matches!(other, "setup" | "init" | "doctor" | "debug-config" | "run")
+                {
                     opts.subcommand = Some(other.to_string());
                     opts.rest = args[i + 1..].to_vec();
                     break;
@@ -110,7 +117,9 @@ fn print_help() {
         r#"Rago Coding-Agent Harness (`rago`)
 
 USAGE:
-  rago [OPTIONS]                     Mở TUI tương tác với LLM thật & OS Sandbox
+  rago [OPTIONS]                     Mở TUI tương tác (tự mở Setup lần đầu nếu chưa cấu hình LLM)
+  rago setup                         Mở màn hình Provider Setup Wizard (OpenAI/Ollama/OpenRouter/DeepSeek/vLLM)
+  rago init [--yes]                  Mở màn hình Project Init Wizard (tạo AGENTS.md, .rago/config.toml, custom command)
   rago [OPTIONS] run "<prompt>"      Chạy 1 lượt headless streaming ra stdout
   rago doctor                        Kiểm tra môi trường, API key, OS sandbox
   rago debug-config                  Hiển thị cấu hình 4 tầng & nguồn gốc (provenance)
@@ -122,6 +131,7 @@ OPTIONS:
       --base-url <URL>        Base URL cho Ollama/vLLM/LM Studio/OpenRouter/LiteLLM
                               (vd: `http://localhost:11434/v1`)
       --api-key-env <VAR>     Tên biến môi trường chứa API key (mặc định: `OPENAI_API_KEY`)
+      --trust                 Bỏ qua hộp thoại Workspace Trust cho thư mục hiện tại
       --mock                  Chạy chế độ offline MockModel demo
   -h, --help                  Hiển thị hướng dẫn này
 
@@ -549,6 +559,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    // Load private user secrets from `~/.rago/.env` (if previously saved by `rago setup`).
+    let _ = load_private_dotenv(None);
+
     let cwd = std::env::current_dir()?;
     let loaded = LoadedSettings::load_from_env(&cwd)?;
     let providers = ProviderRegistry::new();
@@ -625,14 +638,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         println!("--- [Frame 2] Interactive /config Modal (6 Mode Axes + Guardian + Vim) ---");
         println!("{}", render_snapshot(&state, 108, 24));
 
-        state.active_modal = rago_cli::ActiveModal::None;
+        state.active_modal = ActiveModal::None;
         state.execute_command(ParsedCommand::ModelOpen);
         println!("--- [Frame 3] Interactive /model Registry & Registration Modal ---");
         println!("{}", render_snapshot(&state, 108, 22));
+
+        state.model_modal.close();
+        state.active_modal = ActiveModal::SetupWizard;
+        println!("--- [Frame 4] Interactive Provider Setup Wizard (`rago setup` / `/setup`) ---");
+        println!("{}", render_snapshot(&state, 108, 24));
+
+        state.active_modal = ActiveModal::ProjectInit;
+        println!(
+            "--- [Frame 5] Interactive Project Init Wizard (`rago init` / `/init --wizard`) ---"
+        );
+        println!("{}", render_snapshot(&state, 108, 20));
         return Ok(());
     }
 
+    let open_setup_on_start = matches!(opts.subcommand.as_deref(), Some("setup"));
+    let open_init_on_start = matches!(opts.subcommand.as_deref(), Some("init"));
+
     match opts.subcommand.as_deref() {
+        Some("init") if opts.yes_init || opts.rest.iter().any(|a| a == "--yes" || a == "-y") => {
+            let wiz = InitWizardState::for_workspace(&cwd);
+            let actions = wiz.apply(&cwd)?;
+            println!("Rago Project Init ({}):", wiz.stack.label());
+            for act in actions {
+                println!("  • {act}");
+            }
+            return Ok(());
+        }
         Some("doctor") => {
             let checks = run_diagnostics(&loaded, &cwd);
             println!("{}", format_diagnostics(&checks));
@@ -734,6 +770,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     state.push_system_note(startup_banner);
+
+    // Determine initial onboarding screen (Setup Wizard vs Project Init vs Workspace Trust Gate).
+    let cli_explicit_provider = opts.provider.is_some() || opts.base_url.is_some();
+    if open_setup_on_start {
+        state.active_modal = ActiveModal::SetupWizard;
+    } else if open_init_on_start {
+        state.active_modal = ActiveModal::ProjectInit;
+    } else if !opts.force_mock && !cli_explicit_provider && needs_first_run_setup(&loaded, None) {
+        state.active_modal = ActiveModal::SetupWizard;
+    } else if !opts.force_mock
+        && !opts.auto_trust
+        && !WorkspaceTrustStore::load(None).is_trusted(&cwd)
+    {
+        state.active_modal = ActiveModal::WorkspaceTrust;
+    }
+
     let mut runner =
         HarnessRunner::new(HarnessRuntime::Agent(agent), state).with_providers(providers);
     runner.run_interactive().await?;

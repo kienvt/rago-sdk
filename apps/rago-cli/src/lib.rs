@@ -8,6 +8,7 @@ pub mod markdown;
 pub mod mentions;
 pub mod models;
 pub mod modes;
+pub mod onboarding;
 pub mod runner;
 pub mod sessions;
 pub mod settings;
@@ -28,6 +29,12 @@ pub use models::{ModelCatalog, ModelPickerModal, ModelProfileEntry};
 pub use modes::{
     ApprovalPolicy, EditorKeymap, EffectiveRuntimePolicy, OutputStyle, ReasoningEffort,
     SandboxMode, VimMode, WorkflowMode,
+};
+pub use onboarding::{
+    ConfigSaveScope, InitKeyOutcome, InitWizardState, ProjectStack, ProviderPreset,
+    SetupCompletion, SetupField, SetupKeyOutcome, SetupStep, SetupWizardState, TrustDecision,
+    WorkspaceTrustStore, apply_setup_completion, builtin_provider_presets, detect_project_stack,
+    load_private_dotenv, needs_first_run_setup, save_secret_to_dotenv, test_setup_connectivity,
 };
 pub use runner::{HarnessRunner, HarnessRuntime, TerminalGuard};
 pub use sessions::{FileSnapshot, SessionManager, SessionRecord, TurnCheckpoint};

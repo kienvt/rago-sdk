@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
 use crate::diff::render_diff_lines;
 use crate::markdown::render_markdown;
 use crate::modes::{EditorKeymap, WorkflowMode};
+use crate::onboarding::{SetupField, SetupStep};
 use crate::state::{
     ActiveModal, ApprovalModalState, ChatRole, FocusedPane, GaugeLevel, HarnessAppState,
     ToolNodeStatus,
@@ -78,6 +79,9 @@ pub fn render_harness(frame: &mut Frame, state: &HarnessAppState) {
             ActiveModal::Permissions => render_permissions_modal(frame, state, area),
             ActiveModal::Sessions => render_sessions_modal(frame, state, area),
             ActiveModal::Rewind => render_rewind_modal(frame, state, area),
+            ActiveModal::SetupWizard => render_setup_wizard_modal(frame, state, area),
+            ActiveModal::WorkspaceTrust => render_workspace_trust_modal(frame, state, area),
+            ActiveModal::ProjectInit => render_project_init_modal(frame, state, area),
         }
     }
 }
@@ -895,4 +899,294 @@ fn render_rewind_modal(frame: &mut Frame, state: &HarnessAppState, area: Rect) {
         })
         .collect();
     frame.render_widget(List::new(items), inner);
+}
+
+fn render_setup_wizard_modal(frame: &mut Frame, state: &HarnessAppState, area: Rect) {
+    let popup = area.centered(Constraint::Percentage(84), Constraint::Percentage(76));
+    frame.render_widget(Clear, popup);
+
+    let wiz = &state.setup_wizard;
+    let title = match wiz.step {
+        SetupStep::ChoosePreset => {
+            " Rago Provider Setup [1/2] — Choose LLM Provider (↑/↓: select, Enter: next, S: mock, Esc: close) "
+        }
+        SetupStep::Configure => {
+            " Rago Provider Setup [2/2] — Configure & Connect (↑/↓/Tab: field, Ctrl+T: test, Enter: save, Esc: back) "
+        }
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(state.theme.modal_border)
+        .title(Span::styled(title, state.theme.modal_border));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    match wiz.step {
+        SetupStep::ChoosePreset => {
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    "Chọn nhà cung cấp LLM để kết nối trực tiếp vào Rago Coding-Agent CLI:",
+                    state.theme.title,
+                )),
+                Line::from(""),
+            ];
+            for (idx, preset) in wiz.presets.iter().enumerate() {
+                let selected = idx == wiz.selected_preset;
+                let style = if selected {
+                    state.theme.highlight
+                } else {
+                    ratatui::style::Style::default()
+                };
+                let auth_tag = if preset.requires_api_key {
+                    preset.default_api_key_env.unwrap_or("API key")
+                } else {
+                    "No API key needed"
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        " {} {}  [{}]  ({})",
+                        if selected { "▶" } else { " " },
+                        preset.display_name,
+                        preset.default_model,
+                        auth_tag
+                    ),
+                    style,
+                )));
+                if selected {
+                    lines.push(Line::from(Span::styled(
+                        format!("     └─ {}", preset.description),
+                        state.theme.muted,
+                    )));
+                }
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Security: Raw API keys are NEVER written to config.toml (only env var names or ~/.rago/.env chmod 600).",
+                state.theme.muted,
+            )));
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+        SetupStep::Configure => {
+            let masked_key = if wiz.session_api_key.is_empty() {
+                if wiz.env_key_detected() {
+                    "(detected from environment)".to_string()
+                } else if wiz.api_key_env.trim().is_empty() {
+                    "(not required for local provider)".to_string()
+                } else {
+                    "(optional: type/paste key here or export env var)".to_string()
+                }
+            } else {
+                "•".repeat(wiz.session_api_key.chars().count().min(28))
+            };
+
+            let rows: [(SetupField, &str, String); 7] = [
+                (
+                    SetupField::ModelId,
+                    "Model ID         ",
+                    wiz.model_id.clone(),
+                ),
+                (
+                    SetupField::BaseUrl,
+                    "Base URL         ",
+                    if wiz.base_url.is_empty() {
+                        "(default provider URL)".to_string()
+                    } else {
+                        wiz.base_url.clone()
+                    },
+                ),
+                (
+                    SetupField::ApiKeyEnv,
+                    "API Key Env Var  ",
+                    if wiz.api_key_env.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        wiz.api_key_env.clone()
+                    },
+                ),
+                (SetupField::SessionApiKey, "API Key (masked) ", masked_key),
+                (
+                    SetupField::SaveKeyToDotEnv,
+                    "Save key to .env ",
+                    if wiz.save_key_to_dotenv {
+                        "[x] Save privately to ~/.rago/.env (chmod 600)".to_string()
+                    } else {
+                        "[ ] Session memory only (do not write to disk)".to_string()
+                    },
+                ),
+                (
+                    SetupField::Scope,
+                    "Config Save Scope",
+                    wiz.scope.label().to_string(),
+                ),
+                (
+                    SetupField::Approval,
+                    "Approval Policy  ",
+                    format!("{} (Space/←/→ to cycle)", wiz.approval_policy.label()),
+                ),
+            ];
+
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    format!(
+                        "Provider: {} ({})",
+                        wiz.provider,
+                        wiz.current_preset()
+                            .map(|p| p.display_name)
+                            .unwrap_or("Custom")
+                    ),
+                    state.theme.title,
+                )),
+                Line::from(""),
+            ];
+
+            for (field, label, val) in rows {
+                let selected = wiz.current_field() == field;
+                let style = if selected {
+                    state.theme.highlight
+                } else {
+                    ratatui::style::Style::default()
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(" {} {} : {}", if selected { "▶" } else { " " }, label, val),
+                    style,
+                )));
+            }
+
+            lines.push(Line::from(""));
+            if let Some(msg) = &wiz.status_message {
+                lines.push(Line::from(Span::styled(msg.clone(), state.theme.warn)));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    "Press [Ctrl+T] to test reachability/credentials · [Enter] to Save & Connect Live · [Esc] Back",
+                    state.theme.muted,
+                )));
+            }
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
+    }
+}
+
+fn render_workspace_trust_modal(frame: &mut Frame, state: &HarnessAppState, area: Rect) {
+    let popup = area.centered(Constraint::Percentage(76), Constraint::Percentage(46));
+    frame.render_widget(Clear, popup);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(state.theme.warn)
+        .title(Span::styled(
+            " Workspace Trust Gate — Security Check ",
+            state.theme.warn,
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("Workspace: {}", state.workspace_root.display()),
+            state.theme.title,
+        )),
+        Line::from(""),
+        Line::from(
+            "Do you trust the files, `.rago/config.toml`, and build commands in this repository?",
+        ),
+        Line::from(Span::styled(
+            "Rago always enforces Workspace Root Jail, PolicyGate HITL, and OS Sandbox isolation.",
+            state.theme.muted,
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "  [Y / Enter]  Yes, trust this workspace (enable workspace-write & remember)",
+            state.theme.ok,
+        )),
+        Line::from(Span::styled(
+            "  [R / Esc]    Open in Read-Only Safe Mode (inspect code only, no writes/shell)",
+            state.theme.warn,
+        )),
+        Line::from(Span::styled(
+            "  [N / Q]      Quit safely",
+            state.theme.danger,
+        )),
+    ];
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+}
+
+fn render_project_init_modal(frame: &mut Frame, state: &HarnessAppState, area: Rect) {
+    let popup = area.centered(Constraint::Percentage(78), Constraint::Percentage(56));
+    frame.render_widget(Clear, popup);
+
+    let wiz = &state.init_wizard;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(state.theme.modal_border)
+        .title(Span::styled(
+            " Rago Project Init (`rago init` — Space: toggle, Enter: create, Esc: cancel) ",
+            state.theme.modal_border,
+        ));
+    let inner = block.inner(popup);
+    frame.render_widget(block, popup);
+
+    let items = [
+        (
+            wiz.create_agents_md,
+            "AGENTS.md",
+            format!(
+                "Project guidelines & {} verification commands",
+                wiz.stack.label()
+            ),
+        ),
+        (
+            wiz.create_project_config,
+            ".rago/config.toml",
+            "Shared project mode & sandbox defaults (safe to commit)".to_string(),
+        ),
+        (
+            wiz.create_sample_command,
+            ".rago/commands/quick-review.toml",
+            "Starter custom slash command (`/quick-review`)".to_string(),
+        ),
+        (
+            wiz.update_gitignore,
+            ".gitignore",
+            "Ensure `.rago/config.local.toml`, `.rago/rago.db`, `.rago/.env` are ignored"
+                .to_string(),
+        ),
+    ];
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "Workspace: {}  │  Detected Stack: {}",
+                state.workspace_root.display(),
+                wiz.stack.label()
+            ),
+            state.theme.title,
+        )),
+        Line::from(""),
+    ];
+
+    for (idx, (checked, name, desc)) in items.iter().enumerate() {
+        let selected = idx == wiz.selected_idx;
+        let style = if selected {
+            state.theme.highlight
+        } else {
+            ratatui::style::Style::default()
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} [{}] {:<34} {}",
+                if selected { "▶" } else { " " },
+                if *checked { "x" } else { " " },
+                name,
+                desc
+            ),
+            style,
+        )));
+    }
+
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "Existing files are never overwritten (100% idempotent).",
+        state.theme.muted,
+    )));
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

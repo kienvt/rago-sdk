@@ -71,7 +71,14 @@ Các feature mở rộng độc lập khác: `server` (`rago-server`), `ml-guard
 # Cài binary `rago` (hoặc dùng trực tiếp cargo run)
 cargo install --path apps/rago-cli
 
-# Dùng OpenAI:
+# Chạy lần đầu (tự mở Provider Setup Wizard & Workspace Trust Gate):
+rago
+
+# Mở lại màn hình Setup Provider hoặc Khởi tạo Dự án bất cứ lúc nào:
+rago setup
+rago init
+
+# Hoặc truyền trực tiếp provider/model qua CLI flags:
 export OPENAI_API_KEY="sk-..."
 rago --model gpt-4o-mini
 
@@ -80,11 +87,8 @@ rago --provider openai-compat --base-url http://localhost:11434/v1 --model qwen2
 
 # Chạy 1 câu hỏi headless streaming + gọi workspace tools:
 rago --model gpt-4o-mini run "Giải thích cấu trúc Cargo workspace của repo này"
-
-# Kiểm tra môi trường & cấu hình:
-rago doctor
-rago debug-config
 ```
+👉 Xem hướng dẫn chi tiết toàn bộ màn hình Setup, Init, 6 trục Mode và 50 Slash Commands tại **[docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)**.
 
 ### 2. Khởi chạy AI Platform Control Plane (`rago-server`)
 ```bash
@@ -143,7 +147,8 @@ cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
 
 ## Tài liệu Chuyên sâu
 
-- **[Hướng dẫn Sử dụng Chi tiết (SDK, CLI, Enterprise & Gov-VN)](docs/USAGE_GUIDE.md)**
+- **[Hướng dẫn Coding-Agent CLI & TUI (Setup Wizard, Trust Gate, Project Init, 50 Commands)](docs/CLI_GUIDE.md)**
+- **[Hướng dẫn Sử dụng SDK, Multi-Agent, RAG, Enterprise & Gov-VN](docs/USAGE_GUIDE.md)**
 - **[Hướng dẫn Triển khai Production & Air-Gapped (Deployment Guide)](docs/DEPLOYMENT_GUIDE.md)**
 - **[Tài liệu Ví dụ Chạy thử](examples/README.md)**
 - **[Kế hoạch Thiết kế Kỹ thuật](docs/DESIGN_PLAN.md)** & **[Tiến độ Milestone M1–M6](docs/MILESTONE_CHECKLIST.md)**

@@ -16,6 +16,9 @@ use crate::modes::{
     ApprovalPolicy, EditorKeymap, EffectiveRuntimePolicy, OutputStyle, ReasoningEffort,
     SandboxMode, WorkflowMode,
 };
+use crate::onboarding::{
+    InitKeyOutcome, InitWizardState, SetupCompletion, SetupKeyOutcome, SetupWizardState,
+};
 use crate::sessions::SessionManager;
 use crate::settings::{LoadedSettings, McpServerEntry};
 use crate::theme::{ThemeKind, TuiTheme};
@@ -118,6 +121,9 @@ pub enum ActiveModal {
     Permissions,
     Sessions,
     Rewind,
+    SetupWizard,
+    WorkspaceTrust,
+    ProjectInit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,6 +247,11 @@ pub enum HarnessAction {
     ExportTranscript(String),
     OpenExternalEditor,
     SaveLocalConfig,
+    TestSetupConnection,
+    CompleteSetup(SetupCompletion),
+    TrustWorkspace {
+        persist: bool,
+    },
     CancelRun,
     Quit,
 }
@@ -268,6 +279,8 @@ pub struct HarnessAppState {
     pub approval_modal: Option<ApprovalModalState>,
     pub model_catalog: ModelCatalog,
     pub model_modal: ModelPickerModal,
+    pub setup_wizard: SetupWizardState,
+    pub init_wizard: InitWizardState,
     pub custom_commands: Vec<SlashCommandDef>,
     pub slash_palette: SlashCommandPalette,
     pub file_picker: WorkspaceFilePicker,
@@ -325,6 +338,8 @@ impl HarnessAppState {
             max_tokens: loaded_settings.settings.context.max_context_tokens,
         };
 
+        let init_wizard = InitWizardState::for_workspace(&root);
+
         Self {
             title: "Rago Harness".to_string(),
             workspace_root: root,
@@ -347,6 +362,8 @@ impl HarnessAppState {
             approval_modal: None,
             model_catalog,
             model_modal: ModelPickerModal::default(),
+            setup_wizard: SetupWizardState::new(),
+            init_wizard,
             custom_commands,
             slash_palette,
             file_picker,
@@ -1086,6 +1103,77 @@ impl HarnessAppState {
     }
 
     fn handle_active_modal_key(&mut self, key: KeyEvent) -> HarnessAction {
+        match self.active_modal {
+            ActiveModal::SetupWizard => match self.setup_wizard.handle_key(key) {
+                SetupKeyOutcome::Stay => return HarnessAction::None,
+                SetupKeyOutcome::Cancelled => {
+                    self.active_modal = ActiveModal::None;
+                    return HarnessAction::None;
+                }
+                SetupKeyOutcome::SkipToMock => {
+                    self.active_modal = ActiveModal::None;
+                    self.push_system_note(
+                            "Skipped Provider Setup — running in offline mode. Run `/setup` anytime to connect a real LLM.",
+                        );
+                    return HarnessAction::None;
+                }
+                SetupKeyOutcome::TestConnection => {
+                    self.setup_wizard.status_message = Some("Testing connection...".to_string());
+                    return HarnessAction::TestSetupConnection;
+                }
+                SetupKeyOutcome::Complete(done) => {
+                    self.active_modal = ActiveModal::None;
+                    return HarnessAction::CompleteSetup(done);
+                }
+            },
+            ActiveModal::WorkspaceTrust => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
+                    self.active_modal = ActiveModal::None;
+                    self.loaded_settings.settings.modes.sandbox_mode = SandboxMode::WorkspaceWrite;
+                    return HarnessAction::TrustWorkspace { persist: true };
+                }
+                KeyCode::Char('r') | KeyCode::Char('R') | KeyCode::Esc => {
+                    self.active_modal = ActiveModal::None;
+                    self.loaded_settings.settings.modes.sandbox_mode = SandboxMode::ReadOnly;
+                    self.push_system_note(
+                        "Opened workspace in Read-Only Safe Mode (no writes or shell execution).",
+                    );
+                    return HarnessAction::TrustWorkspace { persist: false };
+                }
+                KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Char('q') => {
+                    self.active_modal = ActiveModal::None;
+                    self.should_quit = true;
+                    return HarnessAction::Quit;
+                }
+                _ => return HarnessAction::None,
+            },
+            ActiveModal::ProjectInit => match self.init_wizard.handle_key(key) {
+                InitKeyOutcome::Stay => return HarnessAction::None,
+                InitKeyOutcome::Cancelled => {
+                    self.active_modal = ActiveModal::None;
+                    return HarnessAction::None;
+                }
+                InitKeyOutcome::Execute => {
+                    self.active_modal = ActiveModal::None;
+                    match self.init_wizard.apply(&self.workspace_root) {
+                        Ok(actions) => {
+                            self.custom_commands = load_custom_commands(&self.workspace_root);
+                            self.push_system_note(format!(
+                                "Workspace Init ({}) completed:\n  • {}",
+                                self.init_wizard.stack.label(),
+                                actions.join("\n  • ")
+                            ));
+                        }
+                        Err(err) => {
+                            self.push_system_note(format!("⚠ Project init failed: {err}"));
+                        }
+                    }
+                    return HarnessAction::None;
+                }
+            },
+            _ => {}
+        }
+
         match key.code {
             KeyCode::Esc => {
                 self.active_modal = ActiveModal::None;
@@ -1188,7 +1276,10 @@ impl HarnessAppState {
                     }
                 }
             }
-            ActiveModal::None => {}
+            ActiveModal::None
+            | ActiveModal::SetupWizard
+            | ActiveModal::WorkspaceTrust
+            | ActiveModal::ProjectInit => {}
         }
         HarnessAction::None
     }
@@ -1353,6 +1444,11 @@ impl HarnessAppState {
                     }
                     Err(e) => self.push_system_note(format!("⚠ {e}")),
                 }
+                HarnessAction::None
+            }
+            ParsedCommand::SetupOpen => {
+                self.setup_wizard = SetupWizardState::new();
+                self.active_modal = ActiveModal::SetupWizard;
                 HarnessAction::None
             }
             ParsedCommand::ModelOpen => {
@@ -1700,7 +1796,9 @@ impl HarnessAppState {
             ParsedCommand::Init => {
                 let target = self.workspace_root.join("AGENTS.md");
                 if target.exists() {
-                    self.push_system_note("`AGENTS.md` already exists. Use `/memory` to view it.");
+                    self.push_system_note(
+                        "`AGENTS.md` already exists. Use `/memory` to view it or `/init --wizard` for full project init.",
+                    );
                 } else {
                     let starter = "# Project Guidelines (`AGENTS.md`)\n\n- Build & Test commands:\n- Architecture invariants:\n- Security & Code Style rules:\n";
                     match std::fs::write(&target, starter) {
@@ -1711,6 +1809,11 @@ impl HarnessAppState {
                         }
                     }
                 }
+                HarnessAction::None
+            }
+            ParsedCommand::InitWizard => {
+                self.init_wizard = InitWizardState::for_workspace(&self.workspace_root);
+                self.active_modal = ActiveModal::ProjectInit;
                 HarnessAction::None
             }
             ParsedCommand::Memory(sub) => {

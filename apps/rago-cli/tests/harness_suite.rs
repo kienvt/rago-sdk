@@ -16,7 +16,7 @@ use rago::{
 use rago_cli::{
     ActiveModal, ApprovalPolicy, EditorKeymap, HarnessAction, HarnessAppState, LoadedSettings,
     OutputStyle, ParsedCommand, ReasoningEffort, SandboxMode, VimMode, WorkflowMode,
-    builtin_slash_commands, render_harness,
+    builtin_slash_commands, parse_command, render_harness,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -413,4 +413,80 @@ guardian:
     assert_eq!(writes.load(Ordering::SeqCst), 0);
     let second_msgs = format!("{:?}", model.recorded_requests()[1].messages);
     assert!(second_msgs.contains("Keep Cargo.toml untouched"));
+}
+
+#[test]
+fn setup_wizard_workspace_trust_and_project_init_modals_render_and_complete_end_to_end() {
+    let dir = tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let loaded = LoadedSettings::load_from_env(dir.path()).unwrap();
+    let mut state = HarnessAppState::new(dir.path(), loaded);
+
+    // 1. `/setup` opens Provider Setup Wizard -> render Step 1 -> select Ollama -> Step 2 -> Complete!
+    let parsed = parse_command("/setup", &state.custom_commands).unwrap();
+    state.execute_command(parsed);
+    assert_eq!(state.active_modal, ActiveModal::SetupWizard);
+
+    let frame1 = render_to_string(&state, 110, 26);
+    assert!(frame1.contains("Rago Provider Setup [1/2]"));
+    assert!(frame1.contains("Ollama"));
+
+    state.handle_key(key(KeyCode::Down)); // Ollama preset
+    state.handle_key(key(KeyCode::Enter)); // Step 2: Configure
+    let frame2 = render_to_string(&state, 110, 26);
+    assert!(frame2.contains("Rago Provider Setup [2/2]"));
+    assert!(frame2.contains("http://localhost:11434/v1"));
+
+    let complete = state.handle_key(key(KeyCode::Enter));
+    assert!(matches!(
+        complete,
+        HarnessAction::CompleteSetup(ref done)
+            if done.profile.provider == "openai-compat"
+                && done.profile.base_url.as_deref() == Some("http://localhost:11434/v1")
+    ));
+    assert_eq!(state.active_modal, ActiveModal::None);
+
+    // 2. Workspace Trust Gate: `[R]` enters Read-Only Safe Mode; `[Y]` trusts & persists!
+    state.active_modal = ActiveModal::WorkspaceTrust;
+    let trust_frame = render_to_string(&state, 110, 24);
+    assert!(trust_frame.contains("Workspace Trust Gate"));
+
+    let ro_action = state.handle_key(key(KeyCode::Char('r')));
+    assert_eq!(ro_action, HarnessAction::TrustWorkspace { persist: false });
+    assert_eq!(
+        state.loaded_settings.settings.modes.sandbox_mode,
+        SandboxMode::ReadOnly
+    );
+
+    state.active_modal = ActiveModal::WorkspaceTrust;
+    let yes_action = state.handle_key(key(KeyCode::Char('y')));
+    assert_eq!(yes_action, HarnessAction::TrustWorkspace { persist: true });
+    assert_eq!(
+        state.loaded_settings.settings.modes.sandbox_mode,
+        SandboxMode::WorkspaceWrite
+    );
+
+    // 3. `/init --wizard` opens Project Init modal -> detects Rust -> scaffolds all 4 artifacts!
+    let init_cmd = parse_command("/init --wizard", &state.custom_commands).unwrap();
+    state.execute_command(init_cmd);
+    assert_eq!(state.active_modal, ActiveModal::ProjectInit);
+
+    let init_frame = render_to_string(&state, 110, 24);
+    assert!(init_frame.contains("Rago Project Init"));
+    assert!(init_frame.contains("Rust (Cargo)"));
+
+    state.handle_key(key(KeyCode::Enter));
+    assert_eq!(state.active_modal, ActiveModal::None);
+    assert!(dir.path().join("AGENTS.md").exists());
+    assert!(dir.path().join(".rago/config.toml").exists());
+    assert!(dir.path().join(".rago/commands/quick-review.toml").exists());
+    assert!(
+        std::fs::read_to_string(dir.path().join(".gitignore"))
+            .unwrap()
+            .contains(".rago/config.local.toml")
+    );
 }

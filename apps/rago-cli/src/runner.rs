@@ -10,6 +10,7 @@ use rago::{
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::onboarding::{WorkspaceTrustStore, apply_setup_completion, test_setup_connectivity};
 use crate::state::{HarnessAction, HarnessAppState};
 use crate::view::render_harness;
 
@@ -187,6 +188,71 @@ impl HarnessRunner {
                     Err(e) => self
                         .state
                         .push_system_note(format!("⚠ Failed to save config: {e}")),
+                }
+            }
+            HarnessAction::TestSetupConnection => {
+                let report = test_setup_connectivity(&self.state.setup_wizard).await;
+                self.state.setup_wizard.status_message = Some(report);
+            }
+            HarnessAction::CompleteSetup(done) => {
+                match apply_setup_completion(
+                    &done,
+                    &mut self.state.loaded_settings,
+                    &self.state.workspace_root,
+                    None,
+                ) {
+                    Ok(saved_path) => {
+                        if let Ok(idx) = self
+                            .state
+                            .model_catalog
+                            .register_profile(done.profile.clone())
+                        {
+                            let _ = self.state.model_catalog.select_by_index(idx);
+                        }
+                        self.state.status.model_label = done.profile.key();
+                        if let HarnessRuntime::Agent(agent) = &self.runtime {
+                            match self
+                                .state
+                                .model_catalog
+                                .resolve_active_model(&self.providers)
+                            {
+                                Ok(new_model) => {
+                                    let switched =
+                                        Arc::new((**agent).clone().with_model(new_model));
+                                    self.runtime = HarnessRuntime::Agent(switched);
+                                    self.state.push_system_note(format!(
+                                        "✓ Setup saved to `{}` and connected live LLM `{}`!",
+                                        saved_path.display(),
+                                        done.profile.key()
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.state.push_system_note(format!(
+                                        "✓ Setup saved to `{}` (runtime connect pending credentials: {err})",
+                                        saved_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.state
+                            .push_system_note(format!("⚠ Failed saving setup: {err}"));
+                    }
+                }
+            }
+            HarnessAction::TrustWorkspace { persist } => {
+                if persist {
+                    let mut store = WorkspaceTrustStore::load(None);
+                    match store.trust_workspace(&self.state.workspace_root) {
+                        Ok(()) => self.state.push_system_note(format!(
+                            "✓ Trusted workspace `{}` (saved to ~/.rago/trusted_workspaces.toml).",
+                            self.state.workspace_root.display()
+                        )),
+                        Err(e) => self.state.push_system_note(format!(
+                            "⚠ Workspace trusted for this session only (save failed: {e})."
+                        )),
+                    }
                 }
             }
             HarnessAction::ExportTranscript(path) => {
