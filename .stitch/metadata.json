@@ -1,0 +1,259 @@
+{
+  "projectTitle": "GovAgent-Studio-24",
+  "projectId": "14782853354913484199",
+  "projectName": "projects/14782853354913484199",
+  "designSystemId": "assets/66084732fab04a6db7df02bd2e7a50be",
+  "theme": "Civic Ledger — MobiFone × Bộ Công an",
+  "screens": {
+    "01-setup-wizard": {
+      "id": "6639c7505a7d494caa275b03668c8559",
+      "name": "projects/14782853354913484199/screens/6639c7505a7d494caa275b03668c8559",
+      "title": "01-setup-wizard — Trình hướng dẫn thiết lập lần đầu (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 1",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/b5ce1496271a474a9b1a94c8315feb97"
+    },
+    "02-vault-unlock": {
+      "id": "b5a20a4667184757bf7cb12193c711c5",
+      "name": "projects/14782853354913484199/screens/b5a20a4667184757bf7cb12193c711c5",
+      "title": "02-vault-unlock — Mở khóa Kho mã hóa cục bộ (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 1",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/a56e09731f904489bbb7e8c89bea5229"
+    },
+    "03-workspace-switcher": {
+      "id": "07529938727743b48a4941ab4e182b44",
+      "name": "projects/14782853354913484199/screens/07529938727743b48a4941ab4e182b44",
+      "title": "03-workspace-switcher — Chọn Không gian làm việc Đơn vị / Dự án (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 1",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/7d12f488680341ad83c61211ff2a6f21"
+    },
+    "04-main-workspace": {
+      "id": "4d885427cdaf41a48207f6e432e99134",
+      "name": "projects/14782853354913484199/screens/4d885427cdaf41a48207f6e432e99134",
+      "title": "04-main-workspace — Không gian làm việc Agent chính (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 2",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/2a8ad80301dc4622b7fbb941ec51ec28"
+    },
+    "05-new-session-picker": {
+      "id": "7bd0cd3e5e9d4e64b3f91a683e62e2ba",
+      "name": "projects/14782853354913484199/screens/7bd0cd3e5e9d4e64b3f91a683e62e2ba",
+      "title": "05-new-session-picker — Tạo phiên làm việc mới & Chọn ngữ cảnh (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 2",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/da573f45a6fd4daf9bf6b31a4e15ed28"
+    },
+    "06-diff-file-review": {
+      "id": "b9b40638842c49238af145503f04d388",
+      "name": "projects/14782853354913484199/screens/b9b40638842c49238af145503f04d388",
+      "title": "06-diff-file-review — Đối chiếu thay đổi tệp trước khi ghi (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 2",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/a9b910a384ed489ca4bbef03ca182150"
+    },
+    "07-split-multi-agent": {
+      "id": "b5bb06c4f5194c7d8cc29d2ff647c7da",
+      "name": "projects/14782853354913484199/screens/b5bb06c4f5194c7d8cc29d2ff647c7da",
+      "title": "07-split-multi-agent — So sánh song song đa Agent (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 2",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/f1836763ac104926bfd5adb1af26fb6f"
+    },
+    "08-templates-slash-library": {
+      "id": "a56a4317523b4ad19941bb1b671b542a",
+      "name": "projects/14782853354913484199/screens/a56a4317523b4ad19941bb1b671b542a",
+      "title": "08-templates-slash-library — Thư viện Lệnh nhanh & Mẫu công vụ (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 2",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/b24baf9e60ee494ca09133be46855733"
+    },
+    "09-notebooks-dashboard": {
+      "id": "89c085fe46c34b31a80dc087523bca02",
+      "name": "projects/14782853354913484199/screens/89c085fe46c34b31a80dc087523bca02",
+      "title": "09-notebooks-dashboard — Tổng quan Sổ tay Tri thức Cục bộ (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 3",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/790eabba9c4d421ab9be42a77a2ddf2d"
+    },
+    "10-notebook-detail-briefing": {
+      "id": "498da8cf4229477e9c616083549b6f90",
+      "name": "projects/14782853354913484199/screens/498da8cf4229477e9c616083549b6f90",
+      "title": "10-notebook-detail-briefing — Chi tiết Sổ tay & Tóm tắt tự động (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 3",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/8f1d6c8b2c0a4227a99347aae0f9f944"
+    },
+    "11-document-chunk-inspector": {
+      "id": "ba4b82a7816d4d1cbb44c7f74b8c8624",
+      "name": "projects/14782853354913484199/screens/ba4b82a7816d4d1cbb44c7f74b8c8624",
+      "title": "11-document-chunk-inspector — Trình soi Tài liệu & Đoạn tri thức (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 3",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/9d3b78085e6b4c5bab0a0008f7119cc6"
+    },
+    "12-ingestion-ocr-queue": {
+      "id": "4b0b1192f0634a4ca46bf2b7650bb270",
+      "name": "projects/14782853354913484199/screens/4b0b1192f0634a4ca46bf2b7650bb270",
+      "title": "12-ingestion-ocr-queue — Hàng đợi Nạp tài liệu & Xử lý OCR (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 3",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/a947abf11e164db6a14722dd17c2c5c1"
+    },
+    "13-hitl-permission-modal": {
+      "id": "bcc1ba0e802f4e278674e814c8c1aaaa",
+      "name": "projects/14782853354913484199/screens/bcc1ba0e802f4e278674e814c8c1aaaa",
+      "title": "13-hitl-permission-modal — Hộp thoại Phê duyệt Bảo mật HITL (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 4",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/71092d86504446d39b4cf4d338afc98a"
+    },
+    "14-live-session-pii-vault": {
+      "id": "ee14ec583b624a2e94e1297e5b29e959",
+      "name": "projects/14782853354913484199/screens/ee14ec583b624a2e94e1297e5b29e959",
+      "title": "14-live-session-pii-vault — Kho Ẩn danh Dữ liệu Cá nhân Trực tiếp trong Phiên (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 4",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/7e099565f0e94decb039232011158d6f"
+    },
+    "15-audit-log-export": {
+      "id": "3f4acb50f4f14e839a4bebfd617cf163",
+      "name": "projects/14782853354913484199/screens/3f4acb50f4f14e839a4bebfd617cf163",
+      "title": "15-audit-log-export — Nhật ký Kiểm toán Bảo mật & Xuất báo cáo (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 4",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/f1631b5f12004fe0814c43bf8b7323a4"
+    },
+    "16-policygate-rules-editor": {
+      "id": "5eb9161f91d7489cac39efc11d8a3e5e",
+      "name": "projects/14782853354913484199/screens/5eb9161f91d7489cac39efc11d8a3e5e",
+      "title": "16-policygate-rules-editor — Trình cấu hình Chính sách PolicyGate & DLP (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 4",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/775e99e028cb46d9bfac859a2c0fd613"
+    },
+    "17-acp-agents-manager": {
+      "id": "73aed88fa7714ea48c3e4b818ac72163",
+      "name": "projects/14782853354913484199/screens/73aed88fa7714ea48c3e4b818ac72163",
+      "title": "17-acp-agents-manager — Quản lý Agent ACP (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 5",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/11187e8e20864b5c994ecded4c73552c"
+    },
+    "18-mcp-servers-registry": {
+      "id": "46293bd284e34d78880314bc8f18899a",
+      "name": "projects/14782853354913484199/screens/46293bd284e34d78880314bc8f18899a",
+      "title": "18-mcp-servers-registry — Đăng ký Máy chủ MCP (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 5",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/3446a6f0e4354bf49f746c640d107268"
+    },
+    "19-inference-storage-sync": {
+      "id": "3ba09abaa1544721b04e0228a80c8c87",
+      "name": "projects/14782853354913484199/screens/3ba09abaa1544721b04e0228a80c8c87",
+      "title": "19-inference-storage-sync — Mô hình Suy luận, Lưu trữ & Đồng bộ Daemon (MobiFone × Bộ Công an)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Flow 5",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/edc745cbc237407e96097129c2c4464f"
+    },
+    "20-mobile-chat-citation": {
+      "id": "71bdbde0e1de4c428743410f43667de6",
+      "name": "projects/14782853354913484199/screens/71bdbde0e1de4c428743410f43667de6",
+      "title": "20-mobile-chat-citation — Trò chuyện Di động & Trích dẫn Nguồn (MobiFone × Bộ Công an)",
+      "width": "780",
+      "height": "1768",
+      "flow": "Flow 6",
+      "deviceType": "MOBILE",
+      "screenshotFile": "projects/14782853354913484199/files/88c54f41ec2640f8a44191d4b7204ecd"
+    },
+    "21-mobile-approvals-queue": {
+      "id": "ecaf494a82bb42448fd3bea2a8b0b4de",
+      "name": "projects/14782853354913484199/screens/ecaf494a82bb42448fd3bea2a8b0b4de",
+      "title": "21-mobile-approvals-queue — Hàng đợi Phê duyệt HITL Di động (MobiFone × Bộ Công an)",
+      "width": "780",
+      "height": "1768",
+      "flow": "Flow 6",
+      "deviceType": "MOBILE",
+      "screenshotFile": "projects/14782853354913484199/files/18b16996366b49a88fd6f16872912544"
+    },
+    "22-mobile-notebooks-reader": {
+      "id": "ca1c8b38dbcc4a149151c6ad6719abba",
+      "name": "projects/14782853354913484199/screens/ca1c8b38dbcc4a149151c6ad6719abba",
+      "title": "22-mobile-notebooks-reader — Sổ tay Tri thức & Đọc nguồn Di động (MobiFone × Bộ Công an)",
+      "width": "780",
+      "height": "1768",
+      "flow": "Flow 6",
+      "deviceType": "MOBILE",
+      "screenshotFile": "projects/14782853354913484199/files/b7f5c0dbfb3648cbaabc5a27a246cda3"
+    },
+    "23-mobile-quick-capture": {
+      "id": "750300fcee444778878ac41e4a39442b",
+      "name": "projects/14782853354913484199/screens/750300fcee444778878ac41e4a39442b",
+      "title": "23-mobile-quick-capture — Chụp nhanh & Tải tài liệu lên Sổ tay (MobiFone × Bộ Công an)",
+      "width": "780",
+      "height": "1870",
+      "flow": "Flow 6",
+      "deviceType": "MOBILE",
+      "screenshotFile": "projects/14782853354913484199/files/114c68bcd9e6410e955d05fdc69d864a"
+    },
+    "24-mobile-connection-lock": {
+      "id": "be2966c839db429fa41c46ba2e89ed88",
+      "name": "projects/14782853354913484199/screens/be2966c839db429fa41c46ba2e89ed88",
+      "title": "24-mobile-connection-lock — Kết nối Daemon & Khóa Bảo mật Di động (MobiFone × Bộ Công an)",
+      "width": "780",
+      "height": "1772",
+      "flow": "Flow 6",
+      "deviceType": "MOBILE",
+      "screenshotFile": "projects/14782853354913484199/files/f62edb528fae448781b46113322a13e8"
+    },
+    "25-motion-streaming-states": {
+      "id": "9a97feebee4f47a5b6228f80eb40e5a5",
+      "name": "projects/14782853354913484199/screens/9a97feebee4f47a5b6228f80eb40e5a5",
+      "title": "25-motion-streaming-states — Bộ Animation Loé sáng Dần (MobiFone × Bộ Công An)",
+      "width": "2560",
+      "height": "2048",
+      "flow": "Design System & Motion",
+      "deviceType": "DESKTOP",
+      "screenshotFile": "projects/14782853354913484199/files/8e862f86e5554535b497c2eaa435acbf"
+    }
+  }
+}
