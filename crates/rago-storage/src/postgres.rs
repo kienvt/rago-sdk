@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError, Role,
-    RunCheckpoint, SessionOwner, Storage, TaintLevel,
+    RunCheckpoint, RunRecord, SessionOwner, Storage, TaintLevel, TokenUsage,
 };
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -446,6 +446,109 @@ impl Storage for PostgresStore {
         self.append_chained_audit(event, None, None).await
     }
 
+    async fn upsert_run(&self, record: &RunRecord) -> Result<(), RagoError> {
+        let tools_val = serde_json::to_value(&record.tools_used)?;
+        sqlx::query(
+            "INSERT INTO runs
+             (run_id, session_id, tenant_id, subject_id, agent_id, status, created_at, updated_at,
+              model_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+              tools_used_json, finish_reason, error_message)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+             ON CONFLICT (run_id) DO UPDATE SET
+               status = EXCLUDED.status,
+               updated_at = EXCLUDED.updated_at,
+               model_id = CASE WHEN EXCLUDED.model_id <> '' THEN EXCLUDED.model_id ELSE runs.model_id END,
+               prompt_tokens = EXCLUDED.prompt_tokens,
+               completion_tokens = EXCLUDED.completion_tokens,
+               total_tokens = EXCLUDED.total_tokens,
+               cost_usd = EXCLUDED.cost_usd,
+               duration_ms = EXCLUDED.duration_ms,
+               tools_used_json = EXCLUDED.tools_used_json,
+               finish_reason = COALESCE(EXCLUDED.finish_reason, runs.finish_reason),
+               error_message = EXCLUDED.error_message",
+        )
+        .bind(&record.run_id)
+        .bind(&record.session_id)
+        .bind(&record.tenant_id)
+        .bind(&record.subject_id)
+        .bind(&record.agent_id)
+        .bind(&record.status)
+        .bind(record.created_at)
+        .bind(record.updated_at)
+        .bind(&record.model_id)
+        .bind(i64::try_from(record.usage.prompt_tokens).unwrap_or(i64::MAX))
+        .bind(i64::try_from(record.usage.completion_tokens).unwrap_or(i64::MAX))
+        .bind(i64::try_from(record.usage.total_tokens).unwrap_or(i64::MAX))
+        .bind(record.cost_usd)
+        .bind(i64::try_from(record.duration_ms).unwrap_or(i64::MAX))
+        .bind(tools_val)
+        .bind(&record.finish_reason)
+        .bind(&record.error_message)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed upserting postgres run record: {e}")))?;
+        Ok(())
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, RagoError> {
+        let row_opt = sqlx::query(
+            "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                    prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                    tools_used_json, finish_reason, error_message, created_at, updated_at
+             FROM runs WHERE run_id = $1",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading postgres run record: {e}")))?;
+        match row_opt {
+            Some(row) => pg_row_to_run_record(&row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_runs(
+        &self,
+        tenant_id: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(sid) = session_id {
+            sqlx::query(
+                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                        tools_used_json, finish_reason, error_message, created_at, updated_at
+                 FROM runs
+                 WHERE tenant_id = $1 AND session_id = $2
+                 ORDER BY created_at DESC
+                 LIMIT $3",
+            )
+            .bind(tenant_id)
+            .bind(sid)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                        tools_used_json, finish_reason, error_message, created_at, updated_at
+                 FROM runs
+                 WHERE tenant_id = $1
+                 ORDER BY created_at DESC
+                 LIMIT $2",
+            )
+            .bind(tenant_id)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| RagoError::Storage(format!("failed listing postgres runs: {e}")))?;
+
+        rows.iter().map(pg_row_to_run_record).collect()
+    }
+
     async fn save_memory(&self, record: &MemoryRecord) -> Result<(), RagoError> {
         PostgresStore::save_memory(self, record).await
     }
@@ -521,6 +624,70 @@ impl Storage for PostgresStore {
             vectors_deleted: 0,
         })
     }
+}
+
+fn pg_row_to_run_record(row: &sqlx::postgres::PgRow) -> Result<RunRecord, RagoError> {
+    let tools_val: serde_json::Value = row
+        .try_get("tools_used_json")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let prompt_tokens: i64 = row
+        .try_get("prompt_tokens")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let completion_tokens: i64 = row
+        .try_get("completion_tokens")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let total_tokens: i64 = row
+        .try_get("total_tokens")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let duration_ms: i64 = row
+        .try_get("duration_ms")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+    Ok(RunRecord {
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        session_id: row
+            .try_get("session_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        tenant_id: row
+            .try_get("tenant_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        subject_id: row
+            .try_get("subject_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        agent_id: row
+            .try_get("agent_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        model_id: row
+            .try_get("model_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        status: row
+            .try_get("status")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        usage: TokenUsage {
+            prompt_tokens: u64::try_from(prompt_tokens).unwrap_or(0),
+            completion_tokens: u64::try_from(completion_tokens).unwrap_or(0),
+            total_tokens: u64::try_from(total_tokens).unwrap_or(0),
+        },
+        cost_usd: row
+            .try_get("cost_usd")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        duration_ms: u64::try_from(duration_ms).unwrap_or(0),
+        tools_used: serde_json::from_value(tools_val).unwrap_or_default(),
+        finish_reason: row
+            .try_get("finish_reason")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        error_message: row
+            .try_get("error_message")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        updated_at: row
+            .try_get("updated_at")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+    })
 }
 
 fn pg_row_to_checkpoint(row: &sqlx::postgres::PgRow) -> Result<RunCheckpoint, RagoError> {

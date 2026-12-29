@@ -6,21 +6,22 @@ use async_trait::async_trait;
 use rago_core::{
     RagoError, RunContext, TaintLevel, Tool, ToolCapability, ToolDefinition, ToolOutput,
 };
-use rmcp::model::{CallToolRequestParams, Tool as McpToolInfo};
+use rmcp::model::{CallToolRequestParams, RequestMetaObject, Tool as McpToolInfo};
 use rmcp::service::{RoleClient, RunningService, ServiceExt};
 use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use rmcp::transport::{StreamableHttpClientTransport, TokioChildProcess};
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
-use tokio::sync::Mutex;
+use tokio::sync::RwLock;
 
 use crate::config::{McpServerConfig, McpTransportConfig};
 
 /// Managed connection to a single external MCP server via official `rmcp`.
-/// Automatically supervises and restarts crashed `stdio` child processes up to `max_restarts`.
+/// Supports concurrent tool invocations via `RwLock` read guards, per-call timeouts,
+/// per-call `_meta` tenant/subject/session propagation, and supervised `stdio` restarts.
 pub struct McpClient {
     config: McpServerConfig,
-    service: Mutex<Option<RunningService<RoleClient, ()>>>,
+    service: RwLock<Option<RunningService<RoleClient, ()>>>,
     restart_count: AtomicU32,
 }
 
@@ -31,7 +32,7 @@ impl McpClient {
         let running = spawn_rmcp_service(&config).await?;
         Ok(Arc::new(Self {
             config,
-            service: Mutex::new(Some(running)),
+            service: RwLock::new(Some(running)),
             restart_count: AtomicU32::new(0),
         }))
     }
@@ -56,7 +57,7 @@ impl McpClient {
     }
 
     async fn list_raw_tools(&self) -> Result<Vec<McpToolInfo>, RagoError> {
-        let guard = self.service.lock().await;
+        let guard = self.service.read().await;
         let svc = guard.as_ref().ok_or_else(|| RagoError::ToolExecution {
             tool: self.config.server_id.clone(),
             reason: "MCP client is not connected".to_string(),
@@ -69,11 +70,22 @@ impl McpClient {
             })
     }
 
-    /// Invokes a remote/stdio MCP tool by its raw tool name.
-    /// If a `stdio` child process crashed and `auto_restart` is enabled, restarts the process
-    /// with bounded backoff and retries the call transparently.
+    /// Invokes a remote/stdio MCP tool by its raw tool name without per-call context.
     pub async fn call_raw_tool(
         &self,
+        raw_tool_name: &str,
+        args: Value,
+    ) -> Result<ToolOutput, RagoError> {
+        self.call_raw_tool_with_context(None, raw_tool_name, args)
+            .await
+    }
+
+    /// Invokes a remote/stdio MCP tool concurrently (read lock), applying `tool_timeout_secs`,
+    /// propagating `(tenant_id, subject_id, session_id, run_id)` via MCP `_meta`, and
+    /// performing supervised restart if a `stdio` child process crashes.
+    pub async fn call_raw_tool_with_context(
+        &self,
+        ctx: Option<&RunContext>,
         raw_tool_name: &str,
         args: Value,
     ) -> Result<ToolOutput, RagoError> {
@@ -87,20 +99,63 @@ impl McpClient {
             }
         };
 
+        let meta_opt = ctx.map(|c| {
+            let mut meta = RequestMetaObject::new();
+            meta.0
+                .insert("rago_tenant_id".to_string(), json!(c.tenant_id));
+            meta.0
+                .insert("rago_session_id".to_string(), json!(c.session_id));
+            meta.0.insert("rago_run_id".to_string(), json!(c.run_id));
+            if let Some(ref p) = c.principal {
+                meta.0
+                    .insert("rago_subject_id".to_string(), json!(p.subject_id));
+            }
+            meta
+        });
+
+        let timeout_dur = (self.config.tool_timeout_secs > 0)
+            .then_some(Duration::from_secs(self.config.tool_timeout_secs));
         let mut attempt = 0u32;
         loop {
+            if ctx.is_some_and(|c| c.cancel.is_cancelled()) {
+                return Err(RagoError::Cancelled);
+            }
+
             let mut params = CallToolRequestParams::new(raw_tool_name.to_string());
             if let Some(ref map) = args_map {
                 params = params.with_arguments(map.clone());
             }
+            params.meta = meta_opt.clone();
 
             let call_res = {
-                let guard = self.service.lock().await;
+                // Shared read lock allows multiple MCP calls to execute concurrently in flight!
+                let guard = self.service.read().await;
                 let svc = guard.as_ref().ok_or_else(|| RagoError::ToolExecution {
                     tool: raw_tool_name.to_string(),
                     reason: "MCP server session is closed".to_string(),
                 })?;
-                svc.call_tool(params).await
+                let call_fut = svc.call_tool(params);
+                let timed_fut = async {
+                    if let Some(dur) = timeout_dur {
+                        match tokio::time::timeout(dur, call_fut).await {
+                            Ok(r) => Ok(r),
+                            Err(_) => Err(RagoError::ToolTimeout {
+                                tool: self.config.namespaced_tool_name(raw_tool_name),
+                                timeout_secs: dur.as_secs(),
+                            }),
+                        }
+                    } else {
+                        Ok(call_fut.await)
+                    }
+                };
+                if let Some(c) = ctx {
+                    tokio::select! {
+                        _ = c.cancel.cancelled() => return Err(RagoError::Cancelled),
+                        res = timed_fut => res?,
+                    }
+                } else {
+                    timed_fut.await?
+                }
             };
 
             match call_res {
@@ -127,7 +182,7 @@ impl McpClient {
                         );
                         tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
                         let new_svc = spawn_rmcp_service(&self.config).await?;
-                        let mut guard = self.service.lock().await;
+                        let mut guard = self.service.write().await;
                         *guard = Some(new_svc);
                         continue;
                     }
@@ -141,7 +196,7 @@ impl McpClient {
     }
 
     pub async fn shutdown(&self) {
-        let mut guard = self.service.lock().await;
+        let mut guard = self.service.write().await;
         if let Some(svc) = guard.take() {
             let _ = svc.cancel().await;
         }
@@ -281,7 +336,9 @@ impl Tool for McpToolAdapter {
         if ctx.cancel.is_cancelled() {
             return Err(RagoError::Cancelled);
         }
-        self.client.call_raw_tool(&self.raw_name, args).await
+        self.client
+            .call_raw_tool_with_context(Some(ctx), &self.raw_name, args)
+            .await
     }
 }
 

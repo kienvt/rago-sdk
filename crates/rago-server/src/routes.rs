@@ -536,7 +536,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/agents", get(list_agents).post(upsert_agent))
         .route("/v1/ag-ui", post(agui_run_dynamic))
         .route("/v1/ag-ui/{target_id}", post(agui_run_targeted))
-        .route("/v1/runs", post(create_run))
+        .route("/v1/runs", get(list_runs_api).post(create_run))
+        .route("/v1/runs/{id}", get(get_run_api))
         .route("/v1/runs/{id}/stream", get(stream_run))
         .route("/v1/runs/{id}/approve", post(approve_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
@@ -735,6 +736,104 @@ async fn dispatch_agui_sse(
     Ok(Sse::new(sse_stream)
         .keep_alive(KeepAlive::default())
         .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListRunsQuery {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default = "default_runs_limit")]
+    pub limit: usize,
+}
+
+fn default_runs_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct RunHistoryResponse {
+    pub count: usize,
+    pub runs: Vec<serde_json::Value>,
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/runs",
+    responses((status = 200, description = "Tenant-scoped persisted run history", body = RunHistoryResponse))
+)]
+pub(crate) async fn list_runs_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListRunsQuery>,
+) -> Result<Json<RunHistoryResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    if let Some(ref sid) = query.session_id {
+        verify_session_access(state.storage.as_ref(), sid, &principal).await?;
+    }
+    let limit = query.limit.clamp(1, 500);
+    let runs = state
+        .storage
+        .list_runs(&principal.tenant_id, query.session_id.as_deref(), limit)
+        .await?;
+    let is_admin = principal.roles.iter().any(|r| r == "admin");
+    let visible: Vec<serde_json::Value> = runs
+        .into_iter()
+        .filter(|r| {
+            is_admin
+                || r.subject_id
+                    .as_deref()
+                    .is_none_or(|sub| sub == principal.subject_id)
+        })
+        .filter_map(|r| serde_json::to_value(r).ok())
+        .collect();
+    Ok(Json(RunHistoryResponse {
+        count: visible.len(),
+        runs: visible,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/runs/{id}",
+    params(("id" = String, Path, description = "Run identifier")),
+    responses(
+        (status = 200, description = "Persisted run record detail", body = serde_json::Value),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
+pub(crate) async fn get_run_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let record = state.storage.get_run(&run_id).await?.ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "RUN_NOT_FOUND",
+            format!("run '{run_id}' not found"),
+        )
+    })?;
+    if record.tenant_id != principal.tenant_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "TENANT_MISMATCH",
+            "cannot access run belonging to another tenant",
+        ));
+    }
+    if let Some(ref owner_sub) = record.subject_id {
+        let is_admin = principal.roles.iter().any(|r| r == "admin");
+        if owner_sub != &principal.subject_id && !is_admin {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "RUN_FORBIDDEN",
+                "cannot access run belonging to another subject",
+            ));
+        }
+    }
+    let val = serde_json::to_value(record).map_err(RagoError::from)?;
+    Ok(Json(val))
 }
 
 #[utoipa::path(

@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rago_core::{
-    DataClassification, EmbeddingModel, KnowledgeQuery, NoOpRagFilter, RagFilterHook, RagoError,
-    RunContext, RunInput, TaintLevel, Tool, ToolCapability, ToolDefinition, ToolOutput,
+    DataClassification, EmbeddingModel, KnowledgeQuery, KnowledgeRetriever, NoOpRagFilter,
+    RagFilterHook, RagoError, RetrievedContext, RunContext, RunInput, TaintLevel, Tool,
+    ToolCapability, ToolDefinition, ToolOutput,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
@@ -89,7 +90,55 @@ impl KnowledgeBase {
         })?;
         self.store.search(&query_vec, query.top_k, &filter).await
     }
+}
 
+#[async_trait]
+impl KnowledgeRetriever for KnowledgeBase {
+    async fn retrieve(
+        &self,
+        ctx: &RunContext,
+        query: &str,
+    ) -> Result<Vec<RetrievedContext>, RagoError> {
+        let hits = self
+            .search(
+                ctx,
+                &KnowledgeQuery {
+                    text: query.to_string(),
+                    top_k: 5,
+                    namespace: None,
+                },
+            )
+            .await?;
+        Ok(hits
+            .into_iter()
+            .map(|h| {
+                let title = h
+                    .metadata
+                    .get("title")
+                    .or_else(|| h.metadata.get("section_path"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let data_classification = h
+                    .metadata
+                    .get("data_classification")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u8::try_from(n).ok())
+                    .and_then(|n| DataClassification::try_from(n).ok())
+                    .unwrap_or(DataClassification::Level1Public);
+                RetrievedContext {
+                    content: h.text,
+                    source_id: h.doc_id,
+                    title,
+                    score: Some(h.score),
+                    data_classification,
+                    metadata: h.metadata,
+                }
+            })
+            .collect())
+    }
+}
+
+impl KnowledgeBase {
     /// **Auto-RAG:** Retrieves top-K authorized passages before an Agent turn and prepends them
     /// as grounded context to `RunInput`.
     pub async fn augment_input(

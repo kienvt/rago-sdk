@@ -897,6 +897,54 @@ impl KnowledgeEngine {
     }
 }
 
+#[async_trait]
+impl rago_core::KnowledgeRetriever for KnowledgeEngine {
+    async fn retrieve(
+        &self,
+        ctx: &RunContext,
+        query: &str,
+    ) -> Result<Vec<rago_core::RetrievedContext>, RagoError> {
+        let res = self
+            .search_hybrid(
+                ctx,
+                &KnowledgeQuery {
+                    text: query.to_string(),
+                    top_k: 5,
+                    namespace: None,
+                },
+                None,
+            )
+            .await?;
+        Ok(res
+            .hits
+            .into_iter()
+            .map(|h| {
+                let title = h
+                    .metadata
+                    .get("section_path")
+                    .or_else(|| h.metadata.get("title"))
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned);
+                let data_classification = h
+                    .metadata
+                    .get("data_classification")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u8::try_from(n).ok())
+                    .and_then(|n| DataClassification::try_from(n).ok())
+                    .unwrap_or(DataClassification::Level1Public);
+                rago_core::RetrievedContext {
+                    content: h.text,
+                    source_id: h.doc_id,
+                    title,
+                    score: Some(h.score),
+                    data_classification,
+                    metadata: h.metadata,
+                }
+            })
+            .collect())
+    }
+}
+
 fn dedup_keep_best(hits: &mut Vec<SearchHit>) {
     let mut best: BTreeMap<String, SearchHit> = BTreeMap::new();
     for hit in hits.drain(..) {

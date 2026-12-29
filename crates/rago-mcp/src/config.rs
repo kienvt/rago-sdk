@@ -70,10 +70,17 @@ pub struct McpServerConfig {
     /// Capabilities assigned to tools exposed by this server (defaults to `[Network]`).
     #[serde(default = "default_mcp_capabilities")]
     pub capabilities: Vec<ToolCapability>,
+    /// Per-tool call timeout in seconds (default `60`). Set `0` to disable.
+    #[serde(default = "default_tool_timeout_secs")]
+    pub tool_timeout_secs: u64,
 }
 
 fn default_mcp_capabilities() -> Vec<ToolCapability> {
     vec![ToolCapability::Network]
+}
+
+fn default_tool_timeout_secs() -> u64 {
+    60
 }
 
 impl McpServerConfig {
@@ -92,6 +99,7 @@ impl McpServerConfig {
                 max_restarts: 3,
             },
             capabilities: default_mcp_capabilities(),
+            tool_timeout_secs: default_tool_timeout_secs(),
         }
     }
 
@@ -104,7 +112,13 @@ impl McpServerConfig {
                 oauth: None,
             },
             capabilities: default_mcp_capabilities(),
+            tool_timeout_secs: default_tool_timeout_secs(),
         }
+    }
+
+    pub fn with_tool_timeout_secs(mut self, secs: u64) -> Self {
+        self.tool_timeout_secs = secs;
+        self
     }
 
     pub fn validate(&self) -> Result<(), RagoError> {

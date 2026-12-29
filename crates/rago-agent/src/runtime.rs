@@ -8,10 +8,10 @@ use futures::future::join_all;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     AgentSpec, AuditRecord, ComplianceIncident, ContentPart, DataClassification, HookRegistry,
-    Member, Message, Model, ModelPricing, ModelRequest, ModelStreamChunk, RagoError,
-    ResponseFormat, Role, RouteRequest, RunCheckpoint, RunContext, RunEvent, RunInput, RunOutput,
-    Storage, StructuredOutputSpec, TokenUsage, Tool, ToolCallRequest, ToolCapability,
-    ToolDefinition, ToolOutput,
+    KnowledgeRetriever, Member, Message, Model, ModelPricing, ModelRequest, ModelStreamChunk,
+    RagoError, ResponseFormat, Role, RouteRequest, RunCheckpoint, RunContext, RunEvent, RunInput,
+    RunOutput, RunRecord, Storage, StructuredOutputSpec, TokenUsage, Tool, ToolCallRequest,
+    ToolCapability, ToolDefinition, ToolOutput,
 };
 use rago_guardian::{GuardedSession, GuardianConfig, MaskVaultSnapshot, ScrubAction, UnmaskPolicy};
 use rago_provider::{ProviderRegistry, strip_null_optional_fields};
@@ -162,6 +162,7 @@ pub struct Agent {
     guardian_config: Option<GuardianConfig>,
     security: Option<SecurityGuard>,
     storage: Option<Arc<dyn Storage>>,
+    retriever: Option<Arc<dyn KnowledgeRetriever>>,
     max_tool_output_bytes: usize,
     tool_event_output_max_bytes: usize,
     hide_tool_event_output: bool,
@@ -200,6 +201,7 @@ impl Agent {
             guardian_config,
             security: None,
             storage: None,
+            retriever: None,
             max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
             tool_event_output_max_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
             hide_tool_event_output: false,
@@ -283,6 +285,13 @@ impl Agent {
 
     pub fn with_storage(mut self, storage: Arc<dyn Storage>) -> Self {
         self.storage = Some(storage);
+        self
+    }
+
+    /// Attaches an external or internal `KnowledgeRetriever` called automatically before model
+    /// generation to inject grounded context (safely excluded from `NgramLeakGuard`) and citations.
+    pub fn with_retriever(mut self, retriever: Arc<dyn KnowledgeRetriever>) -> Self {
+        self.retriever = Some(retriever);
         self
     }
 
@@ -609,6 +618,42 @@ async fn handle_loop_result(
             };
             let _ = agent.hooks.compliance.on_incident(&incident).await;
         }
+        if let Some(store) = &agent.storage {
+            let now = Utc::now();
+            let status = if matches!(err, RagoError::Cancelled) {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            let existing = store.get_run(&ctx.run_id).await.ok().flatten();
+            let created_at = existing.as_ref().map_or(now, |r| r.created_at);
+            let duration_ms =
+                u64::try_from((now - created_at).num_milliseconds().max(0)).unwrap_or(0);
+            let record = RunRecord {
+                run_id: ctx.run_id.clone(),
+                session_id: ctx.session_id.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                agent_id: agent.spec.id.clone(),
+                model_id: existing
+                    .as_ref()
+                    .map(|r| r.model_id.clone())
+                    .unwrap_or_else(|| agent.spec.model.model_id.clone()),
+                status: status.to_string(),
+                usage: existing.as_ref().map_or_default(|r| r.usage),
+                cost_usd: existing.as_ref().map_or(0.0, |r| r.cost_usd),
+                duration_ms,
+                tools_used: existing
+                    .as_ref()
+                    .map(|r| r.tools_used.clone())
+                    .unwrap_or_default(),
+                finish_reason: existing.and_then(|r| r.finish_reason),
+                error_message: Some(err.to_string()),
+                created_at,
+                updated_at: now,
+            };
+            let _ = store.upsert_run(&record).await;
+        }
         let _ = tx
             .send(Ok(RunEvent::RunFailed {
                 error_code: err.safe_code().to_string(),
@@ -668,6 +713,28 @@ async fn execute_fresh_loop(
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
     ctx.elevate_data_classification(agent.spec.data_classification);
+    let run_started_utc = Utc::now();
+    if let Some(store) = &agent.storage {
+        let _ = store
+            .upsert_run(&RunRecord {
+                run_id: ctx.run_id.clone(),
+                session_id: ctx.session_id.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                agent_id: agent.spec.id.clone(),
+                model_id: agent.spec.model.model_id.clone(),
+                status: "running".to_string(),
+                usage: TokenUsage::default(),
+                cost_usd: 0.0,
+                duration_ms: 0,
+                tools_used: Vec::new(),
+                finish_reason: None,
+                error_message: None,
+                created_at: run_started_utc,
+                updated_at: run_started_utc,
+            })
+            .await;
+    }
 
     let _ = tx
         .send(Ok(RunEvent::RunStarted {
@@ -708,6 +775,61 @@ async fn execute_fresh_loop(
             agent.hooks.pii_detectors.clone(),
         )
     });
+
+    // External/internal KnowledgeRetriever hook (#6): retrieve grounded passages BEFORE
+    // model generation, elevate HWM classification, record citations, and wrap snippets in
+    // `<!-- RAGO_PUBLIC_START -->` so NgramLeakGuard never blocks quoting retrieved sources.
+    if let Some(retriever) = &agent.retriever {
+        let query_text = if !input.message.trim().is_empty() {
+            input.message.clone()
+        } else {
+            input
+                .history
+                .iter()
+                .rev()
+                .find(|m| m.role == Role::User)
+                .map(Message::text_content)
+                .unwrap_or_default()
+        };
+        if !query_text.trim().is_empty() {
+            let snippets = retriever.retrieve(ctx, &query_text).await?;
+            if !snippets.is_empty() {
+                let mut block =
+                    String::from("\n\n<!-- RAGO_PUBLIC_START -->\n[Retrieved Knowledge Context]\n");
+                let mut new_citations = Vec::with_capacity(snippets.len());
+                for (idx, snip) in snippets.iter().enumerate() {
+                    ctx.elevate_data_classification(snip.data_classification);
+                    let label = snip.title.as_deref().unwrap_or(snip.source_id.as_str());
+                    block.push_str(&format!(
+                        "[{}] (source={}, title={})\n{}\n\n",
+                        idx + 1,
+                        snip.source_id,
+                        label,
+                        snip.content
+                    ));
+                    new_citations.push(serde_json::json!({
+                        "source_id": snip.source_id,
+                        "title": snip.title,
+                        "score": snip.score,
+                        "data_classification": u8::from(snip.data_classification),
+                        "metadata": snip.metadata,
+                    }));
+                }
+                block.push_str("<!-- RAGO_PUBLIC_END -->");
+                ctx.metadata.insert(
+                    "rago.retrieved_context_block".to_string(),
+                    serde_json::Value::String(block),
+                );
+                let entry = ctx
+                    .metadata
+                    .entry("rago.retrieved_citations".to_string())
+                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                if let serde_json::Value::Array(existing) = entry {
+                    existing.extend(new_citations);
+                }
+            }
+        }
+    }
 
     // Ingress Guardian: normalize, block prompt injections, mask PII/secrets.
     let user_text = if let Some(g) = &guardian {
@@ -954,6 +1076,10 @@ async fn run_turns(
     let max_parallel = agent.spec.budget.max_parallel_tools.max(1);
     let max_turns_limit = budget.snapshot().max_turns;
     let audit_sink = agent.effective_audit_sink();
+    let loop_started = Instant::now();
+    let run_created_utc = Utc::now();
+    let mut tools_used: Vec<String> = Vec::new();
+    let mut last_model_id;
 
     loop {
         if ctx.cancel.is_cancelled() || tx.is_closed() {
@@ -983,6 +1109,7 @@ async fn run_turns(
             .await?;
 
         let active_model = agent.resolve_routed_model(ctx, &route.provider_id, &route.model_id)?;
+        last_model_id = route.model_id.clone();
 
         // Graceful max_turns synthesis (#23): on the final allowed turn after tools were used,
         // withhold tool schemas and instruct the model to synthesize a final answer from gathered data.
@@ -995,6 +1122,13 @@ async fn run_turns(
             Some(g) => g.protected_system_prompt(&agent.spec.instructions),
             None => agent.spec.instructions.clone(),
         };
+        if let Some(rag_block) = ctx
+            .metadata
+            .get("rago.retrieved_context_block")
+            .and_then(serde_json::Value::as_str)
+        {
+            effective_instructions.push_str(rag_block);
+        }
         if is_graceful_final_synthesis {
             effective_instructions.push_str(
                 "\n[Final turn: tool call budget reached. Provide your complete final answer now using only the information and tool results already gathered.]",
@@ -1202,10 +1336,46 @@ async fn run_turns(
             );
             audit_sink.emit(&audit).await?;
 
+            if let Some(store) = &agent.storage {
+                let now = Utc::now();
+                let created_at = store
+                    .get_run(&ctx.run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(run_created_utc, |r| r.created_at);
+                let _ = store
+                    .upsert_run(&RunRecord {
+                        run_id: ctx.run_id.clone(),
+                        session_id: ctx.session_id.clone(),
+                        tenant_id: ctx.tenant_id.clone(),
+                        subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                        agent_id: agent.spec.id.clone(),
+                        model_id: last_model_id.clone(),
+                        status: "completed".to_string(),
+                        usage: total_usage,
+                        cost_usd: budget.snapshot().cost_usd_used,
+                        duration_ms: u64::try_from(loop_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        tools_used: tools_used.clone(),
+                        finish_reason: turn_finish_reason.clone(),
+                        error_message: None,
+                        created_at,
+                        updated_at: now,
+                    })
+                    .await;
+            }
+
             let _ = tx
                 .send(Ok(RunEvent::RunCompleted { output: finalized }))
                 .await;
             return Ok(());
+        }
+
+        for tc in &turn_tool_calls {
+            if !tools_used.contains(&tc.name) {
+                tools_used.push(tc.name.clone());
+            }
         }
 
         // Record assistant turn containing text + tool calls.
@@ -1497,6 +1667,36 @@ async fn run_turns(
                 "paused",
             );
             audit_sink.emit(&audit).await?;
+
+            if let Some(store) = &agent.storage {
+                let now = Utc::now();
+                let created_at = store
+                    .get_run(&ctx.run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or(run_created_utc, |r| r.created_at);
+                let _ = store
+                    .upsert_run(&RunRecord {
+                        run_id: ctx.run_id.clone(),
+                        session_id: ctx.session_id.clone(),
+                        tenant_id: ctx.tenant_id.clone(),
+                        subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                        agent_id: agent.spec.id.clone(),
+                        model_id: last_model_id.clone(),
+                        status: "paused".to_string(),
+                        usage: total_usage,
+                        cost_usd: budget.snapshot().cost_usd_used,
+                        duration_ms: u64::try_from(loop_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        tools_used: tools_used.clone(),
+                        finish_reason: turn_finish_reason.clone(),
+                        error_message: None,
+                        created_at,
+                        updated_at: now,
+                    })
+                    .await;
+            }
 
             let _ = tx
                 .send(Ok(RunEvent::ApprovalRequired {

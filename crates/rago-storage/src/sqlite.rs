@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError, Role,
-    RunCheckpoint, SessionOwner, Storage, TaintLevel,
+    RunCheckpoint, RunRecord, SessionOwner, Storage, TaintLevel, TokenUsage,
 };
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
@@ -475,6 +475,109 @@ impl Storage for SqliteStore {
         Ok(())
     }
 
+    async fn upsert_run(&self, record: &RunRecord) -> Result<(), RagoError> {
+        let tools_json = serde_json::to_string(&record.tools_used)?;
+        sqlx::query(
+            "INSERT INTO runs
+             (run_id, session_id, tenant_id, subject_id, agent_id, status, created_at, updated_at,
+              model_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+              tools_used_json, finish_reason, error_message)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(run_id) DO UPDATE SET
+               status = excluded.status,
+               updated_at = excluded.updated_at,
+               model_id = CASE WHEN excluded.model_id != '' THEN excluded.model_id ELSE runs.model_id END,
+               prompt_tokens = excluded.prompt_tokens,
+               completion_tokens = excluded.completion_tokens,
+               total_tokens = excluded.total_tokens,
+               cost_usd = excluded.cost_usd,
+               duration_ms = excluded.duration_ms,
+               tools_used_json = excluded.tools_used_json,
+               finish_reason = COALESCE(excluded.finish_reason, runs.finish_reason),
+               error_message = excluded.error_message",
+        )
+        .bind(&record.run_id)
+        .bind(&record.session_id)
+        .bind(&record.tenant_id)
+        .bind(&record.subject_id)
+        .bind(&record.agent_id)
+        .bind(&record.status)
+        .bind(record.created_at.to_rfc3339())
+        .bind(record.updated_at.to_rfc3339())
+        .bind(&record.model_id)
+        .bind(i64::try_from(record.usage.prompt_tokens).unwrap_or(i64::MAX))
+        .bind(i64::try_from(record.usage.completion_tokens).unwrap_or(i64::MAX))
+        .bind(i64::try_from(record.usage.total_tokens).unwrap_or(i64::MAX))
+        .bind(record.cost_usd)
+        .bind(i64::try_from(record.duration_ms).unwrap_or(i64::MAX))
+        .bind(tools_json)
+        .bind(&record.finish_reason)
+        .bind(&record.error_message)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed upserting run record: {e}")))?;
+        Ok(())
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, RagoError> {
+        let row_opt = sqlx::query(
+            "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                    prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                    tools_used_json, finish_reason, error_message, created_at, updated_at
+             FROM runs WHERE run_id = ?",
+        )
+        .bind(run_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading run record: {e}")))?;
+        match row_opt {
+            Some(row) => row_to_run_record(&row).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_runs(
+        &self,
+        tenant_id: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(sid) = session_id {
+            sqlx::query(
+                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                        tools_used_json, finish_reason, error_message, created_at, updated_at
+                 FROM runs
+                 WHERE tenant_id = ? AND session_id = ?
+                 ORDER BY created_at DESC
+                 LIMIT ?",
+            )
+            .bind(tenant_id)
+            .bind(sid)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+        } else {
+            sqlx::query(
+                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                        tools_used_json, finish_reason, error_message, created_at, updated_at
+                 FROM runs
+                 WHERE tenant_id = ?
+                 ORDER BY created_at DESC
+                 LIMIT ?",
+            )
+            .bind(tenant_id)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+        }
+        .map_err(|e| RagoError::Storage(format!("failed listing runs: {e}")))?;
+
+        rows.iter().map(row_to_run_record).collect()
+    }
+
     async fn save_memory(&self, record: &MemoryRecord) -> Result<(), RagoError> {
         SqliteStore::save_memory(self, record).await
     }
@@ -517,6 +620,12 @@ impl Storage for SqliteStore {
             .await
             .map_err(|e| RagoError::Storage(format!("failed erasing memories: {e}")))?;
 
+        let _ = sqlx::query("DELETE FROM runs WHERE tenant_id = ? AND subject_id = ?")
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&self.pool)
+            .await;
+
         let _ = sqlx::query("DELETE FROM sessions WHERE tenant_id = ? AND subject_id = ?")
             .bind(tenant_id)
             .bind(subject_id)
@@ -532,6 +641,79 @@ impl Storage for SqliteStore {
             vectors_deleted: 0,
         })
     }
+}
+
+fn row_to_run_record(row: &sqlx::sqlite::SqliteRow) -> Result<RunRecord, RagoError> {
+    let created_str: String = row
+        .try_get("created_at")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let updated_str: String = row
+        .try_get("updated_at")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let tools_str: String = row
+        .try_get("tools_used_json")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let prompt_tokens: i64 = row
+        .try_get("prompt_tokens")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let completion_tokens: i64 = row
+        .try_get("completion_tokens")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let total_tokens: i64 = row
+        .try_get("total_tokens")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let duration_ms: i64 = row
+        .try_get("duration_ms")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+    let created_at = DateTime::parse_from_rfc3339(&created_str)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+    let updated_at = DateTime::parse_from_rfc3339(&updated_str)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now());
+
+    Ok(RunRecord {
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        session_id: row
+            .try_get("session_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        tenant_id: row
+            .try_get("tenant_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        subject_id: row
+            .try_get("subject_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        agent_id: row
+            .try_get("agent_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        model_id: row
+            .try_get("model_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        status: row
+            .try_get("status")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        usage: TokenUsage {
+            prompt_tokens: u64::try_from(prompt_tokens).unwrap_or(0),
+            completion_tokens: u64::try_from(completion_tokens).unwrap_or(0),
+            total_tokens: u64::try_from(total_tokens).unwrap_or(0),
+        },
+        cost_usd: row
+            .try_get("cost_usd")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        duration_ms: u64::try_from(duration_ms).unwrap_or(0),
+        tools_used: serde_json::from_str(&tools_str).unwrap_or_default(),
+        finish_reason: row
+            .try_get("finish_reason")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        error_message: row
+            .try_get("error_message")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        created_at,
+        updated_at,
+    })
 }
 
 fn row_to_checkpoint(row: &sqlx::sqlite::SqliteRow) -> Result<RunCheckpoint, RagoError> {

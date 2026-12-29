@@ -24,12 +24,13 @@ pub use spec::{
     AgentSpec, BudgetSpec, GuardianSpec, ModelPricing, ModelSpec, TeamModeSpec, TeamSpec,
     WorkflowSpec,
 };
-pub use traits::{EmbeddingModel, Member, Model, Storage, Tool};
+pub use traits::{EmbeddingModel, KnowledgeRetriever, Member, Model, Storage, Tool};
 pub use types::{
     AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,
-    ModelRequest, ModelResponse, ModelStreamChunk, Principal, ResponseFormat, Role, RunCheckpoint,
-    RunContext, RunInput, RunOutput, SessionOwner, StructuredOutputSpec, TaintLevel, TokenUsage,
-    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
+    ModelRequest, ModelResponse, ModelStreamChunk, Principal, ResponseFormat, RetrievedContext,
+    Role, RunCheckpoint, RunContext, RunInput, RunOutput, RunRecord, SessionOwner,
+    StructuredOutputSpec, TaintLevel, TokenUsage, ToolCallRequest, ToolCapability, ToolDefinition,
+    ToolOutput,
 };
 
 #[cfg(test)]

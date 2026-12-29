@@ -6,8 +6,8 @@ use crate::error::RagoError;
 use crate::event::RunEvent;
 use crate::types::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, ModelRequest,
-    ModelResponse, ModelStreamChunk, RunCheckpoint, RunContext, RunInput, RunOutput, SessionOwner,
-    ToolCapability, ToolDefinition, ToolOutput,
+    ModelResponse, ModelStreamChunk, RetrievedContext, RunCheckpoint, RunContext, RunInput,
+    RunOutput, RunRecord, SessionOwner, ToolCapability, ToolDefinition, ToolOutput,
 };
 
 /// Provider-agnostic LLM interface.
@@ -69,7 +69,19 @@ pub trait Member: Send + Sync {
     ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError>;
 }
 
-/// Durable storage contract for sessions, checkpoints, memories, audit logs, and erasure.
+/// Pluggable RAG retriever invoked automatically before model generation, allowing external
+/// retrieval APIs (or built-in `KnowledgeBase` / `KnowledgeEngine`) to supply grounded content
+/// and source citations without writing custom `AgentMiddleware`.
+#[async_trait]
+pub trait KnowledgeRetriever: Send + Sync {
+    async fn retrieve(
+        &self,
+        ctx: &RunContext,
+        query: &str,
+    ) -> Result<Vec<RetrievedContext>, RagoError>;
+}
+
+/// Durable storage contract for sessions, runs, checkpoints, memories, audit logs, and erasure.
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn append_message(&self, session_id: &str, msg: &Message) -> Result<(), RagoError>;
@@ -116,6 +128,27 @@ pub trait Storage: Send + Sync {
     }
 
     async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError>;
+
+    /// Persists or updates a `RunRecord` (status, model, token usage, cost, duration, tools, error).
+    async fn upsert_run(&self, _record: &RunRecord) -> Result<(), RagoError> {
+        Ok(())
+    }
+
+    /// Loads a single persisted `RunRecord` by `run_id`.
+    async fn get_run(&self, _run_id: &str) -> Result<Option<RunRecord>, RagoError> {
+        Ok(None)
+    }
+
+    /// Lists persisted `RunRecord`s scoped to `tenant_id` (and optionally `session_id`), newest first.
+    async fn list_runs(
+        &self,
+        _tenant_id: &str,
+        _session_id: Option<&str>,
+        _limit: usize,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        Ok(Vec::new())
+    }
+
     async fn save_memory(&self, _record: &MemoryRecord) -> Result<(), RagoError> {
         Ok(())
     }

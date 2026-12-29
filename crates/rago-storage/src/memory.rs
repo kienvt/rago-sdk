@@ -4,7 +4,7 @@ use std::sync::RwLock;
 use async_trait::async_trait;
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError,
-    RunCheckpoint, SessionOwner, Storage,
+    RunCheckpoint, RunRecord, SessionOwner, Storage,
 };
 
 /// Backward-compatible alias for `rago_core::MemoryRecord`.
@@ -21,6 +21,7 @@ struct StoredMessage {
 struct StoreState {
     sessions: HashMap<String, SessionOwner>,
     messages: HashMap<String, Vec<StoredMessage>>,
+    runs: HashMap<String, RunRecord>,
     checkpoints: HashMap<String, (Option<String>, RunCheckpoint)>,
     memories: Vec<MemoryEntry>,
     audit_logs: Vec<AuditRecord>,
@@ -219,6 +220,46 @@ impl Storage for InMemoryStore {
         Ok(())
     }
 
+    async fn upsert_run(&self, record: &RunRecord) -> Result<(), RagoError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        guard.runs.insert(record.run_id.clone(), record.clone());
+        Ok(())
+    }
+
+    async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        Ok(guard.runs.get(run_id).cloned())
+    }
+
+    async fn list_runs(
+        &self,
+        tenant_id: &str,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        let mut matched: Vec<RunRecord> = guard
+            .runs
+            .values()
+            .filter(|r| {
+                r.tenant_id == tenant_id && session_id.is_none_or(|sid| r.session_id == sid)
+            })
+            .cloned()
+            .collect();
+        matched.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        matched.truncate(limit);
+        Ok(matched)
+    }
+
     async fn save_memory(&self, record: &MemoryRecord) -> Result<(), RagoError> {
         let mut guard = self
             .state
@@ -289,6 +330,9 @@ impl Storage for InMemoryStore {
 
         guard.sessions.retain(|_, owner| {
             !(owner.tenant_id == tenant_id && owner.subject_id.as_deref() == Some(subject_id))
+        });
+        guard.runs.retain(|_, run| {
+            !(run.tenant_id == tenant_id && run.subject_id.as_deref() == Some(subject_id))
         });
 
         Ok(ErasureReport {

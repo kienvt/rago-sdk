@@ -5,7 +5,7 @@ use crate::routes::{
     CreateRunResponse, ErasureResponse, ErrorBody, GatewayApprovalRequest, GatewayWebhookRequest,
     HealthResponse, IngestDocumentRequest, IngestDocumentResponse, KnowledgeGraphQueryRequest,
     KnowledgeGraphQueryResponse, KnowledgeSearchRequest, KnowledgeSearchResponse,
-    KnowledgeTocResponse, SessionMessagesResponse,
+    KnowledgeTocResponse, RunHistoryResponse, SessionMessagesResponse,
 };
 
 #[derive(OpenApi)]
@@ -22,6 +22,8 @@ use crate::routes::{
         crate::routes::upsert_agent,
         crate::routes::agui_run_dynamic,
         crate::routes::agui_run_targeted,
+        crate::routes::list_runs_api,
+        crate::routes::get_run_api,
         crate::routes::create_run,
         crate::routes::stream_run,
         crate::routes::approve_run,
@@ -44,6 +46,7 @@ use crate::routes::{
         ApproveDecisionDto,
         ApproveRunRequest,
         CancelRunResponse,
+        RunHistoryResponse,
         SessionMessagesResponse,
         IngestDocumentRequest,
         IngestDocumentResponse,
