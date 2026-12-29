@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rago_core::RagoError;
+use rago_core::{DataClassification, RagoError};
 use serde::{Deserialize, Serialize};
 
 /// Top-level dual-toggle runtime configuration (`platform.toml`) for `rago-server`
@@ -21,6 +21,24 @@ pub struct PlatformConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServerApiKeyConfig {
+    /// Raw token (prefer `token_env` in production deployments).
+    #[serde(default)]
+    pub token: Option<String>,
+    /// Environment variable name holding the bearer token.
+    #[serde(default)]
+    pub token_env: Option<String>,
+    pub subject_id: String,
+    pub tenant_id: String,
+    #[serde(default)]
+    pub roles: Vec<String>,
+    #[serde(default)]
+    pub department_ids: Vec<String>,
+    #[serde(default)]
+    pub clearance_level: DataClassification,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerConfig {
     #[serde(default = "default_bind_addr")]
     pub bind_addr: String,
@@ -28,6 +46,16 @@ pub struct ServerConfig {
     pub agent_specs_dir: Option<String>,
     #[serde(default)]
     pub require_auth: bool,
+    /// When `require_auth = false`, whether to trust client-supplied `X-Rago-Tenant-Id` /
+    /// `X-Rago-Subject-Id` headers. Defaults to `false` to prevent tenant spoofing.
+    #[serde(default)]
+    pub allow_unauthenticated_headers: bool,
+    /// Optional path to a `PolicyGate` TOML file loaded into `SecurityGuard` at server startup.
+    #[serde(default)]
+    pub policy_file: Option<String>,
+    /// Static API keys configured in `platform.toml` (also supplemented by `RAGO_API_KEYS` env var).
+    #[serde(default)]
+    pub api_keys: Vec<ServerApiKeyConfig>,
     #[serde(default = "default_profile")]
     pub profile: String,
 }
@@ -46,6 +74,9 @@ impl Default for ServerConfig {
             bind_addr: default_bind_addr(),
             agent_specs_dir: None,
             require_auth: false,
+            allow_unauthenticated_headers: false,
+            policy_file: None,
+            api_keys: Vec::new(),
             profile: default_profile(),
         }
     }

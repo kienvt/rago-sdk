@@ -27,8 +27,8 @@ pub use traits::{EmbeddingModel, Member, Model, Storage, Tool};
 pub use types::{
     AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,
     ModelRequest, ModelResponse, ModelStreamChunk, Principal, Role, RunCheckpoint, RunContext,
-    RunInput, RunOutput, StructuredOutputSpec, TaintLevel, TokenUsage, ToolCallRequest,
-    ToolCapability, ToolDefinition, ToolOutput,
+    RunInput, RunOutput, SessionOwner, StructuredOutputSpec, TaintLevel, TokenUsage,
+    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
 };
 
 #[cfg(test)]

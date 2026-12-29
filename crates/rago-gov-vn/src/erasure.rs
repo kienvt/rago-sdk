@@ -136,6 +136,7 @@ mod tests {
                     run_id: "run-e1".to_string(),
                     session_id: session.to_string(),
                     tenant_id: tenant.to_string(),
+                    subject_id: Some(subject.to_string()),
                     agent_id: "a1".to_string(),
                     state_json: json!({}),
                     taint: TaintLevel::Trusted,

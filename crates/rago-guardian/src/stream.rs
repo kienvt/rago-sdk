@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::injection::{InjectionGuard, InjectionVerdict};
 use crate::leak::{CanaryGuard, ModelIdentityScrubber, NgramLeakGuard, ScrubAction};
-use crate::mask_vault::{MaskVault, UnmaskPolicy};
+use crate::mask_vault::{MaskVault, UnmaskPolicy, redact_sensitive_json};
 #[cfg(feature = "ml-guard")]
 use crate::ml_guard::MlInjectionGuard;
 use crate::normalizer::Normalizer;
@@ -157,6 +157,24 @@ impl GuardedSession {
             injection_verdict: InjectionVerdict::safe(),
             stripped_invisible: normalized.stripped_invisible,
         })
+    }
+
+    /// Masks PII and secrets in `text` using this session's `MaskVault` (preserving consistent
+    /// placeholders) without running prompt-injection rules. Used before persisting assistant
+    /// replies into durable `Storage` so subsequent turns never expose raw PII to the model.
+    pub async fn mask_text(&self, text: &str) -> String {
+        if !self.config.enable_mask_vault || text.is_empty() {
+            return text.to_string();
+        }
+        let mut vault = self.vault.lock().await;
+        vault.mask(text)
+    }
+
+    /// Recursively redacts sensitive JSON keys and masks PII/secrets in tool arguments
+    /// prior to emitting `RunEvent::ToolCallRequested.args_redacted` over SSE or audit logs.
+    pub async fn redact_tool_args(&self, args: &serde_json::Value) -> serde_json::Value {
+        let mut vault = self.vault.lock().await;
+        redact_sensitive_json(args, Some(&mut vault))
     }
 
     /// Wraps an LLM `ModelStreamChunk` stream with UTF-8 safe holdback (64–128B),

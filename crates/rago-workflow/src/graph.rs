@@ -406,6 +406,7 @@ where
             run_id: ctx.run_id.clone(),
             session_id: ctx.session_id.clone(),
             tenant_id: ctx.tenant_id.clone(),
+            subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
             agent_id: self.id.clone(),
             state_json: serde_json::to_value(payload)?,
             taint: ctx.taint,

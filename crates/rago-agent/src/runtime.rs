@@ -288,10 +288,59 @@ impl Agent {
         let storage = self.storage.as_ref().ok_or_else(|| {
             RagoError::Storage("cannot resume checkpoint without configured Storage".to_string())
         })?;
-        let cp = storage
+        // Peek first to verify ownership and run binding BEFORE consuming the checkpoint,
+        // so an unauthorized caller can never destroy another tenant's checkpoint.
+        let preview = storage
             .load_checkpoint(checkpoint_id)
             .await?
             .ok_or_else(|| RagoError::Storage(format!("checkpoint '{checkpoint_id}' not found")))?;
+
+        if let Some(expected_run_id) = ctx
+            .metadata
+            .get("rago.expected_run_id")
+            .and_then(|v| v.as_str())
+            && preview.run_id != expected_run_id
+        {
+            return Err(RagoError::PolicyDenied(format!(
+                "checkpoint '{checkpoint_id}' does not belong to run '{expected_run_id}'"
+            )));
+        }
+
+        if let Some(principal) = &ctx.principal {
+            if preview.tenant_id != principal.tenant_id {
+                return Err(RagoError::PolicyDenied(
+                    "cannot resume checkpoint belonging to another tenant".to_string(),
+                ));
+            }
+            if let Some(ref owner_sub) = preview.subject_id {
+                let is_privileged = principal
+                    .roles
+                    .iter()
+                    .any(|r| r == "admin" || r == "approver");
+                if owner_sub != &principal.subject_id && !is_privileged {
+                    return Err(RagoError::PolicyDenied(
+                        "cannot resume checkpoint belonging to another subject".to_string(),
+                    ));
+                }
+            }
+        } else if !ctx.tenant_id.is_empty()
+            && ctx.tenant_id != "default"
+            && preview.tenant_id != ctx.tenant_id
+        {
+            return Err(RagoError::PolicyDenied(
+                "cannot resume checkpoint belonging to another tenant".to_string(),
+            ));
+        }
+
+        // Atomically consume the checkpoint so concurrent replay requests cannot execute twice.
+        let cp = storage
+            .take_checkpoint(checkpoint_id)
+            .await?
+            .ok_or_else(|| {
+                RagoError::Storage(format!(
+                    "checkpoint '{checkpoint_id}' was already consumed or not found"
+                ))
+            })?;
 
         let state: AgentCheckpointState = serde_json::from_value(cp.state_json)?;
         ctx.run_id = cp.run_id;
@@ -538,7 +587,8 @@ async fn execute_fresh_loop(
             Vec::new()
         }
     } else {
-        input.history
+        sanitize_client_history(input.history, guardian.as_ref(), input.trust_system_history)
+            .await?
     };
 
     let user_msg = if input.attachments.is_empty() {
@@ -550,7 +600,7 @@ async fn execute_fresh_loop(
         Message::user_with_parts(parts)
     };
     if let Some(store) = &agent.storage {
-        store.append_message(&ctx.session_id, &user_msg).await?;
+        append_scoped_message(store.as_ref(), ctx, &user_msg).await?;
     }
     messages.push(user_msg);
 
@@ -639,7 +689,7 @@ async fn execute_resumed_loop(
         ctx.elevate_taint(out.taint);
         let msg = Message::tool_result(call_id, out.content, out.is_error);
         if let Some(store) = &agent.storage {
-            store.append_message(&ctx.session_id, &msg).await?;
+            append_scoped_message(store.as_ref(), ctx, &msg).await?;
         }
         state.messages.push(msg);
     }
@@ -667,7 +717,7 @@ async fn execute_resumed_loop(
                     .await;
                 let msg = Message::tool_result(call.call_id, denied_msg, true);
                 if let Some(store) = &agent.storage {
-                    store.append_message(&ctx.session_id, &msg).await?;
+                    append_scoped_message(store.as_ref(), ctx, &msg).await?;
                 }
                 state.messages.push(msg);
             }
@@ -868,13 +918,18 @@ async fn run_turns(
         }
 
         if turn_tool_calls.is_empty() {
-            let assistant_msg = Message::assistant(turn_text.clone());
+            // Persist the PII-masked representation into durable Storage so subsequent turns
+            // never expose raw PII back to the model, while returning unmasked text to the caller.
+            let stored_text = if let Some(g) = &guardian {
+                g.mask_text(&turn_text).await
+            } else {
+                turn_text.clone()
+            };
+            let stored_assistant_msg = Message::assistant(stored_text);
             if let Some(store) = &agent.storage {
-                store
-                    .append_message(&ctx.session_id, &assistant_msg)
-                    .await?;
+                append_scoped_message(store.as_ref(), ctx, &stored_assistant_msg).await?;
             }
-            messages.push(assistant_msg);
+            messages.push(Message::assistant(turn_text.clone()));
 
             let raw_output = RunOutput {
                 run_id: ctx.run_id.clone(),
@@ -906,27 +961,42 @@ async fn run_turns(
         }
 
         // Record assistant turn containing text + tool calls.
+        let stored_turn_text = if let Some(g) = &guardian {
+            g.mask_text(&turn_text).await
+        } else {
+            turn_text.clone()
+        };
         let mut assistant_parts = Vec::new();
+        let mut stored_assistant_parts = Vec::new();
         if !turn_text.is_empty() {
             assistant_parts.push(ContentPart::Text { text: turn_text });
+            stored_assistant_parts.push(ContentPart::Text {
+                text: stored_turn_text,
+            });
         }
         for tc in &turn_tool_calls {
             assistant_parts.push(ContentPart::ToolCall(tc.clone()));
+            let args_redacted = if let Some(g) = &guardian {
+                g.redact_tool_args(&tc.arguments).await
+            } else {
+                rago_guardian::redact_sensitive_json(&tc.arguments, None)
+            };
+            let mut stored_tc = tc.clone();
+            stored_tc.arguments = args_redacted.clone();
+            stored_assistant_parts.push(ContentPart::ToolCall(stored_tc));
             let _ = tx
                 .send(Ok(RunEvent::ToolCallRequested {
                     call_id: tc.call_id.clone(),
                     tool_name: tc.name.clone(),
-                    args_redacted: tc.arguments.clone(),
+                    args_redacted,
                 }))
                 .await;
         }
-        let assistant_msg = Message::assistant_with_parts(assistant_parts);
+        let stored_assistant_msg = Message::assistant_with_parts(stored_assistant_parts);
         if let Some(store) = &agent.storage {
-            store
-                .append_message(&ctx.session_id, &assistant_msg)
-                .await?;
+            append_scoped_message(store.as_ref(), ctx, &stored_assistant_msg).await?;
         }
-        messages.push(assistant_msg);
+        messages.push(Message::assistant_with_parts(assistant_parts));
 
         // Evaluate security policies, circuit breaker, and taint escalation BEFORE executing tools.
         let mut allowed_calls = Vec::new();
@@ -1104,6 +1174,7 @@ async fn run_turns(
                 run_id: ctx.run_id.clone(),
                 session_id: ctx.session_id.clone(),
                 tenant_id: ctx.tenant_id.clone(),
+                subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
                 agent_id: agent.spec.id.clone(),
                 state_json: serde_json::to_value(&cp_state)?,
                 taint: ctx.taint,
@@ -1158,7 +1229,7 @@ async fn run_turns(
                 true,
             );
             if let Some(store) = &agent.storage {
-                store.append_message(&ctx.session_id, &msg).await?;
+                append_scoped_message(store.as_ref(), ctx, &msg).await?;
             }
             messages.push(msg);
         }
@@ -1257,12 +1328,73 @@ async fn execute_approved_tool_batch(
         let content = truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
         let msg = Message::tool_result(call.call_id, content, tool_output.is_error);
         if let Some(store) = &agent.storage {
-            store.append_message(&ctx.session_id, &msg).await?;
+            append_scoped_message(store.as_ref(), ctx, &msg).await?;
         }
         messages.push(msg);
     }
 
     Ok(())
+}
+
+async fn append_scoped_message(
+    store: &dyn Storage,
+    ctx: &RunContext,
+    msg: &Message,
+) -> Result<(), RagoError> {
+    let subject_id = ctx.principal.as_ref().map(|p| p.subject_id.as_str());
+    store
+        .append_message_scoped(
+            &ctx.session_id,
+            &ctx.tenant_id,
+            subject_id,
+            ctx.data_classification,
+            msg,
+        )
+        .await
+}
+
+async fn sanitize_client_history(
+    history: Vec<Message>,
+    guardian: Option<&GuardedSession>,
+    trust_system_history: bool,
+) -> Result<Vec<Message>, RagoError> {
+    let mut sanitized = Vec::with_capacity(history.len());
+    for mut msg in history {
+        if msg.role == rago_core::Role::System && !trust_system_history {
+            return Err(RagoError::GuardianBlocked {
+                reason_code: "client_system_role_rejected".to_string(),
+            });
+        }
+        if let Some(g) = guardian {
+            let mut new_parts = Vec::with_capacity(msg.content.len());
+            for part in msg.content {
+                match part {
+                    ContentPart::Text { text } => {
+                        let res = g.guard_ingress(&text).await?;
+                        new_parts.push(ContentPart::Text {
+                            text: res.sanitized_text,
+                        });
+                    }
+                    ContentPart::ToolResult {
+                        call_id,
+                        output,
+                        is_error,
+                    } => {
+                        let res = g.guard_ingress(&output).await?;
+                        new_parts.push(ContentPart::ToolResult {
+                            call_id,
+                            output: res.sanitized_text,
+                            is_error,
+                        });
+                    }
+                    other => new_parts.push(other),
+                }
+            }
+            msg.content = new_parts;
+        }
+        sanitized.push(msg);
+    }
+    Ok(sanitized)
 }
 
 fn truncate_tool_output_utf8(content: String, max_bytes: usize) -> String {

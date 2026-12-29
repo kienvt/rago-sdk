@@ -3,7 +3,8 @@ use std::sync::RwLock;
 
 use async_trait::async_trait;
 use rago_core::{
-    AuditRecord, ErasureReport, MemoryRecord, Message, RagoError, RunCheckpoint, Storage,
+    AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError,
+    RunCheckpoint, SessionOwner, Storage,
 };
 
 /// Backward-compatible alias for `rago_core::MemoryRecord`.
@@ -18,6 +19,7 @@ struct StoredMessage {
 
 #[derive(Debug, Default)]
 struct StoreState {
+    sessions: HashMap<String, SessionOwner>,
     messages: HashMap<String, Vec<StoredMessage>>,
     checkpoints: HashMap<String, (Option<String>, RunCheckpoint)>,
     memories: Vec<MemoryEntry>,
@@ -47,6 +49,13 @@ impl InMemoryStore {
             .write()
             .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
         guard
+            .sessions
+            .entry(session_id.to_string())
+            .or_insert_with(|| SessionOwner {
+                tenant_id: tenant_id.to_string(),
+                subject_id: subject_id.map(ToOwned::to_owned),
+            });
+        guard
             .messages
             .entry(session_id.to_string())
             .or_default()
@@ -67,10 +76,14 @@ impl InMemoryStore {
             .state
             .write()
             .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
-        guard.checkpoints.insert(
-            cp.checkpoint_id.clone(),
-            (subject_id.map(ToOwned::to_owned), cp.clone()),
-        );
+        let mut stored_cp = cp.clone();
+        if stored_cp.subject_id.is_none() {
+            stored_cp.subject_id = subject_id.map(ToOwned::to_owned);
+        }
+        let eff_subject = stored_cp.subject_id.clone();
+        guard
+            .checkpoints
+            .insert(cp.checkpoint_id.clone(), (eff_subject, stored_cp));
         Ok(())
     }
 
@@ -123,6 +136,35 @@ impl Storage for InMemoryStore {
         self.append_message_with_subject(session_id, "default", None, msg)
     }
 
+    async fn append_message_scoped(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        _data_classification: DataClassification,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.append_message_with_subject(session_id, tenant_id, subject_id, msg)
+    }
+
+    async fn get_session_owner(&self, session_id: &str) -> Result<Option<SessionOwner>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        if let Some(owner) = guard.sessions.get(session_id) {
+            return Ok(Some(owner.clone()));
+        }
+        Ok(guard
+            .messages
+            .get(session_id)
+            .and_then(|v| v.first())
+            .map(|m| SessionOwner {
+                tenant_id: m.tenant_id.clone(),
+                subject_id: m.subject_id.clone(),
+            }))
+    }
+
     async fn list_messages(
         &self,
         session_id: &str,
@@ -140,7 +182,7 @@ impl Storage for InMemoryStore {
     }
 
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
-        self.save_checkpoint_with_subject(cp, None)
+        self.save_checkpoint_with_subject(cp, cp.subject_id.as_deref())
     }
 
     async fn load_checkpoint(
@@ -155,6 +197,17 @@ impl Storage for InMemoryStore {
             .checkpoints
             .get(checkpoint_id)
             .map(|(_, cp)| cp.clone()))
+    }
+
+    async fn take_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<RunCheckpoint>, RagoError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        Ok(guard.checkpoints.remove(checkpoint_id).map(|(_, cp)| cp))
     }
 
     async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError> {
@@ -233,6 +286,10 @@ impl Storage for InMemoryStore {
             .memories
             .retain(|m| !(m.tenant_id == tenant_id && m.subject_id == subject_id));
         let memories_deleted = (before_mem - guard.memories.len()) as u64;
+
+        guard.sessions.retain(|_, owner| {
+            !(owner.tenant_id == tenant_id && owner.subject_id.as_deref() == Some(subject_id))
+        });
 
         Ok(ErasureReport {
             tenant_id: tenant_id.to_string(),

@@ -5,9 +5,9 @@ use tokio_util::sync::CancellationToken;
 use crate::error::RagoError;
 use crate::event::RunEvent;
 use crate::types::{
-    AuditRecord, ErasureReport, MemoryRecord, Message, ModelRequest, ModelResponse,
-    ModelStreamChunk, RunCheckpoint, RunContext, RunInput, RunOutput, ToolCapability,
-    ToolDefinition, ToolOutput,
+    AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, ModelRequest,
+    ModelResponse, ModelStreamChunk, RunCheckpoint, RunContext, RunInput, RunOutput, SessionOwner,
+    ToolCapability, ToolDefinition, ToolOutput,
 };
 
 /// Provider-agnostic LLM interface.
@@ -67,6 +67,28 @@ pub trait Member: Send + Sync {
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn append_message(&self, session_id: &str, msg: &Message) -> Result<(), RagoError>;
+
+    /// Appends a message scoped to a specific `(tenant_id, subject_id, data_classification)`
+    /// so multi-tenant ownership checks and Right-to-Erasure (`erase_subject`) operate accurately.
+    async fn append_message_scoped(
+        &self,
+        session_id: &str,
+        _tenant_id: &str,
+        _subject_id: Option<&str>,
+        _data_classification: DataClassification,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.append_message(session_id, msg).await
+    }
+
+    /// Returns the owning `(tenant_id, subject_id)` of an existing session, or `None` if unknown.
+    async fn get_session_owner(
+        &self,
+        _session_id: &str,
+    ) -> Result<Option<SessionOwner>, RagoError> {
+        Ok(None)
+    }
+
     async fn list_messages(
         &self,
         session_id: &str,
@@ -77,6 +99,16 @@ pub trait Storage: Send + Sync {
         &self,
         checkpoint_id: &str,
     ) -> Result<Option<RunCheckpoint>, RagoError>;
+
+    /// Atomically loads AND removes a checkpoint so each HITL checkpoint can only be consumed once,
+    /// even under concurrent approval requests.
+    async fn take_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<RunCheckpoint>, RagoError> {
+        self.load_checkpoint(checkpoint_id).await
+    }
+
     async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError>;
     async fn save_memory(&self, _record: &MemoryRecord) -> Result<(), RagoError> {
         Ok(())

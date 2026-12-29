@@ -14,6 +14,7 @@ fn sample_checkpoint(id: &str, tenant: &str, taint: TaintLevel) -> RunCheckpoint
         run_id: format!("run-{id}"),
         session_id: "sess-1".to_string(),
         tenant_id: tenant.to_string(),
+        subject_id: None,
         agent_id: "agent-alpha".to_string(),
         state_json: json!({
             "turn": 2,

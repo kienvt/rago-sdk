@@ -57,6 +57,14 @@ pub struct Message {
 }
 
 impl Message {
+    pub fn system(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            content: vec![ContentPart::Text { text: text.into() }],
+            timestamp: Utc::now(),
+        }
+    }
+
     pub fn user(text: impl Into<String>) -> Self {
         Self {
             role: Role::User,
@@ -395,6 +403,10 @@ pub struct RunInput {
     pub attachments: Vec<ContentPart>,
     #[serde(default)]
     pub structured_output: Option<StructuredOutputSpec>,
+    /// Internal trust flag: when `false` (default for all untrusted client/HTTP/AG-UI inputs),
+    /// any `Role::System` message inside `history` is rejected by the runtime.
+    #[serde(skip)]
+    pub trust_system_history: bool,
 }
 
 impl RunInput {
@@ -404,11 +416,19 @@ impl RunInput {
             history: Vec::new(),
             attachments: Vec::new(),
             structured_output: None,
+            trust_system_history: false,
         }
     }
 
     pub fn with_history(mut self, history: Vec<Message>) -> Self {
         self.history = history;
+        self
+    }
+
+    /// Marks `history` as coming from trusted host code so `Role::System` continuation messages
+    /// are permitted. Never enable for untrusted client/HTTP payloads.
+    pub fn with_trusted_system_history(mut self, trust: bool) -> Self {
+        self.trust_system_history = trust;
         self
     }
 
@@ -456,12 +476,21 @@ pub struct RunOutput {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionOwner {
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunCheckpoint {
     pub checkpoint_id: String,
     pub run_id: String,
     pub session_id: String,
     pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
     pub agent_id: String,
     pub state_json: serde_json::Value,
     pub taint: TaintLevel,

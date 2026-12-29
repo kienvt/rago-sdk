@@ -16,7 +16,7 @@ pub mod telemetry;
 pub use auth::{ApiKeyPrincipal, ServerAuth};
 pub use config::{
     EnterpriseModulesToggle, GatewayBridgeConfig, GovVnModulesToggle, OtlpConfig, PlatformConfig,
-    ServerConfig,
+    ServerApiKeyConfig, ServerConfig,
 };
 pub use openapi::ApiDoc;
 pub use registry::{AgentBuilderFn, AgentRegistry, RegisteredAgent};

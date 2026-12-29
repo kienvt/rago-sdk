@@ -261,6 +261,77 @@ impl MaskVault {
     }
 }
 
+/// Sensitive JSON key substrings whose values are unconditionally replaced with `"[REDACTED]"`
+/// when redacting tool call arguments for events and logs.
+const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "api_key",
+    "apikey",
+    "authorization",
+    "cookie",
+    "private_key",
+    "credential",
+    "access_key",
+    "refresh_token",
+    "bearer",
+    "client_secret",
+    "cvv",
+    "cccd",
+    "ssn",
+];
+
+fn is_sensitive_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    SENSITIVE_KEY_SUBSTRINGS
+        .iter()
+        .any(|pat| lower.contains(pat))
+}
+
+/// Recursively redacts sensitive JSON keys (passwords, tokens, API keys, secrets) and masks
+/// any embedded PII/secrets inside string values using `vault` (or a fresh ephemeral `MaskVault`).
+pub fn redact_sensitive_json(
+    value: &serde_json::Value,
+    vault: Option<&mut MaskVault>,
+) -> serde_json::Value {
+    match vault {
+        Some(v) => redact_json_inner(value, v),
+        None => {
+            let mut ephemeral = MaskVault::new();
+            redact_json_inner(value, &mut ephemeral)
+        }
+    }
+}
+
+fn redact_json_inner(value: &serde_json::Value, vault: &mut MaskVault) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(s) => serde_json::Value::String(vault.mask(s)),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| redact_json_inner(item, vault))
+                .collect(),
+        ),
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    out.insert(
+                        k.clone(),
+                        serde_json::Value::String("[REDACTED]".to_string()),
+                    );
+                } else {
+                    out.insert(k.clone(), redact_json_inner(v, vault));
+                }
+            }
+            serde_json::Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
 /// Validates a digit string using the standard Luhn checksum algorithm.
 pub fn luhn_valid(digits: &str) -> bool {
     if digits.len() < 13 || !digits.bytes().all(|b| b.is_ascii_digit()) {

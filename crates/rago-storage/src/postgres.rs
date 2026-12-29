@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError, Role,
-    RunCheckpoint, Storage, TaintLevel,
+    RunCheckpoint, SessionOwner, Storage, TaintLevel,
 };
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -109,11 +109,13 @@ impl PostgresStore {
         let taint = taint_to_i16(cp.taint);
         let classification = i16::from(u8::from(cp.data_classification));
 
+        let eff_subject = subject_id.or(cp.subject_id.as_deref());
         sqlx::query(
             "INSERT INTO run_checkpoints
              (checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (checkpoint_id) DO UPDATE SET
+               subject_id = COALESCE(EXCLUDED.subject_id, run_checkpoints.subject_id),
                state_json = EXCLUDED.state_json,
                taint = EXCLUDED.taint,
                data_classification = EXCLUDED.data_classification",
@@ -122,7 +124,7 @@ impl PostgresStore {
         .bind(&cp.run_id)
         .bind(&cp.session_id)
         .bind(&cp.tenant_id)
-        .bind(subject_id)
+        .bind(eff_subject)
         .bind(&cp.agent_id)
         .bind(&cp.state_json)
         .bind(taint)
@@ -297,6 +299,63 @@ impl Storage for PostgresStore {
         .await
     }
 
+    async fn append_message_scoped(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        data_classification: DataClassification,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.append_message_with_subject(
+            session_id,
+            tenant_id,
+            subject_id,
+            data_classification,
+            msg,
+        )
+        .await
+    }
+
+    async fn get_session_owner(&self, session_id: &str) -> Result<Option<SessionOwner>, RagoError> {
+        let row_opt =
+            sqlx::query("SELECT tenant_id, subject_id FROM sessions WHERE session_id = $1")
+                .bind(session_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| {
+                    RagoError::Storage(format!("failed loading postgres session owner: {e}"))
+                })?;
+        if let Some(row) = row_opt {
+            return Ok(Some(SessionOwner {
+                tenant_id: row
+                    .try_get("tenant_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                subject_id: row
+                    .try_get("subject_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+            }));
+        }
+        let msg_row = sqlx::query(
+            "SELECT tenant_id, subject_id FROM messages WHERE session_id = $1 ORDER BY id ASC LIMIT 1",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading postgres message owner: {e}")))?;
+        if let Some(row) = msg_row {
+            return Ok(Some(SessionOwner {
+                tenant_id: row
+                    .try_get("tenant_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+                subject_id: row
+                    .try_get("subject_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?,
+            }));
+        }
+        Ok(None)
+    }
+
     async fn list_messages(
         &self,
         session_id: &str,
@@ -339,7 +398,8 @@ impl Storage for PostgresStore {
     }
 
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
-        self.save_checkpoint_with_subject(cp, None).await
+        self.save_checkpoint_with_subject(cp, cp.subject_id.as_deref())
+            .await
     }
 
     async fn load_checkpoint(
@@ -347,7 +407,7 @@ impl Storage for PostgresStore {
         checkpoint_id: &str,
     ) -> Result<Option<RunCheckpoint>, RagoError> {
         let row_opt = sqlx::query(
-            "SELECT checkpoint_id, run_id, session_id, tenant_id, agent_id, state_json, taint, data_classification, created_at
+            "SELECT checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at
              FROM run_checkpoints
              WHERE checkpoint_id = $1",
         )
@@ -359,42 +419,27 @@ impl Storage for PostgresStore {
         let Some(row) = row_opt else {
             return Ok(None);
         };
+        pg_row_to_checkpoint(&row).map(Some)
+    }
 
-        let taint_i16: i16 = row
-            .try_get("taint")
-            .map_err(|e| RagoError::Storage(e.to_string()))?;
-        let class_i16: i16 = row
-            .try_get("data_classification")
-            .map_err(|e| RagoError::Storage(e.to_string()))?;
-        let class_u8 = u8::try_from(class_i16).unwrap_or(1);
-        let data_classification =
-            DataClassification::try_from(class_u8).unwrap_or(DataClassification::Level1Public);
+    async fn take_checkpoint(
+        &self,
+        checkpoint_id: &str,
+    ) -> Result<Option<RunCheckpoint>, RagoError> {
+        let row_opt = sqlx::query(
+            "DELETE FROM run_checkpoints
+             WHERE checkpoint_id = $1
+             RETURNING checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at",
+        )
+        .bind(checkpoint_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed taking postgres checkpoint: {e}")))?;
 
-        Ok(Some(RunCheckpoint {
-            checkpoint_id: row
-                .try_get("checkpoint_id")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-            run_id: row
-                .try_get("run_id")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-            session_id: row
-                .try_get("session_id")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-            tenant_id: row
-                .try_get("tenant_id")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-            agent_id: row
-                .try_get("agent_id")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-            state_json: row
-                .try_get("state_json")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-            taint: i16_to_taint(taint_i16),
-            data_classification,
-            created_at: row
-                .try_get("created_at")
-                .map_err(|e| RagoError::Storage(e.to_string()))?,
-        }))
+        let Some(row) = row_opt else {
+            return Ok(None);
+        };
+        pg_row_to_checkpoint(&row).map(Some)
     }
 
     async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError> {
@@ -476,6 +521,47 @@ impl Storage for PostgresStore {
             vectors_deleted: 0,
         })
     }
+}
+
+fn pg_row_to_checkpoint(row: &sqlx::postgres::PgRow) -> Result<RunCheckpoint, RagoError> {
+    let taint_i16: i16 = row
+        .try_get("taint")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let class_i16: i16 = row
+        .try_get("data_classification")
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    let class_u8 = u8::try_from(class_i16).unwrap_or(1);
+    let data_classification =
+        DataClassification::try_from(class_u8).unwrap_or(DataClassification::Level1Public);
+
+    Ok(RunCheckpoint {
+        checkpoint_id: row
+            .try_get("checkpoint_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        run_id: row
+            .try_get("run_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        session_id: row
+            .try_get("session_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        tenant_id: row
+            .try_get("tenant_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        subject_id: row
+            .try_get("subject_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        agent_id: row
+            .try_get("agent_id")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        state_json: row
+            .try_get("state_json")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+        taint: i16_to_taint(taint_i16),
+        data_classification,
+        created_at: row
+            .try_get("created_at")
+            .map_err(|e| RagoError::Storage(e.to_string()))?,
+    })
 }
 
 fn role_to_str(role: Role) -> &'static str {

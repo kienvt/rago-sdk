@@ -13,8 +13,8 @@ use futures::stream::{BoxStream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use rago_agui::{AgUiAdapter, AgUiTargetResolver, RunAgentInput};
 use rago_core::{
-    AgentSpec, AuditExporter, KnowledgeQuery, Member, Message, NoOpAuditExporter, RagoError,
-    RunContext, RunEvent, RunInput, Storage,
+    AgentSpec, AuditExporter, KnowledgeQuery, Member, Message, NoOpAuditExporter, Principal,
+    RagoError, RunContext, RunEvent, RunInput, Storage,
 };
 #[cfg(not(feature = "gov-vn"))]
 use rago_core::{AuditRecord, ErasureReport};
@@ -691,6 +691,9 @@ async fn dispatch_agui_sse(
     input: RunAgentInput,
 ) -> Result<Response, ApiError> {
     let principal = authenticate_or_401(&state.auth, &headers)?;
+    if !input.thread_id.trim().is_empty() {
+        verify_session_access(state.storage.as_ref(), &input.thread_id, &principal).await?;
+    }
     let header_target = headers
         .get("x-rago-agent-id")
         .and_then(|v| v.to_str().ok())
@@ -760,9 +763,13 @@ pub(crate) async fn create_run(
 
     let _ = state.evict_expired_runs().await;
 
-    let session_id = req
-        .session_id
-        .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4()));
+    let session_id = match req.session_id {
+        Some(sid) => {
+            verify_session_access(state.storage.as_ref(), &sid, &principal).await?;
+            sid
+        }
+        None => format!("sess_{}", Uuid::new_v4()),
+    };
     let run_cancel = CancellationToken::new();
     let mut ctx = RunContext::new()
         .with_session_id(&session_id)
@@ -871,7 +878,7 @@ pub(crate) async fn stream_run(
             )
         })?;
 
-    if state.auth.require_auth && handle.tenant_id != principal.tenant_id {
+    if handle.tenant_id != principal.tenant_id {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "TENANT_MISMATCH",
@@ -947,7 +954,7 @@ pub(crate) async fn approve_run(
                 format!("run '{run_id}' not found"),
             )
         })?;
-    if state.auth.require_auth && handle.tenant_id != principal.tenant_id {
+    if handle.tenant_id != principal.tenant_id {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "TENANT_MISMATCH",
@@ -965,6 +972,8 @@ pub(crate) async fn approve_run(
 
     let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
     ctx.principal = Some(principal);
+    ctx.metadata
+        .insert("rago.expected_run_id".to_string(), json!(run_id));
 
     match registered
         .agent
@@ -990,6 +999,15 @@ pub(crate) async fn approve_run(
             checkpoint_id: Some(checkpoint_id),
             stream_url: None,
         })),
+        Err(RagoError::Storage(msg))
+            if msg.contains("already consumed") || msg.contains("not found") =>
+        {
+            Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "CHECKPOINT_UNAVAILABLE",
+                msg,
+            ))
+        }
         Err(err) => {
             *handle.completed_at.write().await = Some(Instant::now());
             Err(ApiError::from(err))
@@ -1025,7 +1043,7 @@ pub(crate) async fn cancel_run(
                 format!("run '{run_id}' not found"),
             )
         })?;
-    if state.auth.require_auth && handle.tenant_id != principal.tenant_id {
+    if handle.tenant_id != principal.tenant_id {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "TENANT_MISMATCH",
@@ -1060,7 +1078,8 @@ pub(crate) async fn list_session_messages(
     Path(session_id): Path<String>,
     Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<SessionMessagesResponse>, ApiError> {
-    let _principal = authenticate_or_401(&state.auth, &headers)?;
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    verify_session_access(state.storage.as_ref(), &session_id, &principal).await?;
     let limit = query.limit.clamp(1, 500);
     let msgs: Vec<Message> = state.storage.list_messages(&session_id, limit).await?;
     let serialized: Vec<serde_json::Value> = msgs
@@ -1072,6 +1091,35 @@ pub(crate) async fn list_session_messages(
         count: serialized.len(),
         messages: serialized,
     }))
+}
+
+/// Enforces tenant and subject ownership on any operation touching an existing `session_id`.
+async fn verify_session_access(
+    storage: &dyn Storage,
+    session_id: &str,
+    principal: &Principal,
+) -> Result<(), ApiError> {
+    let Some(owner) = storage.get_session_owner(session_id).await? else {
+        return Ok(());
+    };
+    if owner.tenant_id != principal.tenant_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SESSION_FORBIDDEN",
+            "cannot access session belonging to another tenant",
+        ));
+    }
+    if let Some(ref owner_subject) = owner.subject_id {
+        let is_admin = principal.roles.iter().any(|r| r == "admin");
+        if owner_subject != &principal.subject_id && !is_admin {
+            return Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "SESSION_FORBIDDEN",
+                "cannot access session belonging to another subject",
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[utoipa::path(
