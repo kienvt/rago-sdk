@@ -12,11 +12,15 @@ default = []
 sqlite = ["dep:sqlx", "sqlx/sqlite"]
 pgvector = ["dep:sqlx", "sqlx/postgres"]
 qdrant = ["dep:qdrant-client"]
+opensearch = []
+milvus = []
+neo4j = []
 
 [dependencies]
 rago-core.workspace = true
 ahash.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 qdrant-client = { workspace = true, optional = true }

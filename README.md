@@ -54,7 +54,7 @@ flowchart TB
 | Profile | Cargo Feature | Bao gồm | Phù hợp cho |
 | --- | --- | --- | --- |
 | **Standard** *(mặc định)* | `standard` | `core`, `macros`, `provider-openai`, `guardian`, `security`, `sqlite`, `harness`, `mcp`, `skills`, `team`, `workflow`, `knowledge`, `gateway-sdk` (**0 TUI/Server/Enterprise/Gov**) | Nhúng SDK nhẹ vào ứng dụng Rust, bot, tool tự động hóa |
-| **Enterprise** | `enterprise` | `standard` + `provider-openai-compat`, `postgres`, `pgvector`, `qdrant`, `docker-sandbox`, `enterprise-routing`, `enterprise-iam`, `enterprise-audit` | Nền tảng AI doanh nghiệp đa tenant, Hybrid Cloud/On-Prem, SIEM |
+| **Enterprise** | `enterprise` | `standard` + `provider-openai-compat`, `postgres`, `pgvector`, `qdrant`, `opensearch`, `milvus`, `neo4j`, `docker-sandbox`, `enterprise-routing`, `enterprise-iam`, `enterprise-audit` | Nền tảng AI doanh nghiệp đa tenant, Hybrid Cloud/On-Prem, SIEM |
 | **Gov-VN** | `gov-vn` | `enterprise` + `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs` | Cơ quan Nhà nước, tổ chức tài chính/y tế tuân thủ pháp luật Việt Nam & Air-Gapped |
 
 Các feature mở rộng độc lập khác: `server` (`rago-server`), `ml-guard` (`ort` `load-dynamic` + `tokenizers 1.0`), `enterprise-routing`, `enterprise-iam`, `enterprise-audit`, `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs`.
@@ -136,7 +136,7 @@ cargo run -p rago-examples --bin p2_hybrid_graph_rag_demo
 | `crates/rago-agent` | Runtime loop, auto multi-turn session recall, `AgentMiddleware`, `LlmSummarizationCompactor`, `SaveMemoryTool`/`RecallMemoryTool`, parallel tools, HITL pause/resume |
 | `crates/rago-team` | `Team` (4 modes + Nested Team), Dynamic Autonomy (Supervisor, Swarm Handoff, SharedTaskBoard) |
 | `crates/rago-workflow` | `Workflow` DAG + Cyclic `StateGraph<S>` có durable checkpoint & time-travel forking |
-| `crates/rago-knowledge` | Model-agnostic Hybrid RAG (`SqliteHybridStore` FTS5+Vec+RRF, `InMemory`/`PgVector`/`Qdrant`), TOC Extractor (0 LLM), 6 Chunkers, Dual-Layer Graph KB (ACL-aware CTE), 4 Agentic Tools |
+| `crates/rago-knowledge` | Model-agnostic Hybrid RAG (`SqliteHybridStore`, `InMemory`, `PgVector`, `Qdrant` gRPC, `OpenSearch`/ES, `Milvus` v2), TOC Extractor (0 LLM), 6 Chunkers, Dual-Layer Graph KB (`InMemory`, `SQLite CTE`, `Postgres CTE`, `Neo4j` Cypher), 4 Agentic Tools |
 | `crates/rago-gateway-sdk` | `GatewayPlugin`, `GatewayHost`, UTF-8 fence-aware chunker, coalescer, rate limit & anti-spoofing |
 | `crates/rago-enterprise` | `enterprise-routing`, `enterprise-iam`, `enterprise-audit` (Dual Toggle) |
 | `crates/rago-gov-vn` | `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs` (Dual Toggle) |

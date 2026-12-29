@@ -25,6 +25,9 @@ workflow = ["dep:rago-workflow"]
 knowledge = ["dep:rago-knowledge"]
 pgvector = ["knowledge", "rago-knowledge/pgvector"]
 qdrant = ["knowledge", "rago-knowledge/qdrant"]
+opensearch = ["knowledge", "rago-knowledge/opensearch"]
+milvus = ["knowledge", "rago-knowledge/milvus"]
+neo4j = ["knowledge", "rago-knowledge/neo4j"]
 gateway-sdk = ["dep:rago-gateway-sdk"]
 server = ["dep:rago-server"]
 
@@ -54,6 +57,9 @@ enterprise = [
     "postgres",
     "pgvector",
     "qdrant",
+    "opensearch",
+    "milvus",
+    "neo4j",
     "docker-sandbox",
     "enterprise-routing",
     "enterprise-iam",

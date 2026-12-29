@@ -6,6 +6,10 @@ pub mod engine;
 pub mod graph;
 pub mod lexical;
 pub mod loader;
+#[cfg(feature = "milvus")]
+pub mod milvus;
+#[cfg(feature = "opensearch")]
+pub mod opensearch;
 #[cfg(feature = "pgvector")]
 pub mod pgvector;
 #[cfg(feature = "qdrant")]
@@ -41,6 +45,8 @@ pub use graph::{
     LlmEntityRelationExtractor, LocalKHopQuery, OntologySpec, PathFindingQuery, RulePattern,
     RulePatternEntityExtractor, StructuralImpactQuery, TocHierarchyExtractor,
 };
+#[cfg(feature = "neo4j")]
+pub use graph::{Neo4jGraphStore, compile_neo4j_filter};
 pub use lexical::{
     InMemoryBm25Index, LexicalIndex, ReciprocalRankFusion, ScoreFuser, WeightedLinearFusion,
     tokenize_vietnamese_lexical,
@@ -49,6 +55,10 @@ pub use loader::{
     DocumentLoader, ExternalTextExtractor, HtmlLoader, JsonCsvLoader, LoaderRegistry,
     MarkdownLoader, OcrLoaderBridge, PlainTextLoader, RawDocument,
 };
+#[cfg(feature = "milvus")]
+pub use milvus::{MilvusStore, compile_milvus_filter};
+#[cfg(feature = "opensearch")]
+pub use opensearch::{OpenSearchStore, compile_opensearch_filter};
 #[cfg(feature = "pgvector")]
 pub use pgvector::{CompiledPgFilter, PgBindValue, PgVectorStore, compile_pg_filter};
 #[cfg(feature = "qdrant")]

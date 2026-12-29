@@ -12,7 +12,22 @@ Mọi thành phần có thể dùng AI (`EmbeddingModel`, `Reranker`, `GraphExtr
 | --- | --- | --- | --- |
 | **1. `ZeroModelLightweight`** | `KnowledgeEngine::zero_model_in_memory()` hoặc `KnowledgeEngine::zero_model_sqlite(path)` | SQLite `FTS5` / BM25 + `DocumentOutline` TOC + `TocHierarchy & CrossDocCitation Graph` (**0 LLM, 0 Embedding**) | Máy trạm offline, laptop cấu hình thấp, tra cứu văn bản pháp quy/kỹ thuật chính xác |
 | **2. `HybridLocalFirst`** | `KnowledgeEngine::hybrid_sqlite(path, embedder)` | 1 file SQLite duy nhất: `FTS5` + Vector `f32` BLOB + RRF + TOC + SQLite Recursive CTE Graph | Desktop app (như GovAgent Studio), CLI Agent cá nhân, tổ chức vừa và nhỏ |
-| **3. `EnterpriseGraphRag`** | `KnowledgeEngine::builder()...build()` | Tự lắp ghép `PgVectorStore`/`QdrantStore`, `PostgresGraphStore`, `HttpReranker`, `ParentChildChunker`, `LlmEntityRelationExtractor`, `MultiQueryTransformer` | Hệ thống AI đa tenant hàng triệu chunk, Hybrid Cloud/On-Prem, Gov-VN |
+| **3. `EnterpriseGraphRag`** | `KnowledgeEngine::builder()...build()` | Tự lắp ghép `PgVectorStore` / `QdrantStore` / `OpenSearchStore` / `MilvusStore`, `PostgresGraphStore` / `Neo4jGraphStore`, `HttpReranker`, `ParentChildChunker`, `LlmEntityRelationExtractor`, `MultiQueryTransformer` | Hệ thống AI đa tenant hàng triệu chunk, Hybrid Cloud/On-Prem, Gov-VN |
+
+### Bảng Backend Storage Hỗ trợ Sẵn (0 phụ thuộc C++ nặng)
+
+| Loại | Backend | Feature Flag | Pre-Filter ACL Native |
+| --- | --- | --- | --- |
+| **Vector / Hybrid** | `InMemoryVectorStore` + `InMemoryBm25Index` | Mặc định | RAM pre-filter trước khi chấm điểm |
+| **Vector / Hybrid** | `SqliteHybridStore` (`FTS5` + `kb_vectors` BLOB) | `sqlite` (`standard`) | SQLite `json_extract` + `json_each` WHERE |
+| **Vector** | `PgVectorStore` (PostgreSQL `pgvector`) | `pgvector` (`enterprise`) | PostgreSQL JSONB parameterized WHERE |
+| **Vector** | `QdrantStore` (Qdrant gRPC port `6334`) | `qdrant` (`enterprise`) | Qdrant Protobuf `Filter` trong HNSW |
+| **Vector + Lexical** | `OpenSearchStore` (OpenSearch 2.x / ES 8.x HTTP) | `opensearch` (`enterprise`) | Native `bool.filter` (BM25) & `knn.<field>.filter` |
+| **Vector** | `MilvusStore` (Milvus 2.4+ / Zilliz REST v2) | `milvus` (`enterprise`) | Native Milvus boolean expression `filter` |
+| **Graph KB** | `InMemoryGraphStore` | Mặc định | Per-hop BFS ACL check |
+| **Graph KB** | `SqliteGraphStore` (SQL Recursive CTE) | `sqlite` (`standard`) | Recursive CTE ACL trên từng hop |
+| **Graph KB** | `PostgresGraphStore` (Postgres Recursive CTE) | `pgvector` (`enterprise`) | Recursive CTE JSONB ACL trên từng hop |
+| **Graph KB** | `Neo4jGraphStore` (Neo4j 5.x HTTP Query API v2) | `neo4j` (`enterprise`) | Cypher `ALL(n IN nodes(p))` & `ALL(r IN relationships(p))` ACL |
 
 ---
 

@@ -103,6 +103,12 @@ pub use rago_knowledge::{
 pub use rago_knowledge::{
     CompiledPgFilter, PgBindValue, PgVectorStore, PostgresGraphStore, compile_pg_filter,
 };
+#[cfg(feature = "milvus")]
+pub use rago_knowledge::{MilvusStore, compile_milvus_filter};
+#[cfg(feature = "neo4j")]
+pub use rago_knowledge::{Neo4jGraphStore, compile_neo4j_filter};
+#[cfg(feature = "opensearch")]
+pub use rago_knowledge::{OpenSearchStore, compile_opensearch_filter};
 #[cfg(feature = "qdrant")]
 pub use rago_knowledge::{QdrantStore, compile_qdrant_filter};
 #[cfg(all(feature = "knowledge", feature = "sqlite"))]
