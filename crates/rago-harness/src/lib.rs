@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
 pub mod ast;
+pub mod data_tools;
 #[cfg(feature = "docker-sandbox")]
 pub mod docker;
 pub mod jail;
@@ -10,6 +11,9 @@ pub mod sandbox;
 pub mod tools;
 
 pub use ast::{BashAstInspector, BashAstReport};
+pub use data_tools::{
+    CsvInspectTool, HttpFetchConfig, HttpFetchTool, SqlReadOnlyTool, is_read_only_sql,
+};
 #[cfg(feature = "docker-sandbox")]
 pub use docker::{DockerSandbox, DockerSandboxConfig, build_docker_container_spec};
 pub use jail::WorkspaceJail;
