@@ -64,8 +64,7 @@ impl ModelProfileEntry {
             model_id: self.model_id.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
-            temperature: None,
-            max_output_tokens: None,
+            ..Default::default()
         }
     }
 }

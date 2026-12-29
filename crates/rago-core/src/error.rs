@@ -35,6 +35,9 @@ pub enum RagoError {
     #[error("tool '{tool}' failed: {reason}")]
     ToolExecution { tool: String, reason: String },
 
+    #[error("tool '{tool}' timed out after {timeout_secs}s")]
+    ToolTimeout { tool: String, timeout_secs: u64 },
+
     #[error("tool '{tool}' not found")]
     ToolNotFound { tool: String },
 
@@ -80,6 +83,7 @@ impl RagoError {
             Self::InvalidSpec(_) => "invalid_spec",
             Self::InvalidToolArgs { .. } => "invalid_tool_args",
             Self::ToolExecution { .. } => "tool_execution_error",
+            Self::ToolTimeout { .. } => "tool_timeout",
             Self::ToolNotFound { .. } => "tool_not_found",
             Self::PolicyDenied(_) => "policy_denied",
             Self::ApprovalRequired { .. } => "approval_required",

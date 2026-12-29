@@ -201,10 +201,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model: ModelSpec {
             provider: "openai".to_string(),
             model_id: "gpt-4o-mini".to_string(),
-            base_url: None,
-            api_key_env: None,
-            temperature: None,
-            max_output_tokens: None,
+            ..Default::default()
         },
         tools: vec!["search_knowledge".to_string()],
         mcp_servers: vec![],

@@ -5,19 +5,122 @@ use serde::{Deserialize, Serialize};
 use crate::error::RagoError;
 use crate::types::{AiRiskTier, DataClassification};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Optional token pricing in USD per 1,000,000 tokens used to enforce `BudgetSpec.max_cost_usd`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelPricing {
+    pub input_per_1m_usd: f64,
+    pub output_per_1m_usd: f64,
+}
+
+impl ModelPricing {
+    pub const fn new(input_per_1m_usd: f64, output_per_1m_usd: f64) -> Self {
+        Self {
+            input_per_1m_usd,
+            output_per_1m_usd,
+        }
+    }
+
+    pub fn estimate_usd(&self, usage: &crate::types::TokenUsage) -> f64 {
+        let input_cost = (usage.prompt_tokens as f64 / 1_000_000.0) * self.input_per_1m_usd;
+        let output_cost = (usage.completion_tokens as f64 / 1_000_000.0) * self.output_per_1m_usd;
+        (input_cost + output_cost).max(0.0)
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelSpec {
     #[serde(default = "default_provider")]
     pub provider: String,
     pub model_id: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    #[serde(default)]
+    /// Optional direct API key (skipped during serialization and redacted in `Debug`).
+    #[serde(default, skip_serializing)]
+    pub api_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    /// Arbitrary provider-specific JSON fields merged into the top-level request payload
+    /// (e.g. `chat_template_kwargs: { enable_thinking: false }` for vLLM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connect_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_idle_timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_stream_usage: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_tool_schemas: Option<bool>,
+    #[serde(default)]
+    pub exact_endpoint_url: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ModelPricing>,
+}
+
+impl std::fmt::Debug for ModelSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ModelSpec")
+            .field("provider", &self.provider)
+            .field("model_id", &self.model_id)
+            .field("base_url", &self.base_url)
+            .field("api_key_env", &self.api_key_env)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("temperature", &self.temperature)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("top_p", &self.top_p)
+            .field("frequency_penalty", &self.frequency_penalty)
+            .field("presence_penalty", &self.presence_penalty)
+            .field("reasoning_effort", &self.reasoning_effort)
+            .field("extra_body", &self.extra_body)
+            .field("connect_timeout_secs", &self.connect_timeout_secs)
+            .field("request_timeout_secs", &self.request_timeout_secs)
+            .field("stream_idle_timeout_secs", &self.stream_idle_timeout_secs)
+            .field("include_stream_usage", &self.include_stream_usage)
+            .field("strict_tool_schemas", &self.strict_tool_schemas)
+            .field("exact_endpoint_url", &self.exact_endpoint_url)
+            .field("pricing", &self.pricing)
+            .finish()
+    }
+}
+
+impl Default for ModelSpec {
+    fn default() -> Self {
+        Self {
+            provider: default_provider(),
+            model_id: String::new(),
+            base_url: None,
+            api_key_env: None,
+            api_key: None,
+            temperature: None,
+            max_output_tokens: None,
+            top_p: None,
+            frequency_penalty: None,
+            presence_penalty: None,
+            reasoning_effort: None,
+            extra_body: None,
+            connect_timeout_secs: None,
+            request_timeout_secs: None,
+            stream_idle_timeout_secs: None,
+            include_stream_usage: None,
+            strict_tool_schemas: None,
+            exact_endpoint_url: false,
+            pricing: None,
+        }
+    }
 }
 
 fn default_provider() -> String {
@@ -73,10 +176,42 @@ pub struct GuardianSpec {
     pub mask_pii: bool,
     #[serde(default = "default_true")]
     pub canary: bool,
+    #[serde(default = "default_true")]
+    pub enable_injection_guard: bool,
+    #[serde(default = "default_true")]
+    pub enable_ngram_guard: bool,
+    /// Optional secret prompt segment fingerprinted by `NgramLeakGuard` instead of the full
+    /// `AgentSpec.instructions` (prevents false positives when quoting RAG or public examples).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_instructions: Option<String>,
+    #[serde(default = "default_ngram_window_size")]
+    pub ngram_window_size: usize,
+    #[serde(default = "default_ngram_min_matches")]
+    pub ngram_min_matches: usize,
+    /// Optional SSE holdback buffer in bytes (`Some(0)` disables buffering for minimal TTFT).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdback_bytes: Option<usize>,
+    /// Flush safe holdback buffer immediately on sentence boundaries (`. `, `! `, `? `, `\n`).
+    #[serde(default)]
+    pub flush_on_sentence_boundary: bool,
+    /// Additional regex patterns for agent-specific prompt injection detection.
+    #[serde(default)]
+    pub custom_injection_patterns: Vec<String>,
+    /// Tool names authorized to receive unmasked PII arguments right before execution.
+    #[serde(default)]
+    pub pii_unmask_tools: Vec<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ngram_window_size() -> usize {
+    6
+}
+
+fn default_ngram_min_matches() -> usize {
+    2
 }
 
 impl Default for GuardianSpec {
@@ -86,6 +221,15 @@ impl Default for GuardianSpec {
             block_model_identity: true,
             mask_pii: true,
             canary: true,
+            enable_injection_guard: true,
+            enable_ngram_guard: true,
+            protected_instructions: None,
+            ngram_window_size: default_ngram_window_size(),
+            ngram_min_matches: default_ngram_min_matches(),
+            holdback_bytes: None,
+            flush_on_sentence_boundary: false,
+            custom_injection_patterns: Vec::new(),
+            pii_unmask_tools: Vec::new(),
         }
     }
 }

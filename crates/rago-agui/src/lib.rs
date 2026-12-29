@@ -12,9 +12,10 @@ pub mod types;
 pub use adapter::{
     AgUiAdapter, AgUiEventTranslator, AgUiTargetResolver, FrontendToolProxy, StaticMemberResolver,
     agui_input_to_rago, agui_input_to_rago_input, translate_run_stream,
+    translate_run_stream_with_mode,
 };
-pub use events::{AgUiEvent, encode_sse_data, parse_sse_data};
+pub use events::{AgUiEvent, ReasoningEventMode, encode_sse_data, parse_sse_data};
 pub use types::{
-    AgUiContext, AgUiMessage, AgUiRole, AgUiTool, AgUiToolCall, AgUiToolFunction, JsonPatchOp,
-    RunAgentInput, compute_json_patch,
+    AgUiContext, AgUiInputContent, AgUiMessage, AgUiMessageContent, AgUiRole, AgUiTool,
+    AgUiToolCall, AgUiToolFunction, JsonPatchOp, RunAgentInput, compute_json_patch,
 };

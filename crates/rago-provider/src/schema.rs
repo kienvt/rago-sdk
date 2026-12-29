@@ -135,6 +135,46 @@ fn make_nullable(schema: &mut Value) {
     }
 }
 
+/// Recursively strips `null` values for fields that are NOT marked `required` in `schema`.
+/// Useful when strict tool schemas convert optional fields into nullable required fields and
+/// downstream tools/APIs expect omitted optional keys rather than explicit `null`s.
+pub fn strip_null_optional_fields(args: &mut Value, schema: &Value) {
+    let Some(args_obj) = args.as_object_mut() else {
+        return;
+    };
+    let required: HashSet<&str> = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let props = schema.get("properties").and_then(Value::as_object);
+
+    let keys_to_remove: Vec<String> = args_obj
+        .iter()
+        .filter(|(k, v)| v.is_null() && !required.contains(k.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect();
+    for k in keys_to_remove {
+        args_obj.remove(&k);
+    }
+
+    if let Some(props_map) = props {
+        for (k, v) in args_obj.iter_mut() {
+            if let Some(prop_schema) = props_map.get(k) {
+                if v.is_object() {
+                    strip_null_optional_fields(v, prop_schema);
+                } else if let Some(arr) = v.as_array_mut()
+                    && let Some(item_schema) = prop_schema.get("items")
+                {
+                    for item in arr.iter_mut() {
+                        strip_null_optional_fields(item, item_schema);
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use schemars::JsonSchema;

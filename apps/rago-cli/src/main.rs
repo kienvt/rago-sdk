@@ -236,8 +236,7 @@ fn resolve_effective_model_spec(opts: &CliOptions, loaded: &LoadedSettings) -> M
         model_id,
         base_url: effective_base_url,
         api_key_env,
-        temperature: None,
-        max_output_tokens: None,
+        ..Default::default()
     }
 }
 
@@ -362,6 +361,7 @@ async fn build_live_agent(
             block_model_identity: true,
             mask_pii: loaded.settings.guardian.mask_pii,
             canary: loaded.settings.guardian.canary,
+            ..Default::default()
         },
         ai_risk_tier: rago::AiRiskTier::Low,
         data_classification: rago::DataClassification::Level1Public,
@@ -598,6 +598,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tool_name: "grep_search".to_string(),
             is_error: false,
             duration_ms: 9,
+            output: None,
         });
 
         let mut stream = agent

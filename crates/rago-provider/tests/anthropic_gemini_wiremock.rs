@@ -91,8 +91,7 @@ async fn anthropic_messages_non_stream_sse_thinking_tools_and_error_scrubbing() 
         }],
         temperature: Some(0.2),
         max_output_tokens: Some(1024),
-        structured_output: None,
-        prompt_cache_key: None,
+        ..Default::default()
     };
 
     let resp = model.generate(req.clone()).await.unwrap();
@@ -152,13 +151,8 @@ async fn anthropic_messages_non_stream_sse_thinking_tools_and_error_scrubbing() 
     let err = bad_model
         .generate(ModelRequest {
             model_id: "claude-x".to_string(),
-            instructions: None,
             messages: vec![Message::user("hi")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -235,11 +229,9 @@ async fn gemini_generate_stream_thinking_multimodal_and_embeddings_use_header_au
         model_id: "gemini-2.5-flash".to_string(),
         instructions: Some("Trợ lý pháp chế".to_string()),
         messages: vec![Message::user("Điều 18 quy định gì?")],
-        tools: vec![],
         temperature: Some(0.1),
         max_output_tokens: Some(512),
-        structured_output: None,
-        prompt_cache_key: None,
+        ..Default::default()
     };
 
     let resp = model.generate(req.clone()).await.unwrap();

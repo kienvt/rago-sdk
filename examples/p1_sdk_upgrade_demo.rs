@@ -135,10 +135,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model: ModelSpec {
             provider: "openai".to_string(),
             model_id: "gpt-5-primary".to_string(),
-            base_url: None,
-            api_key_env: None,
-            temperature: None,
-            max_output_tokens: None,
+            ..Default::default()
         },
         tools: vec!["save_memory".to_string(), "recall_memory".to_string()],
         mcp_servers: Vec::new(),

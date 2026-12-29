@@ -124,7 +124,7 @@ impl Model for MockModel {
                         ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                         ModelStreamChunk::ToolCall(tc) => tool_calls.push(tc),
                         ModelStreamChunk::Usage(u) => usage.add_assign(u),
-                        ModelStreamChunk::Done => {}
+                        ModelStreamChunk::FinishReason(_) | ModelStreamChunk::Done => {}
                     }
                 }
                 Ok(ModelResponse {

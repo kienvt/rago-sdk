@@ -57,10 +57,33 @@ pub struct NgramLeakGuard {
     min_matches: usize,
 }
 
+/// Strips explicitly marked public/quotable sections (`<!-- RAGO_PUBLIC_START --> ... <!-- RAGO_PUBLIC_END -->`
+/// or `[RAGO_PUBLIC_START] ... [RAGO_PUBLIC_END]`) before fingerprinting secret instructions.
+pub fn strip_public_sections(text: &str) -> String {
+    let mut out = text.to_string();
+    for (start_tag, end_tag) in [
+        ("<!-- RAGO_PUBLIC_START -->", "<!-- RAGO_PUBLIC_END -->"),
+        ("[RAGO_PUBLIC_START]", "[RAGO_PUBLIC_END]"),
+    ] {
+        while let Some(start_idx) = out.find(start_tag) {
+            let after_start = start_idx + start_tag.len();
+            if let Some(rel_end) = out[after_start..].find(end_tag) {
+                let end_idx = after_start + rel_end + end_tag.len();
+                out.replace_range(start_idx..end_idx, " ");
+            } else {
+                out.truncate(start_idx);
+                break;
+            }
+        }
+    }
+    out
+}
+
 impl NgramLeakGuard {
     pub fn from_system_prompt(system_prompt: &str, window_size: usize) -> Self {
         let window_size = window_size.clamp(4, 9);
-        let tokens = tokenize_words(system_prompt);
+        let secret_only = strip_public_sections(system_prompt);
+        let tokens = tokenize_words(&secret_only);
         let mut fingerprints = HashSet::new();
         if tokens.len() >= window_size {
             for win in tokens.windows(window_size) {
@@ -123,6 +146,7 @@ fn hash_ngram(words: &[String]) -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrubAction {
+    Disabled,
     Rewrite,
     Block,
 }
@@ -197,6 +221,13 @@ impl ModelIdentityScrubber {
     }
 
     pub fn scrub(&self, text: &str) -> ScrubOutcome {
+        if self.action == ScrubAction::Disabled {
+            return ScrubOutcome {
+                text: text.to_string(),
+                matched: false,
+                blocked: false,
+            };
+        }
         let ac_matched = self.ac.is_match(text);
         let obf_matched = self
             .obfuscated_re

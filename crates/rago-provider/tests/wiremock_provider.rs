@@ -84,8 +84,8 @@ mod openai_tests {
             }],
             temperature: Some(0.1),
             max_output_tokens: Some(256),
-            structured_output: None,
             prompt_cache_key: Some("rago:default:calc_agent".to_string()),
+            ..Default::default()
         };
 
         let resp = model.generate(req).await.unwrap();
@@ -135,13 +135,8 @@ mod openai_tests {
 
         let req = ModelRequest {
             model_id: "gpt-5-mini".to_string(),
-            instructions: None,
             messages: vec![Message::user("Chào")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
 
         let mut stream = model
@@ -160,6 +155,7 @@ mod openai_tests {
                 ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                 ModelStreamChunk::ToolCall(tc) => calls.push(tc),
                 ModelStreamChunk::Usage(u) => total_tokens = u.total_tokens,
+                ModelStreamChunk::FinishReason(_) => {}
                 ModelStreamChunk::Done => saw_done = true,
             }
         }
@@ -208,11 +204,7 @@ mod openai_tests {
 
         let req = ModelRequest {
             model_id: "gpt-5-mini".to_string(),
-            instructions: None,
             messages: vec![Message::user("Đánh giá")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
             structured_output: Some(StructuredOutputSpec {
                 name: "Answer".to_string(),
                 schema: json!({
@@ -225,7 +217,7 @@ mod openai_tests {
                 }),
                 strict: true,
             }),
-            prompt_cache_key: None,
+            ..Default::default()
         };
 
         let resp = model.generate(req).await.unwrap();
@@ -265,13 +257,8 @@ mod openai_tests {
 
         let req = ModelRequest {
             model_id: "gpt-5-mini".to_string(),
-            instructions: None,
             messages: vec![Message::user("ping")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
 
         let resp = model.generate(req).await.unwrap();
@@ -306,13 +293,8 @@ mod openai_tests {
 
         let req = ModelRequest {
             model_id: "gpt-5-mini".to_string(),
-            instructions: None,
             messages: vec![Message::user("fail")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
 
         let err = model.generate(req).await.unwrap_err();
@@ -419,11 +401,7 @@ mod openai_compat_tests {
             model_id: "qwen-2.5-72b".to_string(),
             instructions: Some("Bạn là trợ lý nội bộ".to_string()),
             messages: vec![Message::user("Xin chào")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
 
         let resp = model.generate(req.clone()).await.unwrap();
@@ -510,7 +488,6 @@ mod openai_compat_tests {
                 .unwrap();
         let req = ModelRequest {
             model_id: "deepseek-r1-local".to_string(),
-            instructions: None,
             messages: vec![Message::user_with_parts(vec![
                 rago_core::ContentPart::Text {
                     text: "Đọc ảnh".to_string(),
@@ -521,11 +498,7 @@ mod openai_compat_tests {
                     mime_type: "image/png".to_string(),
                 },
             ])],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
         let mut stream = model
             .generate_stream(req, CancellationToken::new())

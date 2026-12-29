@@ -302,10 +302,7 @@ mod tests {
             model: ModelSpec {
                 provider: "openai-compat".to_string(),
                 model_id: "qwen-72b".to_string(),
-                base_url: None,
-                api_key_env: None,
-                temperature: None,
-                max_output_tokens: None,
+                ..Default::default()
             },
             tools: vec![],
             mcp_servers: vec![],

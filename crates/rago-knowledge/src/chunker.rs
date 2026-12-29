@@ -775,13 +775,10 @@ impl<C: Chunker> AsyncChunker for ContextualChunker<C> {
             );
             let req = ModelRequest {
                 model_id: self.model.model_id().to_string(),
-                instructions: None,
                 messages: vec![Message::user(prompt)],
-                tools: Vec::new(),
                 temperature: Some(0.0),
                 max_output_tokens: Some(96),
-                structured_output: None,
-                prompt_cache_key: None,
+                ..Default::default()
             };
             if let Ok(resp) = self.model.generate(req).await {
                 let prefix = resp.text.trim();

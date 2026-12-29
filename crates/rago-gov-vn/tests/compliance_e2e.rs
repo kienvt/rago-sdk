@@ -76,10 +76,7 @@ fn gov_spec(risk_tier: AiRiskTier, strict_grounded: bool) -> AgentSpec {
         model: ModelSpec {
             provider: "openai".to_string(),
             model_id: "gpt-4o-mini".to_string(),
-            base_url: None,
-            api_key_env: None,
-            temperature: None,
-            max_output_tokens: None,
+            ..Default::default()
         },
         tools: vec![],
         mcp_servers: vec![],

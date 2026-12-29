@@ -596,13 +596,10 @@ impl GraphExtractor for LlmEntityRelationExtractor {
             );
             let req = ModelRequest {
                 model_id: self.model.model_id().to_string(),
-                instructions: None,
                 messages: vec![Message::user(prompt)],
-                tools: Vec::new(),
                 temperature: Some(0.0),
                 max_output_tokens: Some(512),
-                structured_output: None,
-                prompt_cache_key: None,
+                ..Default::default()
             };
             let Ok(resp) = self.model.generate(req).await else {
                 continue;

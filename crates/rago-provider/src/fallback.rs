@@ -138,13 +138,8 @@ mod tests {
     fn sample_req() -> ModelRequest {
         ModelRequest {
             model_id: "primary-model".to_string(),
-            instructions: None,
             messages: vec![Message::user("Xin chào")],
-            tools: Vec::new(),
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         }
     }
 

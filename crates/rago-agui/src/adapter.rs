@@ -9,8 +9,8 @@ use rago_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::events::AgUiEvent;
-use crate::types::{AgUiRole, AgUiTool, RunAgentInput};
+use crate::events::{AgUiEvent, ReasoningEventMode};
+use crate::types::{AgUiMessage, AgUiRole, AgUiTool, RunAgentInput};
 
 /// Open, transport-agnostic resolver selecting (or constructing on-the-fly) the target
 /// `rago_core::Member` (`Agent`, `Team`, `Nested Team`, or custom `Member`) for an AG-UI run.
@@ -54,6 +54,7 @@ impl AgUiTargetResolver for StaticMemberResolver {
 #[derive(Clone)]
 pub struct AgUiAdapter {
     resolver: Arc<dyn AgUiTargetResolver>,
+    reasoning_mode: ReasoningEventMode,
 }
 
 impl AgUiAdapter {
@@ -61,13 +62,23 @@ impl AgUiAdapter {
     pub fn for_member(member: Arc<dyn Member>) -> Self {
         Self {
             resolver: Arc::new(StaticMemberResolver::new(member)),
+            reasoning_mode: ReasoningEventMode::default(),
         }
     }
 
     /// Creates an AG-UI adapter backed by a custom dynamic resolver (multi-tenant factory,
     /// intent router, or registry lookup).
     pub fn with_resolver(resolver: Arc<dyn AgUiTargetResolver>) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            reasoning_mode: ReasoningEventMode::default(),
+        }
+    }
+
+    /// Configures whether thinking tokens emit `REASONING_*` (default), `THINKING_*`, or `Both`.
+    pub fn with_reasoning_mode(mut self, mode: ReasoningEventMode) -> Self {
+        self.reasoning_mode = mode;
+        self
     }
 
     /// Executes an AG-UI `RunAgentInput` against the resolved `Member` and returns a compliant
@@ -111,11 +122,12 @@ impl AgUiAdapter {
         };
 
         let raw_stream = member.run_stream(ctx, rago_input).await?;
-        Ok(translate_run_stream(
+        Ok(translate_run_stream_with_mode(
             thread_id,
             run_id,
             initial_state,
             raw_stream,
+            self.reasoning_mode,
         ))
     }
 }
@@ -136,76 +148,140 @@ pub fn agui_input_to_rago(input: &RunAgentInput) -> (RunContext, RunInput) {
     (ctx, agui_input_to_rago_input(input))
 }
 
-/// Converts AG-UI `messages`, `context`, and `state` into a `rago_core::RunInput`.
-pub fn agui_input_to_rago_input(input: &RunAgentInput) -> RunInput {
-    let mut history: Vec<Message> = Vec::new();
-    let mut latest_user_msg = String::new();
-
-    // Find the last user message to act as the current turn's primary `RunInput.message`.
-    let last_user_idx = input
-        .messages
-        .iter()
-        .rposition(|m| m.role == AgUiRole::User);
-
-    for (idx, msg) in input.messages.iter().enumerate() {
-        if Some(idx) == last_user_idx {
-            latest_user_msg = msg.content.clone().unwrap_or_default();
-            continue;
-        }
-        let converted = match msg.role {
-            AgUiRole::Developer | AgUiRole::System => Message {
-                role: Role::System,
-                content: vec![ContentPart::Text {
-                    text: msg.content.clone().unwrap_or_default(),
-                }],
-                timestamp: chrono::Utc::now(),
-            },
-            AgUiRole::User => Message::user(msg.content.clone().unwrap_or_default()),
-            AgUiRole::Assistant => {
-                let mut parts = Vec::new();
-                if let Some(ref c) = msg.content
-                    && !c.is_empty()
-                {
-                    parts.push(ContentPart::Text { text: c.clone() });
-                }
-                if let Some(ref tcs) = msg.tool_calls {
-                    for tc in tcs {
-                        let args: Value = serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or_else(|_| json!({}));
-                        parts.push(ContentPart::ToolCall(ToolCallRequest {
-                            call_id: tc.id.clone(),
-                            name: tc.function.name.clone(),
-                            arguments: args,
-                        }));
-                    }
-                }
-                Message::assistant_with_parts(parts)
+fn convert_agui_message(msg: &AgUiMessage) -> Message {
+    match msg.role {
+        AgUiRole::Developer | AgUiRole::System => Message {
+            role: Role::System,
+            content: vec![ContentPart::Text {
+                text: msg
+                    .content
+                    .as_ref()
+                    .map(|c| c.text_only())
+                    .unwrap_or_default(),
+            }],
+            timestamp: chrono::Utc::now(),
+        },
+        AgUiRole::User => {
+            let parts = msg
+                .content
+                .as_ref()
+                .map(|c| c.to_content_parts())
+                .unwrap_or_default();
+            if parts.is_empty() {
+                Message::user("")
+            } else {
+                Message::user_with_parts(parts)
             }
-            AgUiRole::Tool => Message::tool_result(
-                msg.tool_call_id.clone().unwrap_or_default(),
-                msg.content.clone().unwrap_or_default(),
-                false,
-            ),
-        };
-        history.push(converted);
-    }
-
-    // Inject CopilotKit `context` items (e.g., active screen / selected document) cleanly.
-    let mut final_message = String::new();
-    if !input.context.is_empty() {
-        final_message.push_str("[UI Application Context]\n");
-        for item in &input.context {
-            final_message.push_str(&format!("- {}: {}\n", item.description, item.value));
         }
-        final_message.push('\n');
+        AgUiRole::Assistant => {
+            let mut parts = msg
+                .content
+                .as_ref()
+                .map(|c| c.to_content_parts())
+                .unwrap_or_default();
+            if let Some(ref tcs) = msg.tool_calls {
+                for tc in tcs {
+                    let args: Value =
+                        serde_json::from_str(&tc.function.arguments).unwrap_or_else(|_| json!({}));
+                    parts.push(ContentPart::ToolCall(ToolCallRequest {
+                        call_id: tc.id.clone(),
+                        name: tc.function.name.clone(),
+                        arguments: args,
+                    }));
+                }
+            }
+            Message::assistant_with_parts(parts)
+        }
+        AgUiRole::Tool => Message::tool_result(
+            msg.tool_call_id.clone().unwrap_or_default(),
+            msg.content
+                .as_ref()
+                .map(|c| c.text_only())
+                .unwrap_or_default(),
+            false,
+        ),
     }
-    final_message.push_str(&latest_user_msg);
+}
 
-    let mut run_input = RunInput::new(final_message);
-    if !history.is_empty() {
-        run_input = run_input.with_history(history);
+/// Converts AG-UI `messages`, `tools`, `context`, and `state` into a `rago_core::RunInput`
+/// while strictly preserving message ordering (`user -> assistant -> tool`) and multimodal parts.
+pub fn agui_input_to_rago_input(input: &RunAgentInput) -> RunInput {
+    let frontend_tools: Vec<ToolDefinition> = input
+        .tools
+        .iter()
+        .map(|t| {
+            let schema = if t.parameters.is_object() {
+                t.parameters.clone()
+            } else {
+                json!({ "type": "object", "properties": {} })
+            };
+            ToolDefinition {
+                name: t.name.clone(),
+                description: t.description.clone(),
+                parameters_schema: schema,
+                capabilities: Vec::new(),
+                default_taint: TaintLevel::Trusted,
+            }
+        })
+        .collect();
+
+    let mut context_prefix = String::new();
+    if !input.context.is_empty() {
+        context_prefix.push_str("[UI Application Context]\n");
+        for item in &input.context {
+            context_prefix.push_str(&format!("- {}: {}\n", item.description, item.value));
+        }
+        context_prefix.push('\n');
     }
-    run_input
+
+    // Preserve exact message order! Only extract the LAST message into `RunInput.message`
+    // when the conversation actually ends with a `User` turn. When it ends with `Tool`
+    // (resuming after a frontend tool call) or `Assistant`, keep the full ordered transcript
+    // in `RunInput::from_messages(...)` without reordering any user message to the end.
+    let ends_with_user = matches!(input.messages.last(), Some(m) if m.role == AgUiRole::User);
+
+    if ends_with_user {
+        let split_at = input.messages.len().saturating_sub(1);
+        let history: Vec<Message> = input.messages[..split_at]
+            .iter()
+            .map(convert_agui_message)
+            .collect();
+        let last_user = &input.messages[split_at];
+        let mut text_segments = Vec::new();
+        let mut attachments = Vec::new();
+        if let Some(ref c) = last_user.content {
+            for part in c.to_content_parts() {
+                match part {
+                    ContentPart::Text { text } => text_segments.push(text),
+                    other => attachments.push(other),
+                }
+            }
+        }
+        let mut final_message = context_prefix;
+        final_message.push_str(&text_segments.join("\n"));
+
+        let mut run_input = RunInput::new(final_message).with_frontend_tools(frontend_tools);
+        if !history.is_empty() {
+            run_input = run_input.with_history(history);
+        }
+        for att in attachments {
+            run_input = run_input.with_attachment(att);
+        }
+        run_input
+    } else {
+        let mut all_msgs: Vec<Message> = input.messages.iter().map(convert_agui_message).collect();
+        if !context_prefix.is_empty()
+            && let Some(first_user) = all_msgs.iter_mut().find(|m| m.role == Role::User)
+        {
+            first_user.content.insert(
+                0,
+                ContentPart::Text {
+                    text: context_prefix,
+                },
+            );
+        }
+        RunInput::from_messages(all_msgs).with_frontend_tools(frontend_tools)
+    }
 }
 
 /// Stateful finite-state machine converting `rago_core::RunEvent` into a strictly valid
@@ -216,7 +292,9 @@ pub struct AgUiEventTranslator {
     started: bool,
     finished: bool,
     in_thinking: bool,
+    active_reasoning_id: Option<String>,
     active_message_id: Option<String>,
+    reasoning_mode: ReasoningEventMode,
 }
 
 impl AgUiEventTranslator {
@@ -227,8 +305,15 @@ impl AgUiEventTranslator {
             started: false,
             finished: false,
             in_thinking: false,
+            active_reasoning_id: None,
             active_message_id: None,
+            reasoning_mode: ReasoningEventMode::default(),
         }
+    }
+
+    pub fn with_reasoning_mode(mut self, mode: ReasoningEventMode) -> Self {
+        self.reasoning_mode = mode;
+        self
     }
 
     fn ensure_started(&mut self, out: &mut Vec<AgUiEvent>) {
@@ -245,12 +330,32 @@ impl AgUiEventTranslator {
     fn close_thinking(&mut self, out: &mut Vec<AgUiEvent>) {
         if self.in_thinking {
             self.in_thinking = false;
-            out.push(AgUiEvent::ThinkingTextMessageEnd {
-                timestamp: Some(AgUiEvent::now_ms()),
-            });
-            out.push(AgUiEvent::ThinkingEnd {
-                timestamp: Some(AgUiEvent::now_ms()),
-            });
+            let reasoning_id = self.active_reasoning_id.take();
+            if matches!(
+                self.reasoning_mode,
+                ReasoningEventMode::Reasoning | ReasoningEventMode::Both
+            ) && let Some(rid) = reasoning_id
+            {
+                out.push(AgUiEvent::ReasoningMessageEnd {
+                    message_id: rid.clone(),
+                    timestamp: Some(AgUiEvent::now_ms()),
+                });
+                out.push(AgUiEvent::ReasoningEnd {
+                    message_id: rid,
+                    timestamp: Some(AgUiEvent::now_ms()),
+                });
+            }
+            if matches!(
+                self.reasoning_mode,
+                ReasoningEventMode::Thinking | ReasoningEventMode::Both
+            ) {
+                out.push(AgUiEvent::ThinkingTextMessageEnd {
+                    timestamp: Some(AgUiEvent::now_ms()),
+                });
+                out.push(AgUiEvent::ThinkingEnd {
+                    timestamp: Some(AgUiEvent::now_ms()),
+                });
+            }
         }
     }
 
@@ -283,18 +388,55 @@ impl AgUiEventTranslator {
                 self.close_text_message(&mut out);
                 if !self.in_thinking {
                     self.in_thinking = true;
-                    out.push(AgUiEvent::ThinkingStart {
-                        title: Some("Reasoning".to_string()),
-                        timestamp: Some(AgUiEvent::now_ms()),
-                    });
-                    out.push(AgUiEvent::ThinkingTextMessageStart {
+                    let rid = format!("rsn_{}", Uuid::new_v4());
+                    self.active_reasoning_id = Some(rid.clone());
+                    if matches!(
+                        self.reasoning_mode,
+                        ReasoningEventMode::Reasoning | ReasoningEventMode::Both
+                    ) {
+                        out.push(AgUiEvent::ReasoningStart {
+                            message_id: rid.clone(),
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                        out.push(AgUiEvent::ReasoningMessageStart {
+                            message_id: rid,
+                            role: "assistant".to_string(),
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                    }
+                    if matches!(
+                        self.reasoning_mode,
+                        ReasoningEventMode::Thinking | ReasoningEventMode::Both
+                    ) {
+                        out.push(AgUiEvent::ThinkingStart {
+                            title: Some("Reasoning".to_string()),
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                        out.push(AgUiEvent::ThinkingTextMessageStart {
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                    }
+                }
+                if matches!(
+                    self.reasoning_mode,
+                    ReasoningEventMode::Reasoning | ReasoningEventMode::Both
+                ) && let Some(ref rid) = self.active_reasoning_id
+                {
+                    out.push(AgUiEvent::ReasoningMessageContent {
+                        message_id: rid.clone(),
+                        delta: text.clone(),
                         timestamp: Some(AgUiEvent::now_ms()),
                     });
                 }
-                out.push(AgUiEvent::ThinkingTextMessageContent {
-                    delta: text,
-                    timestamp: Some(AgUiEvent::now_ms()),
-                });
+                if matches!(
+                    self.reasoning_mode,
+                    ReasoningEventMode::Thinking | ReasoningEventMode::Both
+                ) {
+                    out.push(AgUiEvent::ThinkingTextMessageContent {
+                        delta: text,
+                        timestamp: Some(AgUiEvent::now_ms()),
+                    });
+                }
             }
             RunEvent::TextDelta { text } => {
                 self.ensure_started(&mut out);
@@ -369,17 +511,21 @@ impl AgUiEventTranslator {
                 tool_name,
                 is_error,
                 duration_ms,
+                output,
             } => {
                 self.ensure_started(&mut out);
-                out.push(AgUiEvent::ToolCallResult {
-                    message_id: format!("tool_msg_{}", Uuid::new_v4()),
-                    tool_call_id: call_id,
-                    content: json!({
+                let content = output.unwrap_or_else(|| {
+                    json!({
                         "toolName": tool_name,
                         "isError": is_error,
                         "durationMs": duration_ms
                     })
-                    .to_string(),
+                    .to_string()
+                });
+                out.push(AgUiEvent::ToolCallResult {
+                    message_id: format!("tool_msg_{}", Uuid::new_v4()),
+                    tool_call_id: call_id,
+                    content,
                     role: "tool".to_string(),
                     timestamp: Some(AgUiEvent::now_ms()),
                 });
@@ -503,14 +649,33 @@ impl AgUiEventTranslator {
                 {
                     out.push(AgUiEvent::rag_citations(cits.clone()));
                 }
+                if let Some(level) = output
+                    .metadata
+                    .get("rago.data_classification")
+                    .and_then(Value::as_u64)
+                    .and_then(|v| u8::try_from(v).ok())
+                    .and_then(|v| rago_core::DataClassification::try_from(v).ok())
+                {
+                    out.push(AgUiEvent::data_classification(level));
+                }
                 self.finished = true;
+                let pending_frontend = output.pending_frontend_tool_calls();
+                let mut result_obj = json!({
+                    "status": if pending_frontend.is_empty() { "completed" } else { "awaiting_frontend_tools" },
+                    "usage": output.usage
+                });
+                if let Some(obj) = result_obj.as_object_mut() {
+                    if let Some(fr) = output.finish_reason() {
+                        obj.insert("finishReason".to_string(), json!(fr));
+                    }
+                    if !pending_frontend.is_empty() {
+                        obj.insert("pendingToolCalls".to_string(), json!(pending_frontend));
+                    }
+                }
                 out.push(AgUiEvent::RunFinished {
                     thread_id: self.thread_id.clone(),
                     run_id: self.run_id.clone(),
-                    result: Some(json!({
-                        "status": "completed",
-                        "usage": output.usage
-                    })),
+                    result: Some(result_obj),
                     timestamp: Some(AgUiEvent::now_ms()),
                 });
             }
@@ -556,11 +721,29 @@ pub fn translate_run_stream(
     thread_id: String,
     run_id: String,
     initial_state: Option<Value>,
+    input_stream: BoxStream<'static, Result<RunEvent, RagoError>>,
+) -> BoxStream<'static, AgUiEvent> {
+    translate_run_stream_with_mode(
+        thread_id,
+        run_id,
+        initial_state,
+        input_stream,
+        ReasoningEventMode::default(),
+    )
+}
+
+/// Converts a `rago_core::RunEvent` stream into an AG-UI 1.0 stream with explicit `ReasoningEventMode`.
+pub fn translate_run_stream_with_mode(
+    thread_id: String,
+    run_id: String,
+    initial_state: Option<Value>,
     mut input_stream: BoxStream<'static, Result<RunEvent, RagoError>>,
+    reasoning_mode: ReasoningEventMode,
 ) -> BoxStream<'static, AgUiEvent> {
     let (tx, rx) = tokio::sync::mpsc::channel::<AgUiEvent>(64);
     tokio::spawn(async move {
-        let mut translator = AgUiEventTranslator::new(&thread_id, &run_id);
+        let mut translator =
+            AgUiEventTranslator::new(&thread_id, &run_id).with_reasoning_mode(reasoning_mode);
         let start_evt = AgUiEvent::RunStarted {
             thread_id: thread_id.clone(),
             run_id: run_id.clone(),

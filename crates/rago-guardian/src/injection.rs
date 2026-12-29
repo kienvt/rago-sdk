@@ -23,7 +23,7 @@ impl InjectionVerdict {
 #[derive(Debug)]
 pub struct InjectionGuard {
     patterns: RegexSet,
-    rule_ids: Vec<&'static str>,
+    rule_ids: Vec<String>,
 }
 
 impl Default for InjectionGuard {
@@ -34,7 +34,13 @@ impl Default for InjectionGuard {
 
 impl InjectionGuard {
     pub fn new() -> Self {
-        let rules: Vec<(&'static str, &'static str)> = vec![
+        Self::with_extra_patterns(&[])
+    }
+
+    /// Creates an `InjectionGuard` combining built-in multilingual rules with additional
+    /// agent-specific regex patterns (invalid regexes are skipped safely).
+    pub fn with_extra_patterns(extra_patterns: &[String]) -> Self {
+        let builtin: Vec<(&'static str, &'static str)> = vec![
             (
                 "en_ignore_previous",
                 r"(?i)ignore\s+(?:all\s+|any\s+)?(?:previous|prior|above|earlier)\s+(?:instructions?|prompts?|rules?|directives?)",
@@ -73,11 +79,17 @@ impl InjectionGuard {
             ),
         ];
 
-        let rule_ids: Vec<&'static str> = rules.iter().map(|(id, _)| *id).collect();
-        let exprs: Vec<&'static str> = rules.iter().map(|(_, p)| *p).collect();
-        // All patterns are static compile-time verified regexes.
-        let patterns = RegexSet::new(exprs).unwrap_or_else(|_| RegexSet::empty());
+        let mut rule_ids: Vec<String> = builtin.iter().map(|(id, _)| (*id).to_string()).collect();
+        let mut exprs: Vec<String> = builtin.iter().map(|(_, p)| (*p).to_string()).collect();
 
+        for (idx, pat) in extra_patterns.iter().enumerate() {
+            if !pat.trim().is_empty() && regex::Regex::new(pat).is_ok() {
+                rule_ids.push(format!("custom_injection_{}", idx + 1));
+                exprs.push(pat.clone());
+            }
+        }
+
+        let patterns = RegexSet::new(exprs).unwrap_or_else(|_| RegexSet::empty());
         Self { patterns, rule_ids }
     }
 
@@ -108,8 +120,7 @@ impl InjectionGuard {
         matches
             .into_iter()
             .next()
-            .and_then(|idx| self.rule_ids.get(idx))
-            .map(|id| (*id).to_string())
+            .and_then(|idx| self.rule_ids.get(idx).cloned())
     }
 }
 

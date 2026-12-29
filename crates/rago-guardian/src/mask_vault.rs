@@ -36,6 +36,28 @@ struct DetectedSpan {
     entity_type: String,
 }
 
+/// Zeroizing in-memory snapshot of a `MaskVault` used to preserve authorized PII unmasking
+/// across HITL pause/resume boundaries without ever writing plaintext PII to disk/SQL.
+#[derive(Clone)]
+pub struct MaskVaultSnapshot {
+    entries: Vec<(String, Zeroizing<String>)>,
+    counters: HashMap<String, usize>,
+}
+
+impl std::fmt::Debug for MaskVaultSnapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MaskVaultSnapshot")
+            .field("entry_count", &self.entries.len())
+            .finish()
+    }
+}
+
+impl Drop for MaskVaultSnapshot {
+    fn drop(&mut self) {
+        self.entries.clear();
+    }
+}
+
 /// Two-way PII & Secret vault. All plaintext values are wrapped in `zeroize::Zeroizing<String>`
 /// so sensitive data is wiped from RAM immediately on drop.
 pub struct MaskVault {
@@ -161,6 +183,55 @@ impl MaskVault {
         }
         out.push_str(&text[last..]);
         out
+    }
+
+    /// Recursively restores placeholders in JSON string values for an authorized tool call.
+    pub fn unmask_json_value(&self, value: &serde_json::Value) -> serde_json::Value {
+        if self.placeholder_to_secret.is_empty() {
+            return value.clone();
+        }
+        match value {
+            serde_json::Value::String(s) => {
+                serde_json::Value::String(self.unmask(s, UnmaskPolicy::UnmaskAuthorized))
+            }
+            serde_json::Value::Array(items) => {
+                serde_json::Value::Array(items.iter().map(|i| self.unmask_json_value(i)).collect())
+            }
+            serde_json::Value::Object(map) => {
+                let mut out = serde_json::Map::with_capacity(map.len());
+                for (k, v) in map {
+                    out.insert(k.clone(), self.unmask_json_value(v));
+                }
+                serde_json::Value::Object(out)
+            }
+            other => other.clone(),
+        }
+    }
+
+    /// Exports a zeroizing in-memory snapshot of the vault mappings.
+    pub fn export_snapshot(&self) -> MaskVaultSnapshot {
+        MaskVaultSnapshot {
+            entries: self
+                .placeholder_to_secret
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            counters: self.counters.clone(),
+        }
+    }
+
+    /// Restores entries from a `MaskVaultSnapshot` into this vault.
+    pub fn import_snapshot(&mut self, snapshot: MaskVaultSnapshot) {
+        for (placeholder, secret) in &snapshot.entries {
+            self.secret_to_placeholder
+                .insert(secret.as_str().to_string(), placeholder.clone());
+            self.placeholder_to_secret
+                .insert(placeholder.clone(), secret.clone());
+        }
+        for (k, v) in &snapshot.counters {
+            let cur = self.counters.entry(k.clone()).or_insert(0);
+            *cur = (*cur).max(*v);
+        }
     }
 
     fn intern_secret(&mut self, entity_type: &str, secret: &str) -> String {

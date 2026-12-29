@@ -35,6 +35,8 @@ pub enum RunEvent {
         tool_name: String,
         is_error: bool,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        output: Option<String>,
     },
     ApprovalRequired {
         checkpoint_id: String,

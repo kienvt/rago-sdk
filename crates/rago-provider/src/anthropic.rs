@@ -26,6 +26,10 @@ pub struct AnthropicConfig {
     pub enable_prompt_caching: bool,
     pub retry: RetryPolicy,
     pub timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub strict_tool_schemas: bool,
+    pub http_client: Option<reqwest::Client>,
 }
 
 impl std::fmt::Debug for AnthropicConfig {
@@ -51,7 +55,26 @@ impl AnthropicConfig {
             enable_prompt_caching: true,
             retry: RetryPolicy::default(),
             timeout_secs: 120,
+            connect_timeout_secs: 15,
+            stream_idle_timeout_secs: 60,
+            strict_tool_schemas: false,
+            http_client: None,
         }
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    pub fn with_connect_timeout_secs(mut self, secs: u64) -> Self {
+        self.connect_timeout_secs = secs;
+        self
+    }
+
+    pub fn with_stream_idle_timeout_secs(mut self, secs: u64) -> Self {
+        self.stream_idle_timeout_secs = secs;
+        self
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
@@ -88,15 +111,19 @@ pub struct AnthropicMessagesModel {
 
 impl AnthropicMessagesModel {
     pub fn new(cfg: AnthropicConfig) -> Result<Self, RagoError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_secs))
-            .build()
-            .map_err(|_| {
-                RagoError::provider(
-                    ProviderErrorCode::UpstreamUnavailable,
-                    "failed initializing model HTTP client",
-                )
-            })?;
+        let client = match cfg.http_client.clone() {
+            Some(c) => c,
+            None => reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
+                .build()
+                .map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::UpstreamUnavailable,
+                        "failed initializing model HTTP client",
+                    )
+                })?,
+        };
         Ok(Self { cfg, client })
     }
 
@@ -162,6 +189,11 @@ impl AnthropicMessagesModel {
             {
                 obj.insert("temperature".to_string(), json!(temp));
             }
+            if let Some(top_p) = req.top_p
+                && self.cfg.thinking_budget_tokens.is_none()
+            {
+                obj.insert("top_p".to_string(), json!(top_p));
+            }
             if let Some(budget) = self.cfg.thinking_budget_tokens {
                 obj.insert(
                     "thinking".to_string(),
@@ -174,7 +206,9 @@ impl AnthropicMessagesModel {
                     .iter()
                     .map(|t| {
                         let mut schema = t.parameters_schema.clone();
-                        normalize_strict_json_schema(&mut schema);
+                        if self.cfg.strict_tool_schemas {
+                            normalize_strict_json_schema(&mut schema);
+                        }
                         json!({
                             "name": t.name,
                             "description": t.description,
@@ -183,6 +217,11 @@ impl AnthropicMessagesModel {
                     })
                     .collect();
                 obj.insert("tools".to_string(), Value::Array(tools));
+            }
+            if let Some(ref extra) = req.extra_body {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
             }
         }
         body
@@ -276,6 +315,7 @@ impl Model for AnthropicMessagesModel {
         let byte_stream = resp.bytes_stream().eventsource();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<ModelStreamChunk, RagoError>>(64);
+        let idle_timeout = Duration::from_secs(self.cfg.stream_idle_timeout_secs);
         tokio::spawn(async move {
             let mut stream = byte_stream;
             let mut active_tool_id: Option<String> = None;
@@ -289,9 +329,26 @@ impl Model for AnthropicMessagesModel {
                         let _ = tx.send(Err(RagoError::Cancelled)).await;
                         break;
                     }
-                    item = stream.next() => item,
+                    timed = tokio::time::timeout(idle_timeout, stream.next()) => match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(RagoError::provider(
+                                    ProviderErrorCode::Timeout,
+                                    "model SSE stream idle timeout",
+                                )))
+                                .await;
+                            return;
+                        }
+                    },
                 };
                 let Some(ev_res) = next_item else {
+                    let _ = tx
+                        .send(Err(RagoError::provider(
+                            ProviderErrorCode::StreamInterrupted,
+                            "model SSE stream terminated before message_stop",
+                        )))
+                        .await;
                     break;
                 };
                 let ev = match ev_res {
@@ -395,6 +452,13 @@ impl Model for AnthropicMessagesModel {
                         }
                     }
                     "message_delta" => {
+                        if let Some(sr) = val.pointer("/delta/stop_reason").and_then(Value::as_str)
+                            && !sr.is_empty()
+                        {
+                            let _ = tx
+                                .send(Ok(ModelStreamChunk::FinishReason(sr.to_string())))
+                                .await;
+                        }
                         if let Some(u) = val.get("usage")
                             && let Some(out) = u.get("output_tokens").and_then(Value::as_u64)
                         {

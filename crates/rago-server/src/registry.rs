@@ -66,10 +66,11 @@ impl AgentRegistry {
         storage: Option<Arc<dyn Storage>>,
     ) -> Self {
         let builder: AgentBuilderFn = Arc::new(move |spec: &AgentSpec| {
+            let filtered_tools = tools.filter_for_spec(spec)?;
             let mut agent = Agent::new(
                 spec.clone(),
                 Arc::clone(&model),
-                tools.clone(),
+                filtered_tools,
                 hooks.clone(),
             );
             if let Some(sec) = &security {

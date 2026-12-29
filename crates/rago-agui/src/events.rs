@@ -5,6 +5,18 @@ use serde_json::{Value, json};
 
 use crate::types::{AgUiMessage, JsonPatchOp};
 
+/// Controls which AG-UI wire event family is emitted for `RunEvent::ThinkingDelta`.
+/// Latest AG-UI / CopilotKit clients subscribe to `REASONING_*` (default), while legacy
+/// clients subscribe to `THINKING_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEventMode {
+    #[default]
+    Reasoning,
+    Thinking,
+    Both,
+}
+
 /// Official AG-UI 1.0 streaming event wire schema (`SCREAMING_SNAKE_CASE` discriminator `"type"`
 /// and `camelCase` fields), drop-in compatible with CopilotKit (`@ag-ui/client`) and Flutter/Mobile SSE clients.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,6 +79,38 @@ pub enum AgUiEvent {
         timestamp: Option<i64>,
     },
     ThinkingEnd {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+    },
+    ReasoningStart {
+        #[serde(rename = "messageId")]
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+    },
+    ReasoningMessageStart {
+        #[serde(rename = "messageId")]
+        message_id: String,
+        role: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+    },
+    ReasoningMessageContent {
+        #[serde(rename = "messageId")]
+        message_id: String,
+        delta: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+    },
+    ReasoningMessageEnd {
+        #[serde(rename = "messageId")]
+        message_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timestamp: Option<i64>,
+    },
+    ReasoningEnd {
+        #[serde(rename = "messageId")]
+        message_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timestamp: Option<i64>,
     },

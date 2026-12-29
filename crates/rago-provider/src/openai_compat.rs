@@ -6,7 +6,7 @@ use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     ContentPart, EmbeddingModel, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk,
-    ProviderErrorCode, RagoError, Role, TokenUsage, ToolCallRequest,
+    ProviderErrorCode, RagoError, ResponseFormat, Role, TokenUsage, ToolCallRequest,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -30,7 +30,20 @@ pub struct OpenAiCompatConfig {
     pub api_key: Option<String>,
     pub extra_headers: BTreeMap<String, String>,
     pub mode: CompatApiMode,
+    /// Per-request timeout applied to non-streaming calls (`generate`, `embed`).
     pub timeout: Duration,
+    /// TCP/TLS connection establishment timeout.
+    pub connect_timeout: Duration,
+    /// Idle timeout between consecutive SSE chunks on streaming calls (does not cap total stream length).
+    pub stream_idle_timeout: Duration,
+    /// Sends `"stream_options": { "include_usage": true }` on streaming calls (default `true`).
+    pub include_stream_usage: bool,
+    /// Normalizes tool schemas for OpenAI strict mode (default `false` for OpenAI-compatible backends).
+    pub strict_tool_schemas: bool,
+    /// Uses `base_url` verbatim as the full endpoint URL without appending `/v1/...`.
+    pub exact_endpoint_url: bool,
+    /// Optional externally supplied `reqwest::Client` to share connection pools across models.
+    pub http_client: Option<Client>,
     pub retry: RetryPolicy,
 }
 
@@ -41,6 +54,11 @@ impl std::fmt::Debug for OpenAiCompatConfig {
             .field("model_id", &self.model_id)
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("mode", &self.mode)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("include_stream_usage", &self.include_stream_usage)
+            .field("strict_tool_schemas", &self.strict_tool_schemas)
+            .field("exact_endpoint_url", &self.exact_endpoint_url)
             .finish()
     }
 }
@@ -53,7 +71,13 @@ impl OpenAiCompatConfig {
             api_key: None,
             extra_headers: BTreeMap::new(),
             mode: CompatApiMode::ChatCompletions,
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(120),
+            connect_timeout: Duration::from_secs(15),
+            stream_idle_timeout: Duration::from_secs(60),
+            include_stream_usage: true,
+            strict_tool_schemas: false,
+            exact_endpoint_url: false,
+            http_client: None,
             retry: RetryPolicy::default(),
         }
     }
@@ -72,6 +96,36 @@ impl OpenAiCompatConfig {
         self.retry = retry;
         self
     }
+
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_include_stream_usage(mut self, include: bool) -> Self {
+        self.include_stream_usage = include;
+        self
+    }
+
+    pub fn with_strict_tool_schemas(mut self, strict: bool) -> Self {
+        self.strict_tool_schemas = strict;
+        self
+    }
+
+    pub fn with_exact_endpoint_url(mut self, exact: bool) -> Self {
+        self.exact_endpoint_url = exact;
+        self
+    }
 }
 
 /// OpenAI-compatible driver for vLLM, SGLang, Ollama, LiteLLM, and Azure OpenAI
@@ -83,21 +137,27 @@ pub struct OpenAiCompatModel {
 
 impl OpenAiCompatModel {
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, RagoError> {
-        let client = Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(|_| {
-                RagoError::provider(
-                    ProviderErrorCode::UpstreamUnavailable,
-                    "failed to initialize HTTP client",
-                )
-            })?;
+        let client = match config.http_client.clone() {
+            Some(c) => c,
+            None => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(config.connect_timeout)
+                .build()
+                .map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::UpstreamUnavailable,
+                        "failed to initialize HTTP client",
+                    )
+                })?,
+        };
         Ok(Self { client, config })
     }
 
     fn chat_completions_url(&self) -> String {
         let base = self.config.base_url.trim_end_matches('/');
-        if base.ends_with("/v1") {
+        if self.config.exact_endpoint_url || base.ends_with("/chat/completions") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
             format!("{base}/chat/completions")
         } else {
             format!("{base}/v1/chat/completions")
@@ -109,6 +169,7 @@ impl OpenAiCompatModel {
         url: &str,
         body: &Value,
         cancel: &CancellationToken,
+        per_request_timeout: Option<Duration>,
     ) -> Result<reqwest::Response, RagoError> {
         let mut attempt = 0u32;
         loop {
@@ -117,6 +178,9 @@ impl OpenAiCompatModel {
             }
 
             let mut builder = self.client.post(url).json(body);
+            if let Some(t) = per_request_timeout {
+                builder = builder.timeout(t);
+            }
             if let Some(key) = &self.config.api_key {
                 builder = builder.bearer_auth(key);
             }
@@ -124,9 +188,26 @@ impl OpenAiCompatModel {
                 builder = builder.header(k, v);
             }
 
+            let send_fut = async {
+                if per_request_timeout.is_some() {
+                    builder.send().await.map_err(|e| scrub_transport_error(&e))
+                } else {
+                    match tokio::time::timeout(self.config.stream_idle_timeout, builder.send())
+                        .await
+                    {
+                        Ok(Ok(r)) => Ok(r),
+                        Ok(Err(e)) => Err(scrub_transport_error(&e)),
+                        Err(_) => Err(RagoError::provider(
+                            ProviderErrorCode::Timeout,
+                            "model backend response headers timed out",
+                        )),
+                    }
+                }
+            };
+
             let resp_res = tokio::select! {
                 _ = cancel.cancelled() => return Err(RagoError::Cancelled),
-                res = builder.send() => res,
+                res = send_fut => res,
             };
 
             match resp_res {
@@ -145,7 +226,14 @@ impl OpenAiCompatModel {
                     return Err(scrub_http_status(status));
                 }
                 Err(err) => {
-                    let retryable = err.is_timeout() || err.is_connect();
+                    let retryable = matches!(
+                        err,
+                        RagoError::Provider {
+                            code: ProviderErrorCode::Timeout
+                                | ProviderErrorCode::UpstreamUnavailable,
+                            ..
+                        }
+                    );
                     if retryable && attempt < self.config.retry.max_retries {
                         if !self.config.retry.sleep_before_retry(attempt, cancel).await {
                             return Err(RagoError::Cancelled);
@@ -153,14 +241,20 @@ impl OpenAiCompatModel {
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    return Err(scrub_transport_error(&err));
+                    return Err(err);
                 }
             }
         }
     }
 }
 
-fn build_chat_completions_payload(req: &ModelRequest, default_model: &str, stream: bool) -> Value {
+fn build_chat_completions_payload(
+    req: &ModelRequest,
+    default_model: &str,
+    stream: bool,
+    include_stream_usage: bool,
+    strict_tool_schemas: bool,
+) -> Value {
     let model = if req.model_id.trim().is_empty() {
         default_model
     } else {
@@ -184,11 +278,31 @@ fn build_chat_completions_payload(req: &ModelRequest, default_model: &str, strea
     });
 
     if let Some(obj) = payload.as_object_mut() {
+        if stream && include_stream_usage {
+            obj.insert(
+                "stream_options".to_string(),
+                json!({ "include_usage": true }),
+            );
+        }
         if let Some(temp) = req.temperature {
             obj.insert("temperature".to_string(), json!(temp));
         }
         if let Some(max_tokens) = req.max_output_tokens {
             obj.insert("max_tokens".to_string(), json!(max_tokens));
+        }
+        if let Some(top_p) = req.top_p {
+            obj.insert("top_p".to_string(), json!(top_p));
+        }
+        if let Some(fp) = req.frequency_penalty {
+            obj.insert("frequency_penalty".to_string(), json!(fp));
+        }
+        if let Some(pp) = req.presence_penalty {
+            obj.insert("presence_penalty".to_string(), json!(pp));
+        }
+        if let Some(ref effort) = req.reasoning_effort
+            && !effort.trim().is_empty()
+        {
+            obj.insert("reasoning_effort".to_string(), json!(effort));
         }
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
@@ -196,20 +310,55 @@ fn build_chat_completions_payload(req: &ModelRequest, default_model: &str, strea
                 .iter()
                 .map(|t| {
                     let mut params = t.parameters_schema.clone();
-                    normalize_strict_json_schema(&mut params);
+                    if strict_tool_schemas {
+                        normalize_strict_json_schema(&mut params);
+                    }
+                    let mut func = json!({
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": params,
+                    });
+                    if strict_tool_schemas && let Some(fobj) = func.as_object_mut() {
+                        fobj.insert("strict".to_string(), Value::Bool(true));
+                    }
                     json!({
                         "type": "function",
-                        "function": {
-                            "name": t.name,
-                            "description": t.description,
-                            "parameters": params,
-                        }
+                        "function": func,
                     })
                 })
                 .collect();
             obj.insert("tools".to_string(), Value::Array(tools));
         }
-        if let Some(structured) = &req.structured_output {
+        if let Some(ref fmt) = req.response_format {
+            match fmt {
+                ResponseFormat::JsonObject => {
+                    obj.insert(
+                        "response_format".to_string(),
+                        json!({ "type": "json_object" }),
+                    );
+                }
+                ResponseFormat::Raw(raw) => {
+                    obj.insert("response_format".to_string(), raw.clone());
+                }
+                ResponseFormat::JsonSchema(structured) => {
+                    let mut schema = structured.schema.clone();
+                    if structured.strict {
+                        normalize_strict_json_schema(&mut schema);
+                    }
+                    obj.insert(
+                        "response_format".to_string(),
+                        json!({
+                            "type": "json_schema",
+                            "json_schema": {
+                                "name": structured.name,
+                                "strict": structured.strict,
+                                "schema": schema,
+                            }
+                        }),
+                    );
+                }
+            }
+        } else if let Some(structured) = &req.structured_output {
             let mut schema = structured.schema.clone();
             if structured.strict {
                 normalize_strict_json_schema(&mut schema);
@@ -225,6 +374,11 @@ fn build_chat_completions_payload(req: &ModelRequest, default_model: &str, strea
                     }
                 }),
             );
+        }
+        if let Some(ref extra) = req.extra_body {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
         }
     }
 
@@ -370,9 +524,17 @@ impl Model for OpenAiCompatModel {
     #[tracing::instrument(skip_all, fields(provider = "openai-compat"))]
     async fn generate(&self, req: ModelRequest) -> Result<ModelResponse, RagoError> {
         let url = self.chat_completions_url();
-        let payload = build_chat_completions_payload(&req, &self.config.model_id, false);
+        let payload = build_chat_completions_payload(
+            &req,
+            &self.config.model_id,
+            false,
+            false,
+            self.config.strict_tool_schemas,
+        );
         let cancel = CancellationToken::new();
-        let resp = self.send_with_retry(&url, &payload, &cancel).await?;
+        let resp = self
+            .send_with_retry(&url, &payload, &cancel, Some(self.config.timeout))
+            .await?;
         let body: Value = resp.json().await.map_err(|_| {
             RagoError::provider(
                 ProviderErrorCode::InvalidResponse,
@@ -448,15 +610,24 @@ impl Model for OpenAiCompatModel {
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<ModelStreamChunk, RagoError>>, RagoError> {
         let url = self.chat_completions_url();
-        let payload = build_chat_completions_payload(&req, &self.config.model_id, true);
-        let resp = self.send_with_retry(&url, &payload, &cancel).await?;
+        let payload = build_chat_completions_payload(
+            &req,
+            &self.config.model_id,
+            true,
+            self.config.include_stream_usage,
+            self.config.strict_tool_schemas,
+        );
+        let resp = self.send_with_retry(&url, &payload, &cancel, None).await?;
 
         let (tx, rx) = mpsc::channel::<Result<ModelStreamChunk, RagoError>>(64);
         let byte_stream = resp.bytes_stream();
+        let idle_timeout = self.config.stream_idle_timeout;
 
         tokio::spawn(async move {
             let mut event_stream = byte_stream.eventsource();
             let mut pending_calls: HashMap<u64, PendingChatCall> = HashMap::new();
+            let mut saw_done = false;
+            let mut last_finish_reason: Option<String> = None;
 
             loop {
                 let next_evt = tokio::select! {
@@ -464,7 +635,18 @@ impl Model for OpenAiCompatModel {
                         let _ = tx.send(Err(RagoError::Cancelled)).await;
                         return;
                     }
-                    evt = event_stream.next() => evt,
+                    timed = tokio::time::timeout(idle_timeout, event_stream.next()) => match timed {
+                        Ok(evt) => evt,
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(RagoError::provider(
+                                    ProviderErrorCode::Timeout,
+                                    "compatible backend SSE stream idle timeout",
+                                )))
+                                .await;
+                            return;
+                        }
+                    },
                 };
 
                 let Some(evt_res) = next_evt else {
@@ -484,17 +666,38 @@ impl Model for OpenAiCompatModel {
                     }
                 };
 
+                if event.event.eq_ignore_ascii_case("error") {
+                    let _ = tx
+                        .send(Err(RagoError::provider(
+                            ProviderErrorCode::UpstreamUnavailable,
+                            "compatible backend returned an error event during stream",
+                        )))
+                        .await;
+                    return;
+                }
+
                 let trimmed = event.data.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
                 if trimmed == "[DONE]" {
+                    saw_done = true;
                     break;
                 }
 
                 let Ok(data) = serde_json::from_str::<Value>(trimmed) else {
                     continue;
                 };
+
+                if data.get("error").is_some_and(|e| !e.is_null()) {
+                    let _ = tx
+                        .send(Err(RagoError::provider(
+                            ProviderErrorCode::UpstreamUnavailable,
+                            "compatible backend returned an error payload during stream",
+                        )))
+                        .await;
+                    return;
+                }
 
                 if let Some(usage) = data.get("usage")
                     && !usage.is_null()
@@ -506,53 +709,79 @@ impl Model for OpenAiCompatModel {
                     return;
                 }
 
-                if let Some(delta) = data
+                if let Some(choice) = data
                     .get("choices")
                     .and_then(Value::as_array)
                     .and_then(|arr| arr.first())
-                    .and_then(|c| c.get("delta"))
                 {
-                    if let Some(reasoning) = delta
-                        .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
-                        .and_then(Value::as_str)
-                        && !reasoning.is_empty()
-                        && tx
-                            .send(Ok(ModelStreamChunk::ThinkingDelta(reasoning.to_string())))
+                    if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str)
+                        && !fr.is_empty()
+                    {
+                        last_finish_reason = Some(fr.to_string());
+                        if tx
+                            .send(Ok(ModelStreamChunk::FinishReason(fr.to_string())))
                             .await
                             .is_err()
-                    {
-                        return;
+                        {
+                            return;
+                        }
                     }
 
-                    if let Some(content) = delta.get("content").and_then(Value::as_str)
-                        && !content.is_empty()
-                        && tx
-                            .send(Ok(ModelStreamChunk::TextDelta(content.to_string())))
-                            .await
-                            .is_err()
-                    {
-                        return;
-                    }
+                    if let Some(delta) = choice.get("delta") {
+                        if let Some(reasoning) = delta
+                            .get("reasoning_content")
+                            .or_else(|| delta.get("reasoning"))
+                            .and_then(Value::as_str)
+                            && !reasoning.is_empty()
+                            && tx
+                                .send(Ok(ModelStreamChunk::ThinkingDelta(reasoning.to_string())))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
 
-                    if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                        for tc in calls {
-                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
-                            let entry = pending_calls.entry(idx).or_default();
-                            if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                                entry.call_id = id.to_string();
-                            }
-                            if let Some(func) = tc.get("function") {
-                                if let Some(name) = func.get("name").and_then(Value::as_str) {
-                                    entry.name.push_str(name);
+                        if let Some(content) = delta.get("content").and_then(Value::as_str)
+                            && !content.is_empty()
+                            && tx
+                                .send(Ok(ModelStreamChunk::TextDelta(content.to_string())))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+
+                        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                            for tc in calls {
+                                let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
+                                let entry = pending_calls.entry(idx).or_default();
+                                if let Some(id) = tc.get("id").and_then(Value::as_str) {
+                                    entry.call_id = id.to_string();
                                 }
-                                if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                    entry.arguments_buf.push_str(args);
+                                if let Some(func) = tc.get("function") {
+                                    if let Some(name) = func.get("name").and_then(Value::as_str) {
+                                        entry.name.push_str(name);
+                                    }
+                                    if let Some(args) =
+                                        func.get("arguments").and_then(Value::as_str)
+                                    {
+                                        entry.arguments_buf.push_str(args);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
+
+            if !saw_done && last_finish_reason.is_none() {
+                let _ = tx
+                    .send(Err(RagoError::provider(
+                        ProviderErrorCode::StreamInterrupted,
+                        "compatible backend stream terminated before [DONE] or finish_reason",
+                    )))
+                    .await;
+                return;
             }
 
             // Flush accumulated tool calls in deterministic index order.
@@ -613,15 +842,20 @@ pub struct OpenAiCompatEmbeddingModel {
 
 impl OpenAiCompatEmbeddingModel {
     pub fn new(config: OpenAiCompatConfig) -> Result<Self, RagoError> {
-        let client = Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(|_| {
-                RagoError::provider(
-                    ProviderErrorCode::UpstreamUnavailable,
-                    "failed to initialize embedding HTTP client",
-                )
-            })?;
+        let client = match config.http_client.clone() {
+            Some(c) => c,
+            None => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(config.connect_timeout)
+                .timeout(config.timeout)
+                .build()
+                .map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::UpstreamUnavailable,
+                        "failed to initialize embedding HTTP client",
+                    )
+                })?,
+        };
         Ok(Self {
             client,
             config,
@@ -636,7 +870,9 @@ impl OpenAiCompatEmbeddingModel {
 
     fn embeddings_url(&self) -> String {
         let base = self.config.base_url.trim_end_matches('/');
-        if base.ends_with("/v1") {
+        if self.config.exact_endpoint_url || base.ends_with("/embeddings") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
             format!("{base}/embeddings")
         } else {
             format!("{base}/v1/embeddings")

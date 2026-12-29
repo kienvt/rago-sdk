@@ -10,8 +10,13 @@ pub mod stream;
 pub mod utf8;
 
 pub use injection::{InjectionGuard, InjectionVerdict};
-pub use leak::{CanaryGuard, ModelIdentityScrubber, NgramLeakGuard, ScrubAction, ScrubOutcome};
-pub use mask_vault::{MaskVault, UnmaskPolicy, luhn_valid, redact_sensitive_json, shannon_entropy};
+pub use leak::{
+    CanaryGuard, ModelIdentityScrubber, NgramLeakGuard, ScrubAction, ScrubOutcome,
+    strip_public_sections,
+};
+pub use mask_vault::{
+    MaskVault, MaskVaultSnapshot, UnmaskPolicy, luhn_valid, redact_sensitive_json, shannon_entropy,
+};
 #[cfg(feature = "ml-guard")]
 pub use ml_guard::{
     MlClassifier, MlGuardConfig, MlInjectionGuard, MlVerdict, OnnxInjectionClassifier,

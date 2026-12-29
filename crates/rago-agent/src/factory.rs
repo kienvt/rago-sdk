@@ -16,8 +16,12 @@ impl AgentFactory {
         hooks: HookRegistry,
     ) -> Result<Agent, RagoError> {
         spec.validate()?;
+        let filtered_tools = tools.filter_for_spec(&spec)?;
         let model = providers.resolve_model(&spec.model)?;
-        Ok(Agent::new(spec, model, tools, hooks).with_provider_registry(providers.clone()))
+        Ok(
+            Agent::new(spec, model, filtered_tools, hooks)
+                .with_provider_registry(providers.clone()),
+        )
     }
 
     pub fn from_yaml_str(

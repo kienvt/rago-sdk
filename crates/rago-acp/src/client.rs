@@ -379,9 +379,10 @@ fn map_acp_update_to_run_event(update: SessionUpdate) -> Option<RunEvent> {
             output,
         } => Some(RunEvent::ToolCallCompleted {
             call_id: tool_call_id,
-            tool_name: output.unwrap_or_default(),
+            tool_name: String::new(),
             is_error: status.eq_ignore_ascii_case("failed"),
             duration_ms: 0,
+            output,
         }),
         SessionUpdate::Plan { .. } => None,
     }

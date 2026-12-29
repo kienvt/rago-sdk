@@ -323,6 +323,7 @@ impl AcpServer {
                     call_id,
                     tool_name,
                     is_error,
+                    output,
                     ..
                 }) => {
                     send_update(
@@ -331,7 +332,7 @@ impl AcpServer {
                         SessionUpdate::ToolCallUpdate {
                             tool_call_id: call_id,
                             status: if is_error { "failed" } else { "completed" }.to_string(),
-                            output: Some(tool_name),
+                            output: output.or(Some(tool_name)),
                         },
                     )
                     .await?;

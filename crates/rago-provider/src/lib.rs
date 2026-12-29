@@ -29,7 +29,7 @@ pub use openai::{OpenAiConfig, OpenAiEmbeddingModel, OpenAiResponsesModel};
 pub use openai_compat::{
     CompatApiMode, OpenAiCompatConfig, OpenAiCompatEmbeddingModel, OpenAiCompatModel,
 };
-pub use registry::{ModelFactory, ProviderRegistry};
+pub use registry::{ApiKeyResolver, ModelFactory, ProviderRegistry};
 pub use retry::RetryPolicy;
-pub use schema::normalize_strict_json_schema;
+pub use schema::{normalize_strict_json_schema, strip_null_optional_fields};
 pub use scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};

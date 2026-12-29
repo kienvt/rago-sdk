@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use std::time::Instant;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -8,12 +8,13 @@ use futures::future::join_all;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     AgentSpec, AuditRecord, ComplianceIncident, ContentPart, DataClassification, HookRegistry,
-    Member, Message, Model, ModelRequest, ModelStreamChunk, RagoError, RouteRequest, RunCheckpoint,
-    RunContext, RunEvent, RunInput, RunOutput, Storage, StructuredOutputSpec, TokenUsage, Tool,
-    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
+    Member, Message, Model, ModelPricing, ModelRequest, ModelStreamChunk, RagoError,
+    ResponseFormat, Role, RouteRequest, RunCheckpoint, RunContext, RunEvent, RunInput, RunOutput,
+    Storage, StructuredOutputSpec, TokenUsage, Tool, ToolCallRequest, ToolCapability,
+    ToolDefinition, ToolOutput,
 };
-use rago_guardian::{GuardedSession, GuardianConfig, ScrubAction, UnmaskPolicy};
-use rago_provider::ProviderRegistry;
+use rago_guardian::{GuardedSession, GuardianConfig, MaskVaultSnapshot, ScrubAction, UnmaskPolicy};
+use rago_provider::{ProviderRegistry, strip_null_optional_fields};
 use rago_security::{
     ApprovalDecision, AuditSink, BudgetSnapshot, BudgetTracker, PolicyAction, PolicyDecision,
     SecurityGuard,
@@ -65,6 +66,54 @@ impl ToolRegistry {
         self.tools.values().map(|t| t.definition()).collect()
     }
 
+    pub fn names(&self) -> Vec<String> {
+        self.tools.keys().cloned().collect()
+    }
+
+    /// Filters this registry according to `spec.tools` and `spec.mcp_servers`.
+    /// When both lists are empty, returns a clone of the full registry.
+    /// When either list is non-empty, only explicitly requested tools and `<server_id>__*`
+    /// MCP tools are included, returning `ToolNotFound` for any unknown tool/server name.
+    pub fn filter_for_spec(&self, spec: &AgentSpec) -> Result<Self, RagoError> {
+        if spec.tools.is_empty() && spec.mcp_servers.is_empty() {
+            return Ok(self.clone());
+        }
+        let mut filtered = Self::new();
+        for name in &spec.tools {
+            let trimmed = name.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some(tool) = self.tools.get(trimmed) {
+                filtered.register_arc(Arc::clone(tool));
+            } else {
+                return Err(RagoError::ToolNotFound {
+                    tool: trimmed.to_string(),
+                });
+            }
+        }
+        for server_id in &spec.mcp_servers {
+            let trimmed = server_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let prefix = format!("{trimmed}__");
+            let mut matched = 0usize;
+            for (name, tool) in &self.tools {
+                if name.starts_with(&prefix) {
+                    filtered.register_arc(Arc::clone(tool));
+                    matched += 1;
+                }
+            }
+            if matched == 0 {
+                return Err(RagoError::ToolNotFound {
+                    tool: format!("mcp:{trimmed}"),
+                });
+            }
+        }
+        Ok(filtered)
+    }
+
     pub fn capabilities(&self) -> Vec<ToolCapability> {
         let mut caps: Vec<ToolCapability> = self
             .tools
@@ -87,6 +136,10 @@ struct AgentCheckpointState {
     budget_snapshot: BudgetSnapshot,
     total_usage: TokenUsage,
     structured_output: Option<StructuredOutputSpec>,
+    #[serde(default)]
+    response_format: Option<ResponseFormat>,
+    #[serde(default)]
+    frontend_tools: Vec<ToolDefinition>,
     approval_target_tool: String,
     approval_cache_key: String,
 }
@@ -110,7 +163,15 @@ pub struct Agent {
     security: Option<SecurityGuard>,
     storage: Option<Arc<dyn Storage>>,
     max_tool_output_bytes: usize,
+    tool_event_output_max_bytes: usize,
+    hide_tool_event_output: bool,
+    tool_timeout: Option<Duration>,
+    graceful_max_turns: bool,
+    pricing: Option<ModelPricing>,
     session_history_limit: usize,
+    /// In-memory zeroizing vault stash preserving PII unmasking across HITL pause/resume
+    /// without ever persisting plaintext PII to disk/SQL.
+    vault_stash: Arc<StdMutex<HashMap<String, MaskVaultSnapshot>>>,
 }
 
 impl Agent {
@@ -121,6 +182,7 @@ impl Agent {
         hooks: HookRegistry,
     ) -> Self {
         let capabilities = tools.capabilities();
+        let pricing = spec.model.pricing;
         let guardian_config = if spec.guardian.enabled {
             Some(guardian_config_from_spec(&spec))
         } else {
@@ -139,7 +201,13 @@ impl Agent {
             security: None,
             storage: None,
             max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            tool_event_output_max_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            hide_tool_event_output: false,
+            tool_timeout: Some(Duration::from_secs(60)),
+            graceful_max_turns: true,
+            pricing,
             session_history_limit: DEFAULT_SESSION_HISTORY_LIMIT,
+            vault_stash: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -147,6 +215,37 @@ impl Agent {
     /// Set to `0` to disable global truncation.
     pub fn with_max_tool_output_bytes(mut self, max_bytes: usize) -> Self {
         self.max_tool_output_bytes = max_bytes;
+        self
+    }
+
+    /// Sets the maximum UTF-8 byte length included in `RunEvent::ToolCallCompleted.output`.
+    pub fn with_tool_event_output_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.tool_event_output_max_bytes = max_bytes;
+        self
+    }
+
+    /// When `true`, omits tool output content from `RunEvent::ToolCallCompleted.output` (`None`).
+    pub fn with_hide_tool_event_output(mut self, hide: bool) -> Self {
+        self.hide_tool_event_output = hide;
+        self
+    }
+
+    /// Configures per-tool execution timeout (`None` disables the timeout). Defaults to 60 seconds.
+    pub fn with_tool_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.tool_timeout = timeout;
+        self
+    }
+
+    /// When `true` (default), strips tools on the final allowed turn (`turn == max_turns`) after
+    /// tool execution so the model synthesizes a final answer instead of failing the run.
+    pub fn with_graceful_max_turns(mut self, graceful: bool) -> Self {
+        self.graceful_max_turns = graceful;
+        self
+    }
+
+    /// Configures token pricing (USD per 1M input/output tokens) used to enforce `max_cost_usd`.
+    pub fn with_pricing(mut self, pricing: ModelPricing) -> Self {
+        self.pricing = Some(pricing);
         self
     }
 
@@ -342,6 +441,12 @@ impl Agent {
                 ))
             })?;
 
+        let stashed_vault = self
+            .vault_stash
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(checkpoint_id));
+
         let state: AgentCheckpointState = serde_json::from_value(cp.state_json)?;
         ctx.run_id = cp.run_id;
         ctx.session_id = cp.session_id;
@@ -353,8 +458,16 @@ impl Agent {
         let (tx, rx) = mpsc::channel::<Result<RunEvent, RagoError>>(128);
 
         tokio::spawn(async move {
-            let result =
-                execute_resumed_loop(&agent, &mut ctx, state, decision, feedback, &tx).await;
+            let result = execute_resumed_loop(
+                &agent,
+                &mut ctx,
+                state,
+                stashed_vault,
+                decision,
+                feedback,
+                &tx,
+            )
+            .await;
             handle_loop_result(&agent, &ctx, result, &tx).await;
         });
 
@@ -366,17 +479,25 @@ impl Agent {
 
     fn resolve_routed_model(
         &self,
+        ctx: &RunContext,
         provider_id: &str,
         model_id: &str,
     ) -> Result<Arc<dyn Model>, RagoError> {
-        if provider_id == self.model.provider_id() && model_id == self.model.model_id() {
+        let needs_dynamic_key = self
+            .providers
+            .as_ref()
+            .is_some_and(ProviderRegistry::has_api_key_resolver);
+        if !needs_dynamic_key
+            && provider_id == self.model.provider_id()
+            && model_id == self.model.model_id()
+        {
             return Ok(Arc::clone(&self.model));
         }
         if let Some(providers) = &self.providers {
             let mut spec = self.spec.model.clone();
             spec.provider = provider_id.to_string();
             spec.model_id = model_id.to_string();
-            return providers.resolve_model(&spec);
+            return providers.resolve_model_for_context(ctx, &spec);
         }
         Ok(Arc::clone(&self.model))
     }
@@ -388,15 +509,33 @@ impl Agent {
             AuditSink::new(self.storage.clone(), Arc::clone(&self.hooks.audit_exporter))
         }
     }
+
+    /// Returns a cloned copy of the agent's active `ToolRegistry` (useful for inspection & tests).
+    pub fn tools(&self) -> &ToolRegistry {
+        &self.tools
+    }
 }
 
 fn guardian_config_from_spec(spec: &AgentSpec) -> GuardianConfig {
+    let g = &spec.guardian;
     GuardianConfig {
         brand_name: spec.brand_name.clone(),
-        enable_mask_vault: spec.guardian.mask_pii,
-        enable_canary: spec.guardian.canary,
-        model_identity_action: ScrubAction::Rewrite,
+        holdback_bytes: g.holdback_bytes.unwrap_or(96),
+        flush_on_sentence_boundary: g.flush_on_sentence_boundary,
+        ngram_window_size: g.ngram_window_size,
+        ngram_min_matches: g.ngram_min_matches,
+        protected_instructions: g.protected_instructions.clone(),
+        enable_injection_guard: g.enable_injection_guard,
+        enable_mask_vault: g.mask_pii,
+        enable_canary: g.canary,
+        enable_ngram_guard: g.enable_ngram_guard,
+        model_identity_action: if g.block_model_identity {
+            ScrubAction::Rewrite
+        } else {
+            ScrubAction::Disabled
+        },
         unmask_policy: UnmaskPolicy::UnmaskAuthorized,
+        custom_injection_patterns: g.custom_injection_patterns.clone(),
         ..Default::default()
     }
 }
@@ -591,18 +730,24 @@ async fn execute_fresh_loop(
             .await?
     };
 
-    let user_msg = if input.attachments.is_empty() {
-        Message::user(user_text)
-    } else {
-        let mut parts = Vec::with_capacity(input.attachments.len() + 1);
-        parts.push(ContentPart::Text { text: user_text });
-        parts.extend(input.attachments);
-        Message::user_with_parts(parts)
-    };
-    if let Some(store) = &agent.storage {
-        append_scoped_message(store.as_ref(), ctx, &user_msg).await?;
+    // Append a User message only when message text or attachments are present (or history is empty),
+    // allowing `RunInput::from_messages(...)` ending in `Role::Tool`/`Role::System` to continue cleanly.
+    if !user_text.is_empty() || !input.attachments.is_empty() || messages.is_empty() {
+        let user_msg = if input.attachments.is_empty() {
+            Message::user(user_text)
+        } else {
+            let mut parts = Vec::with_capacity(input.attachments.len() + 1);
+            if !user_text.is_empty() {
+                parts.push(ContentPart::Text { text: user_text });
+            }
+            parts.extend(input.attachments);
+            Message::user_with_parts(parts)
+        };
+        if let Some(store) = &agent.storage {
+            append_scoped_message(store.as_ref(), ctx, &user_msg).await?;
+        }
+        messages.push(user_msg);
     }
-    messages.push(user_msg);
 
     let mut effective_budget = agent.spec.budget.clone();
     if let Some(v) = ctx
@@ -647,6 +792,8 @@ async fn execute_fresh_loop(
         budget,
         TokenUsage::default(),
         input.structured_output,
+        input.response_format,
+        input.frontend_tools,
         tx,
     )
     .await
@@ -656,6 +803,7 @@ async fn execute_resumed_loop(
     agent: &Agent,
     ctx: &mut RunContext,
     mut state: AgentCheckpointState,
+    stashed_vault: Option<MaskVaultSnapshot>,
     decision: ApprovalDecision,
     feedback: Option<String>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
@@ -667,6 +815,19 @@ async fn execute_resumed_loop(
             agent_id: agent.spec.id.clone(),
         }))
         .await;
+
+    // Build Guardian session early and restore any zeroizing in-memory MaskVault snapshot
+    // so approved tools with `allow_pii_unmask` still receive real PII values after HITL pause.
+    let guardian = agent.guardian_config.as_ref().map(|cfg| {
+        GuardedSession::new(
+            cfg.clone(),
+            &agent.spec.instructions,
+            agent.hooks.pii_detectors.clone(),
+        )
+    });
+    if let (Some(g), Some(snap)) = (&guardian, stashed_vault) {
+        g.import_vault_snapshot(snap).await;
+    }
 
     let audit_sink = agent.effective_audit_sink();
     let audit = AuditRecord::new(
@@ -713,6 +874,11 @@ async fn execute_resumed_loop(
                         tool_name: call.name.clone(),
                         is_error: true,
                         duration_ms: 0,
+                        output: if agent.hide_tool_event_output {
+                            None
+                        } else {
+                            Some(denied_msg.clone())
+                        },
                     }))
                     .await;
                 let msg = Message::tool_result(call.call_id, denied_msg, true);
@@ -723,19 +889,18 @@ async fn execute_resumed_loop(
             }
         }
         ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
-            // Execute the approved pending calls (first call was the one requiring approval).
-            execute_approved_tool_batch(agent, ctx, &pending, &mut state.messages, tx).await?;
+            // Execute the approved pending calls (with PII unmasking for authorized tools!).
+            execute_approved_tool_batch(
+                agent,
+                ctx,
+                guardian.as_ref(),
+                &pending,
+                &mut state.messages,
+                tx,
+            )
+            .await?;
         }
     }
-
-    // Fresh Guardian session in resumed process (placeholders not in RAM stay safely redacted).
-    let guardian = agent.guardian_config.as_ref().map(|cfg| {
-        GuardedSession::new(
-            cfg.clone(),
-            &agent.spec.instructions,
-            agent.hooks.pii_detectors.clone(),
-        )
-    });
 
     let budget = BudgetTracker::from_snapshot(state.budget_snapshot);
     run_turns(
@@ -746,6 +911,8 @@ async fn execute_resumed_loop(
         budget,
         state.total_usage,
         state.structured_output,
+        state.response_format,
+        state.frontend_tools,
         tx,
     )
     .await
@@ -760,11 +927,13 @@ async fn run_turns(
     budget: BudgetTracker,
     mut total_usage: TokenUsage,
     structured_output: Option<StructuredOutputSpec>,
+    response_format: Option<ResponseFormat>,
+    frontend_tools: Vec<ToolDefinition>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
     // Pre-filter tool definitions by `ctx.allowed_capabilities` so restricted sub-agents
     // never pay prompt schema tokens for tools they cannot call (runtime gate still enforces defense-in-depth).
-    let tool_defs: Vec<ToolDefinition> = agent
+    let mut tool_defs: Vec<ToolDefinition> = agent
         .tools
         .definitions()
         .into_iter()
@@ -773,12 +942,22 @@ async fn run_turns(
             None => true,
         })
         .collect();
+    let frontend_tool_names: HashSet<String> =
+        frontend_tools.iter().map(|t| t.name.clone()).collect();
+    for ft in &frontend_tools {
+        if !tool_defs.iter().any(|existing| existing.name == ft.name) {
+            tool_defs.push(ft.clone());
+        }
+    }
+
     let prompt_cache_key = format!("rago:{}:{}", ctx.tenant_id, agent.spec.id);
     let max_parallel = agent.spec.budget.max_parallel_tools.max(1);
+    let max_turns_limit = budget.snapshot().max_turns;
     let audit_sink = agent.effective_audit_sink();
 
     loop {
-        if ctx.cancel.is_cancelled() {
+        if ctx.cancel.is_cancelled() || tx.is_closed() {
+            ctx.cancel.cancel();
             return Err(RagoError::Cancelled);
         }
 
@@ -803,21 +982,43 @@ async fn run_turns(
             )
             .await?;
 
-        let active_model = agent.resolve_routed_model(&route.provider_id, &route.model_id)?;
+        let active_model = agent.resolve_routed_model(ctx, &route.provider_id, &route.model_id)?;
 
-        let effective_instructions = match &guardian {
+        // Graceful max_turns synthesis (#23): on the final allowed turn after tools were used,
+        // withhold tool schemas and instruct the model to synthesize a final answer from gathered data.
+        let is_graceful_final_synthesis = agent.graceful_max_turns
+            && max_turns_limit > 1
+            && turn == max_turns_limit
+            && messages.iter().any(|m| m.role == Role::Tool);
+
+        let mut effective_instructions = match &guardian {
             Some(g) => g.protected_system_prompt(&agent.spec.instructions),
             None => agent.spec.instructions.clone(),
         };
+        if is_graceful_final_synthesis {
+            effective_instructions.push_str(
+                "\n[Final turn: tool call budget reached. Provide your complete final answer now using only the information and tool results already gathered.]",
+            );
+        }
 
         let mut req = ModelRequest {
             model_id: route.model_id,
             instructions: Some(effective_instructions),
             messages: messages.clone(),
-            tools: tool_defs.clone(),
+            tools: if is_graceful_final_synthesis {
+                Vec::new()
+            } else {
+                tool_defs.clone()
+            },
             temperature: agent.spec.model.temperature,
             max_output_tokens: agent.spec.model.max_output_tokens,
+            top_p: agent.spec.model.top_p,
+            frequency_penalty: agent.spec.model.frequency_penalty,
+            presence_penalty: agent.spec.model.presence_penalty,
+            reasoning_effort: agent.spec.model.reasoning_effort.clone(),
+            extra_body: agent.spec.model.extra_body.clone(),
             structured_output: structured_output.clone(),
+            response_format: response_format.clone(),
             prompt_cache_key: Some(prompt_cache_key.clone()),
         };
 
@@ -832,10 +1033,15 @@ async fn run_turns(
 
         let model_started = Instant::now();
         let stream_cancel = ctx.cancel.child_token();
-        let raw_stream = match active_model
-            .generate_stream(req, stream_cancel.clone())
-            .await
-        {
+        let raw_stream_res = tokio::select! {
+            _ = tx.closed() => {
+                stream_cancel.cancel();
+                ctx.cancel.cancel();
+                return Err(RagoError::Cancelled);
+            }
+            res = active_model.generate_stream(req, stream_cancel.clone()) => res,
+        };
+        let raw_stream = match raw_stream_res {
             Ok(s) => s,
             Err(err) => {
                 for m in &agent.hooks.middlewares {
@@ -854,8 +1060,20 @@ async fn run_turns(
         let mut turn_thinking = String::new();
         let mut turn_tool_calls = Vec::new();
         let mut turn_usage = TokenUsage::default();
+        let mut turn_finish_reason: Option<String> = None;
 
-        while let Some(chunk_res) = model_stream.next().await {
+        loop {
+            let next_chunk = tokio::select! {
+                _ = tx.closed() => {
+                    stream_cancel.cancel();
+                    ctx.cancel.cancel();
+                    return Err(RagoError::Cancelled);
+                }
+                chunk = model_stream.next() => chunk,
+            };
+            let Some(chunk_res) = next_chunk else {
+                break;
+            };
             let chunk = match chunk_res {
                 Ok(c) => c,
                 Err(err) => {
@@ -866,22 +1084,42 @@ async fn run_turns(
                 }
             };
             if ctx.cancel.is_cancelled() {
+                stream_cancel.cancel();
                 return Err(RagoError::Cancelled);
             }
             match chunk {
                 ModelStreamChunk::ThinkingDelta(delta) => {
                     turn_thinking.push_str(&delta);
-                    let _ = tx.send(Ok(RunEvent::ThinkingDelta { text: delta })).await;
+                    if tx
+                        .send(Ok(RunEvent::ThinkingDelta { text: delta }))
+                        .await
+                        .is_err()
+                    {
+                        stream_cancel.cancel();
+                        ctx.cancel.cancel();
+                        return Err(RagoError::Cancelled);
+                    }
                 }
                 ModelStreamChunk::TextDelta(delta) => {
                     turn_text.push_str(&delta);
-                    let _ = tx.send(Ok(RunEvent::TextDelta { text: delta })).await;
+                    if tx
+                        .send(Ok(RunEvent::TextDelta { text: delta }))
+                        .await
+                        .is_err()
+                    {
+                        stream_cancel.cancel();
+                        ctx.cancel.cancel();
+                        return Err(RagoError::Cancelled);
+                    }
                 }
                 ModelStreamChunk::ToolCall(tc) => {
                     turn_tool_calls.push(tc);
                 }
                 ModelStreamChunk::Usage(u) => {
                     turn_usage.add_assign(u);
+                }
+                ModelStreamChunk::FinishReason(reason) => {
+                    turn_finish_reason = Some(reason);
                 }
                 ModelStreamChunk::Done => break,
             }
@@ -907,14 +1145,22 @@ async fn run_turns(
         }
 
         total_usage.add_assign(turn_usage);
-        budget.record_usage(turn_usage, 0.0)?;
-        if turn_usage.total_tokens > 0 {
-            let _ = tx
+        let turn_cost_usd = agent
+            .pricing
+            .map(|p| p.estimate_usd(&turn_usage))
+            .unwrap_or(0.0);
+        budget.record_usage(turn_usage, turn_cost_usd)?;
+        if (turn_usage.total_tokens > 0 || turn_cost_usd > 0.0)
+            && tx
                 .send(Ok(RunEvent::UsageUpdated {
                     usage: total_usage,
                     estimated_cost_usd: budget.snapshot().cost_usd_used,
                 }))
-                .await;
+                .await
+                .is_err()
+        {
+            ctx.cancel.cancel();
+            return Err(RagoError::Cancelled);
         }
 
         if turn_tool_calls.is_empty() {
@@ -931,13 +1177,15 @@ async fn run_turns(
             }
             messages.push(Message::assistant(turn_text.clone()));
 
+            let output_metadata = collect_output_metadata(ctx, turn_finish_reason.as_deref(), None);
+
             let raw_output = RunOutput {
                 run_id: ctx.run_id.clone(),
                 text: turn_text,
                 usage: total_usage,
                 turns: turn,
                 messages,
-                metadata: BTreeMap::new(),
+                metadata: output_metadata,
             };
             let finalized = agent
                 .hooks
@@ -969,7 +1217,9 @@ async fn run_turns(
         let mut assistant_parts = Vec::new();
         let mut stored_assistant_parts = Vec::new();
         if !turn_text.is_empty() {
-            assistant_parts.push(ContentPart::Text { text: turn_text });
+            assistant_parts.push(ContentPart::Text {
+                text: turn_text.clone(),
+            });
             stored_assistant_parts.push(ContentPart::Text {
                 text: stored_turn_text,
             });
@@ -984,19 +1234,49 @@ async fn run_turns(
             let mut stored_tc = tc.clone();
             stored_tc.arguments = args_redacted.clone();
             stored_assistant_parts.push(ContentPart::ToolCall(stored_tc));
-            let _ = tx
+            if tx
                 .send(Ok(RunEvent::ToolCallRequested {
                     call_id: tc.call_id.clone(),
                     tool_name: tc.name.clone(),
                     args_redacted,
                 }))
-                .await;
+                .await
+                .is_err()
+            {
+                ctx.cancel.cancel();
+                return Err(RagoError::Cancelled);
+            }
         }
         let stored_assistant_msg = Message::assistant_with_parts(stored_assistant_parts);
         if let Some(store) = &agent.storage {
             append_scoped_message(store.as_ref(), ctx, &stored_assistant_msg).await?;
         }
         messages.push(Message::assistant_with_parts(assistant_parts));
+
+        // Frontend/external tools (#3): if any requested tool is registered as a frontend tool
+        // for this run, pause cleanly and return pending tool calls to the client (CopilotKit HITL).
+        let pending_frontend_calls: Vec<ToolCallRequest> = turn_tool_calls
+            .iter()
+            .filter(|tc| frontend_tool_names.contains(&tc.name))
+            .cloned()
+            .collect();
+        if !pending_frontend_calls.is_empty() {
+            let output_metadata = collect_output_metadata(
+                ctx,
+                turn_finish_reason.as_deref().or(Some("tool_calls")),
+                Some(&pending_frontend_calls),
+            );
+            let output = RunOutput {
+                run_id: ctx.run_id.clone(),
+                text: turn_text,
+                usage: total_usage,
+                turns: turn,
+                messages,
+                metadata: output_metadata,
+            };
+            let _ = tx.send(Ok(RunEvent::RunCompleted { output })).await;
+            return Ok(());
+        }
 
         // Evaluate security policies, circuit breaker, and taint escalation BEFORE executing tools.
         let mut allowed_calls = Vec::new();
@@ -1128,7 +1408,15 @@ async fn run_turns(
             // Execute any already-approved earlier calls before pausing if desired, or keep simple:
             if !allowed_calls.is_empty() {
                 let mut temp_msgs = Vec::new();
-                execute_approved_tool_batch(agent, ctx, &allowed_calls, &mut temp_msgs, tx).await?;
+                execute_approved_tool_batch(
+                    agent,
+                    ctx,
+                    guardian.as_ref(),
+                    &allowed_calls,
+                    &mut temp_msgs,
+                    tx,
+                )
+                .await?;
                 for m in temp_msgs {
                     for part in m.content {
                         if let ContentPart::ToolResult {
@@ -1165,6 +1453,8 @@ async fn run_turns(
                 budget_snapshot: budget.snapshot(),
                 total_usage,
                 structured_output,
+                response_format,
+                frontend_tools,
                 approval_target_tool: target_tool.clone(),
                 approval_cache_key: cache_key,
             };
@@ -1191,6 +1481,14 @@ async fn run_turns(
                 ));
             }
 
+            // Stash zeroizing MaskVault snapshot in memory so approved tools can unmask PII on resume.
+            if let Some(g) = &guardian {
+                let snap = g.export_vault_snapshot().await;
+                if let Ok(mut stash) = agent.vault_stash.lock() {
+                    stash.insert(checkpoint_id.clone(), snap);
+                }
+            }
+
             let audit = AuditRecord::new(
                 &ctx.tenant_id,
                 &ctx.run_id,
@@ -1215,19 +1513,21 @@ async fn run_turns(
 
         // Emit denied tool results first.
         for (call, reason) in immediate_denied {
+            let denied_text = format!("Policy denied execution: {reason}");
             let _ = tx
                 .send(Ok(RunEvent::ToolCallCompleted {
                     call_id: call.call_id.clone(),
                     tool_name: call.name.clone(),
                     is_error: true,
                     duration_ms: 0,
+                    output: if agent.hide_tool_event_output {
+                        None
+                    } else {
+                        Some(denied_text.clone())
+                    },
                 }))
                 .await;
-            let msg = Message::tool_result(
-                call.call_id,
-                format!("Policy denied execution: {reason}"),
-                true,
-            );
+            let msg = Message::tool_result(call.call_id, denied_text, true);
             if let Some(store) = &agent.storage {
                 append_scoped_message(store.as_ref(), ctx, &msg).await?;
             }
@@ -1236,24 +1536,63 @@ async fn run_turns(
 
         // Execute all allowed tool calls in parallel batches.
         for batch in allowed_calls.chunks(max_parallel) {
-            execute_approved_tool_batch(agent, ctx, batch, &mut messages, tx).await?;
+            execute_approved_tool_batch(agent, ctx, guardian.as_ref(), batch, &mut messages, tx)
+                .await?;
         }
     }
+}
+
+fn collect_output_metadata(
+    ctx: &RunContext,
+    finish_reason: Option<&str>,
+    pending_frontend_calls: Option<&[ToolCallRequest]>,
+) -> BTreeMap<String, serde_json::Value> {
+    let mut meta = BTreeMap::new();
+    for key in [
+        "rago.retrieved_citations",
+        "rago.agui.state",
+        "rago.compliance.require_watermark",
+    ] {
+        if let Some(val) = ctx.metadata.get(key) {
+            meta.insert(key.to_string(), val.clone());
+        }
+    }
+    meta.insert(
+        "rago.data_classification".to_string(),
+        serde_json::json!(u8::from(ctx.data_classification)),
+    );
+    if let Some(fr) = finish_reason
+        && !fr.is_empty()
+    {
+        meta.insert("rago.finish_reason".to_string(), serde_json::json!(fr));
+    }
+    if let Some(calls) = pending_frontend_calls
+        && !calls.is_empty()
+        && let Ok(val) = serde_json::to_value(calls)
+    {
+        meta.insert("rago.pending_frontend_tool_calls".to_string(), val);
+    }
+    meta
 }
 
 async fn execute_approved_tool_batch(
     agent: &Agent,
     ctx: &mut RunContext,
+    guardian: Option<&GuardedSession>,
     batch: &[ToolCallRequest],
     messages: &mut Vec<Message>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
     let ctx_snapshot = ctx.clone();
+    let pii_unmask_allowlist = agent.spec.guardian.pii_unmask_tools.clone();
+    let tool_timeout = agent.tool_timeout;
     let futs = batch.iter().map(|tc| {
         let tools = agent.tools.clone();
         let middlewares = agent.hooks.middlewares.clone();
         let mut call = tc.clone();
         let call_ctx = ctx_snapshot.clone();
+        let guardian_ref = guardian.cloned();
+        let allowlist = pii_unmask_allowlist.clone();
         async move {
             let started = Instant::now();
             for mw in &middlewares {
@@ -1264,7 +1603,30 @@ async fn execute_approved_tool_batch(
                 }
             }
             let outcome = match tools.get(&call.name) {
-                Some(tool) => tool.execute(&call_ctx, call.arguments.clone()).await,
+                Some(tool) => {
+                    let def = tool.definition();
+                    let mut exec_args = call.arguments.clone();
+                    // Strip explicit `null` values for optional fields (#29).
+                    strip_null_optional_fields(&mut exec_args, &def.parameters_schema);
+                    // Unmask PII placeholders right before execution for authorized tools (#17).
+                    let can_unmask =
+                        tool.allow_pii_unmask() || allowlist.iter().any(|n| n == &call.name);
+                    if can_unmask && let Some(ref g) = guardian_ref {
+                        exec_args = g.unmask_tool_args(&exec_args).await;
+                    }
+                    if let Some(limit) = tool_timeout {
+                        match tokio::time::timeout(limit, tool.execute(&call_ctx, exec_args)).await
+                        {
+                            Ok(res) => res,
+                            Err(_) => Err(RagoError::ToolTimeout {
+                                tool: call.name.clone(),
+                                timeout_secs: limit.as_secs(),
+                            }),
+                        }
+                    } else {
+                        tool.execute(&call_ctx, exec_args).await
+                    }
+                }
                 None => Err(RagoError::ToolNotFound {
                     tool: call.name.clone(),
                 }),
@@ -1316,14 +1678,29 @@ async fn execute_approved_tool_batch(
             }
         }
 
-        let _ = tx
+        let event_output = if agent.hide_tool_event_output {
+            None
+        } else {
+            Some(truncate_tool_output_utf8(
+                tool_output.content.clone(),
+                agent.tool_event_output_max_bytes,
+            ))
+        };
+
+        if tx
             .send(Ok(RunEvent::ToolCallCompleted {
                 call_id: call.call_id.clone(),
                 tool_name: call.name.clone(),
                 is_error: tool_output.is_error,
                 duration_ms,
+                output: event_output,
             }))
-            .await;
+            .await
+            .is_err()
+        {
+            ctx.cancel.cancel();
+            return Err(RagoError::Cancelled);
+        }
 
         let content = truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
         let msg = Message::tool_result(call.call_id, content, tool_output.is_error);

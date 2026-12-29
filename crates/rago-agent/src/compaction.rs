@@ -231,11 +231,9 @@ impl AsyncContextCompactor for LlmSummarizationCompactor {
             model_id: self.summarizer.model_id().to_string(),
             instructions: Some(self.summary_prompt.clone()),
             messages: vec![Message::user(transcript)],
-            tools: Vec::new(),
             temperature: Some(0.1),
             max_output_tokens: Some(self.max_summary_tokens),
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
 
         match self.summarizer.generate(req).await {

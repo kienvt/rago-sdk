@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::injection::{InjectionGuard, InjectionVerdict};
 use crate::leak::{CanaryGuard, ModelIdentityScrubber, NgramLeakGuard, ScrubAction};
-use crate::mask_vault::{MaskVault, UnmaskPolicy, redact_sensitive_json};
+use crate::mask_vault::{MaskVault, MaskVaultSnapshot, UnmaskPolicy, redact_sensitive_json};
 #[cfg(feature = "ml-guard")]
 use crate::ml_guard::MlInjectionGuard;
 use crate::normalizer::Normalizer;
@@ -17,8 +17,11 @@ use crate::utf8::{floor_char_boundary, split_holdback, tail_within_bytes};
 pub struct GuardianConfig {
     pub brand_name: String,
     pub holdback_bytes: usize,
+    pub flush_on_sentence_boundary: bool,
     pub inspection_window_bytes: usize,
     pub ngram_window_size: usize,
+    pub ngram_min_matches: usize,
+    pub protected_instructions: Option<String>,
     pub enable_injection_guard: bool,
     pub enable_mask_vault: bool,
     pub enable_canary: bool,
@@ -26,6 +29,7 @@ pub struct GuardianConfig {
     pub model_identity_action: ScrubAction,
     pub unmask_policy: UnmaskPolicy,
     pub extra_internal_tokens: Vec<String>,
+    pub custom_injection_patterns: Vec<String>,
 }
 
 impl Default for GuardianConfig {
@@ -33,8 +37,11 @@ impl Default for GuardianConfig {
         Self {
             brand_name: "Rago AI".to_string(),
             holdback_bytes: 96,
+            flush_on_sentence_boundary: false,
             inspection_window_bytes: 512,
-            ngram_window_size: 5,
+            ngram_window_size: 6,
+            ngram_min_matches: 2,
+            protected_instructions: None,
             enable_injection_guard: true,
             enable_mask_vault: true,
             enable_canary: true,
@@ -42,6 +49,7 @@ impl Default for GuardianConfig {
             model_identity_action: ScrubAction::Rewrite,
             unmask_policy: UnmaskPolicy::UnmaskAuthorized,
             extra_internal_tokens: Vec::new(),
+            custom_injection_patterns: Vec::new(),
         }
     }
 }
@@ -73,18 +81,26 @@ impl GuardedSession {
         pii_plugins: Vec<Arc<dyn PiiDetectorPlugin>>,
     ) -> Self {
         let canary = CanaryGuard::generate();
-        let ngram = NgramLeakGuard::from_system_prompt(system_prompt, config.ngram_window_size);
+        let fingerprint_src = config
+            .protected_instructions
+            .as_deref()
+            .unwrap_or(system_prompt);
+        let ngram = NgramLeakGuard::from_system_prompt(fingerprint_src, config.ngram_window_size)
+            .with_min_matches(config.ngram_min_matches);
         let scrubber = ModelIdentityScrubber::new(
             &config.brand_name,
             config.model_identity_action,
             &config.extra_internal_tokens,
         );
         let vault = MaskVault::new().with_plugins(pii_plugins);
+        let injection = Arc::new(InjectionGuard::with_extra_patterns(
+            &config.custom_injection_patterns,
+        ));
 
         Self {
             config,
             normalizer: Normalizer,
-            injection: Arc::new(InjectionGuard::new()),
+            injection,
             #[cfg(feature = "ml-guard")]
             ml_guard: None,
             canary,
@@ -177,15 +193,36 @@ impl GuardedSession {
         redact_sensitive_json(args, Some(&mut vault))
     }
 
-    /// Wraps an LLM `ModelStreamChunk` stream with UTF-8 safe holdback (64–128B),
-    /// 512B rolling inspection window, Canary + N-gram + ModelIdentityScrubber checks,
-    /// `CancellationToken` immediate abort, and Selective Unmask/Redact.
+    /// Recursively unmasks `[[RAGO_...]]` placeholders inside JSON tool arguments for
+    /// authorized tools right before `Tool::execute`.
+    pub async fn unmask_tool_args(&self, args: &serde_json::Value) -> serde_json::Value {
+        let vault = self.vault.lock().await;
+        vault.unmask_json_value(args)
+    }
+
+    /// Exports a zeroizing in-memory vault snapshot (used across HITL pause/resume).
+    pub async fn export_vault_snapshot(&self) -> MaskVaultSnapshot {
+        let vault = self.vault.lock().await;
+        vault.export_snapshot()
+    }
+
+    /// Imports a previously exported zeroizing vault snapshot into this session.
+    pub async fn import_vault_snapshot(&self, snapshot: MaskVaultSnapshot) {
+        let mut vault = self.vault.lock().await;
+        vault.import_snapshot(snapshot);
+    }
+
+    /// Wraps an LLM `ModelStreamChunk` stream with configurable UTF-8 safe holdback
+    /// (`0` for minimal TTFT, or sentence-boundary flush), 512B rolling inspection window,
+    /// Canary + N-gram + ModelIdentityScrubber checks, `CancellationToken` immediate abort,
+    /// and Selective Unmask/Redact.
     pub fn guard_stream(
         &self,
         upstream: BoxStream<'static, Result<ModelStreamChunk, RagoError>>,
         cancel: CancellationToken,
     ) -> BoxStream<'static, Result<ModelStreamChunk, RagoError>> {
-        let holdback_bytes = self.config.holdback_bytes.clamp(64, 128);
+        let holdback_bytes = self.config.holdback_bytes;
+        let flush_on_sentence = self.config.flush_on_sentence_boundary;
         let window_bytes = self.config.inspection_window_bytes.max(256);
         let enable_canary = self.config.enable_canary;
         let enable_ngram = self.config.enable_ngram_guard;
@@ -313,12 +350,25 @@ impl GuardedSession {
                             pending = guard.unmask(&pending, unmask_policy);
                         }
 
-                        // Release only bytes strictly older than the UTF-8 safe holdback window.
-                        if pending.len() > holdback_bytes {
-                            let (prefix, suffix) = split_holdback(&pending, holdback_bytes);
-                            let safe_cut = adjust_for_open_placeholder(prefix);
+                        // Release safe bytes according to holdback_bytes (0 = immediate low-TTFT)
+                        // or sentence-boundary flush, always preserving UTF-8 & open placeholders.
+                        let emit_cut = if holdback_bytes == 0 {
+                            Some(adjust_for_open_placeholder(&pending))
+                        } else if pending.len() > holdback_bytes {
+                            let (prefix, _) = split_holdback(&pending, holdback_bytes);
+                            Some(adjust_for_open_placeholder(prefix))
+                        } else if flush_on_sentence {
+                            find_sentence_boundary_cut(&pending)
+                                .map(|cut| adjust_for_open_placeholder(&pending[..cut]))
+                        } else {
+                            None
+                        };
+
+                        if let Some(safe_cut) = emit_cut
+                            && safe_cut > 0
+                        {
                             let to_emit = pending[..safe_cut].to_string();
-                            let remainder = format!("{}{}", &prefix[safe_cut..], suffix);
+                            let remainder = pending[safe_cut..].to_string();
                             pending = remainder;
 
                             if !to_emit.is_empty()
@@ -349,6 +399,15 @@ impl GuardedSession {
                     }
                     ModelStreamChunk::Usage(u) => {
                         if tx.send(Ok(ModelStreamChunk::Usage(u))).await.is_err() {
+                            return;
+                        }
+                    }
+                    ModelStreamChunk::FinishReason(reason) => {
+                        if tx
+                            .send(Ok(ModelStreamChunk::FinishReason(reason)))
+                            .await
+                            .is_err()
+                        {
                             return;
                         }
                     }
@@ -475,6 +534,21 @@ fn adjust_for_open_placeholder(prefix: &str) -> usize {
         return floor_char_boundary(prefix, idx);
     }
     prefix.len()
+}
+
+/// Finds the byte end of the latest sentence boundary (`. `, `! `, `? `, `\n`) in `text`,
+/// aligned strictly to a UTF-8 character boundary.
+fn find_sentence_boundary_cut(text: &str) -> Option<usize> {
+    let mut best: Option<usize> = None;
+    for pat in ["\n", ". ", "! ", "? "] {
+        if let Some(idx) = text.rfind(pat) {
+            let end = idx + pat.len();
+            if text.is_char_boundary(end) {
+                best = Some(best.map_or(end, |b| b.max(end)));
+            }
+        }
+    }
+    best
 }
 
 #[cfg(test)]

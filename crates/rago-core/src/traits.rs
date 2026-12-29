@@ -40,6 +40,12 @@ pub trait EmbeddingModel: Send + Sync {
 pub trait Tool: Send + Sync {
     fn definition(&self) -> ToolDefinition;
 
+    /// Whether this tool is authorized to receive unmasked PII arguments from `MaskVault`
+    /// immediately before execution. Defaults to `false` (least privilege).
+    fn allow_pii_unmask(&self) -> bool {
+        false
+    }
+
     async fn execute(
         &self,
         ctx: &RunContext,

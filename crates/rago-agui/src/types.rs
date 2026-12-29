@@ -51,13 +51,116 @@ fn default_function_type() -> String {
     "function".to_string()
 }
 
+/// Multimodal input content block per AG-UI 1.0 spec (CopilotKit text + binary image/file).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AgUiInputContent {
+    Text {
+        text: String,
+    },
+    Binary {
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
+    },
+}
+
+/// Polymorphic AG-UI message content accepting either a plain string or an array of multimodal parts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgUiMessageContent {
+    Text(String),
+    Parts(Vec<AgUiInputContent>),
+}
+
+impl AgUiMessageContent {
+    /// Extracts concatenated plain text content (ignoring binary attachments).
+    pub fn text_only(&self) -> String {
+        match self {
+            Self::Text(s) => s.clone(),
+            Self::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    AgUiInputContent::Text { text } => Some(text.as_str()),
+                    AgUiInputContent::Binary { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// Converts AG-UI text & binary parts into `rago_core::ContentPart` items.
+    pub fn to_content_parts(&self) -> Vec<rago_core::ContentPart> {
+        match self {
+            Self::Text(s) => {
+                if s.is_empty() {
+                    Vec::new()
+                } else {
+                    vec![rago_core::ContentPart::Text { text: s.clone() }]
+                }
+            }
+            Self::Parts(parts) => parts
+                .iter()
+                .map(|p| match p {
+                    AgUiInputContent::Text { text } => {
+                        rago_core::ContentPart::Text { text: text.clone() }
+                    }
+                    AgUiInputContent::Binary {
+                        mime_type,
+                        url,
+                        data,
+                        filename,
+                        ..
+                    } => {
+                        if mime_type.starts_with("image/") {
+                            rago_core::ContentPart::Image {
+                                url: url.clone(),
+                                base64: data.clone(),
+                                mime_type: mime_type.clone(),
+                            }
+                        } else {
+                            rago_core::ContentPart::File {
+                                filename: filename
+                                    .clone()
+                                    .unwrap_or_else(|| "attachment.bin".to_string()),
+                                mime_type: mime_type.clone(),
+                                base64: data.clone(),
+                                url: url.clone(),
+                            }
+                        }
+                    }
+                })
+                .collect(),
+        }
+    }
+}
+
+impl From<String> for AgUiMessageContent {
+    fn from(value: String) -> Self {
+        Self::Text(value)
+    }
+}
+
+impl From<&str> for AgUiMessageContent {
+    fn from(value: &str) -> Self {
+        Self::Text(value.to_string())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgUiMessage {
     pub id: String,
     pub role: AgUiRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<AgUiMessageContent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +174,18 @@ impl AgUiMessage {
         Self {
             id: id.into(),
             role: AgUiRole::User,
-            content: Some(content.into()),
+            content: Some(AgUiMessageContent::Text(content.into())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
+    pub fn user_parts(id: impl Into<String>, parts: Vec<AgUiInputContent>) -> Self {
+        Self {
+            id: id.into(),
+            role: AgUiRole::User,
+            content: Some(AgUiMessageContent::Parts(parts)),
             name: None,
             tool_calls: None,
             tool_call_id: None,
@@ -82,10 +196,25 @@ impl AgUiMessage {
         Self {
             id: id.into(),
             role: AgUiRole::Assistant,
-            content: Some(content.into()),
+            content: Some(AgUiMessageContent::Text(content.into())),
             name: None,
             tool_calls: None,
             tool_call_id: None,
+        }
+    }
+
+    pub fn tool(
+        id: impl Into<String>,
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            role: AgUiRole::Tool,
+            content: Some(AgUiMessageContent::Text(content.into())),
+            name: None,
+            tool_calls: None,
+            tool_call_id: Some(tool_call_id.into()),
         }
     }
 }

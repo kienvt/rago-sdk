@@ -104,8 +104,8 @@ fn translator_brackets_thinking_text_tool_calls_and_hitl_in_valid_order() {
         .collect();
 
     assert_eq!(types[0], "RUN_STARTED");
-    assert!(types.contains(&"THINKING_START".to_string()));
-    assert!(types.contains(&"THINKING_END".to_string()));
+    assert!(types.contains(&"REASONING_START".to_string()));
+    assert!(types.contains(&"REASONING_END".to_string()));
     assert!(types.contains(&"TEXT_MESSAGE_START".to_string()));
     assert!(types.contains(&"TEXT_MESSAGE_END".to_string()));
     assert!(types.contains(&"TOOL_CALL_START".to_string()));

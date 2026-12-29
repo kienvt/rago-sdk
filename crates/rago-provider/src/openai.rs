@@ -6,7 +6,7 @@ use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     ContentPart, EmbeddingModel, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk,
-    ProviderErrorCode, RagoError, Role, TokenUsage, ToolCallRequest,
+    ProviderErrorCode, RagoError, ResponseFormat, Role, TokenUsage, ToolCallRequest,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -24,7 +24,16 @@ pub struct OpenAiConfig {
     pub api_key: String,
     pub base_url: String,
     pub model_id: String,
+    /// Per-request timeout applied to non-streaming calls (`generate`, `embed`).
     pub timeout: Duration,
+    /// TCP/TLS connection timeout.
+    pub connect_timeout: Duration,
+    /// Idle timeout between SSE chunks on streaming calls (no whole-stream cap).
+    pub stream_idle_timeout: Duration,
+    /// Normalize tool schemas for OpenAI strict mode (default `true` for Responses API).
+    pub strict_tool_schemas: bool,
+    /// Optional externally supplied `reqwest::Client` to share connection pools.
+    pub http_client: Option<Client>,
     pub retry: RetryPolicy,
 }
 
@@ -35,6 +44,9 @@ impl std::fmt::Debug for OpenAiConfig {
             .field("base_url", &self.base_url)
             .field("model_id", &self.model_id)
             .field("timeout", &self.timeout)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("strict_tool_schemas", &self.strict_tool_schemas)
             .finish()
     }
 }
@@ -45,7 +57,11 @@ impl OpenAiConfig {
             api_key: api_key.into(),
             base_url: DEFAULT_OPENAI_BASE_URL.to_string(),
             model_id: model_id.into(),
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(120),
+            connect_timeout: Duration::from_secs(15),
+            stream_idle_timeout: Duration::from_secs(60),
+            strict_tool_schemas: true,
+            http_client: None,
             retry: RetryPolicy::default(),
         }
     }
@@ -59,6 +75,26 @@ impl OpenAiConfig {
         self.retry = retry;
         self
     }
+
+    pub fn with_http_client(mut self, client: Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    pub fn with_connect_timeout(mut self, timeout: Duration) -> Self {
+        self.connect_timeout = timeout;
+        self
+    }
+
+    pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
+        self.stream_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_strict_tool_schemas(mut self, strict: bool) -> Self {
+        self.strict_tool_schemas = strict;
+        self
+    }
 }
 
 /// Default OpenAI Responses API (`/v1/responses`) driver.
@@ -69,15 +105,19 @@ pub struct OpenAiResponsesModel {
 
 impl OpenAiResponsesModel {
     pub fn new(config: OpenAiConfig) -> Result<Self, RagoError> {
-        let client = Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(|_| {
-                RagoError::provider(
-                    ProviderErrorCode::UpstreamUnavailable,
-                    "failed to initialize HTTP client",
-                )
-            })?;
+        let client = match config.http_client.clone() {
+            Some(c) => c,
+            None => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(config.connect_timeout)
+                .build()
+                .map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::UpstreamUnavailable,
+                        "failed to initialize HTTP client",
+                    )
+                })?,
+        };
         Ok(Self { client, config })
     }
 
@@ -96,6 +136,7 @@ impl OpenAiResponsesModel {
         url: &str,
         body: &Value,
         cancel: &CancellationToken,
+        per_request_timeout: Option<Duration>,
     ) -> Result<reqwest::Response, RagoError> {
         let mut attempt = 0u32;
         loop {
@@ -103,12 +144,34 @@ impl OpenAiResponsesModel {
                 return Err(RagoError::Cancelled);
             }
 
-            let req_fut = self
+            let mut req_builder = self
                 .client
                 .post(url)
                 .bearer_auth(&self.config.api_key)
-                .json(body)
-                .send();
+                .json(body);
+            if let Some(t) = per_request_timeout {
+                req_builder = req_builder.timeout(t);
+            }
+
+            let req_fut = async {
+                if per_request_timeout.is_some() {
+                    req_builder
+                        .send()
+                        .await
+                        .map_err(|e| scrub_transport_error(&e))
+                } else {
+                    match tokio::time::timeout(self.config.stream_idle_timeout, req_builder.send())
+                        .await
+                    {
+                        Ok(Ok(r)) => Ok(r),
+                        Ok(Err(e)) => Err(scrub_transport_error(&e)),
+                        Err(_) => Err(RagoError::provider(
+                            ProviderErrorCode::Timeout,
+                            "model backend response headers timed out",
+                        )),
+                    }
+                }
+            };
 
             let resp_res = tokio::select! {
                 _ = cancel.cancelled() => return Err(RagoError::Cancelled),
@@ -132,7 +195,14 @@ impl OpenAiResponsesModel {
                     return Err(scrub_http_status(status));
                 }
                 Err(err) => {
-                    let retryable = err.is_timeout() || err.is_connect();
+                    let retryable = matches!(
+                        err,
+                        RagoError::Provider {
+                            code: ProviderErrorCode::Timeout
+                                | ProviderErrorCode::UpstreamUnavailable,
+                            ..
+                        }
+                    );
                     if retryable && attempt < self.config.retry.max_retries {
                         if !self.config.retry.sleep_before_retry(attempt, cancel).await {
                             return Err(RagoError::Cancelled);
@@ -140,17 +210,18 @@ impl OpenAiResponsesModel {
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    return Err(scrub_transport_error(&err));
+                    return Err(err);
                 }
             }
         }
     }
 }
 
-pub(crate) fn build_responses_payload(
+pub(crate) fn build_responses_payload_with_opts(
     req: &ModelRequest,
     default_model: &str,
     stream: bool,
+    strict_tool_schemas: bool,
 ) -> Value {
     let model = if req.model_id.trim().is_empty() {
         default_model
@@ -181,6 +252,14 @@ pub(crate) fn build_responses_payload(
         if let Some(max_tokens) = req.max_output_tokens {
             obj.insert("max_output_tokens".to_string(), json!(max_tokens));
         }
+        if let Some(top_p) = req.top_p {
+            obj.insert("top_p".to_string(), json!(top_p));
+        }
+        if let Some(ref effort) = req.reasoning_effort
+            && !effort.trim().is_empty()
+        {
+            obj.insert("reasoning".to_string(), json!({ "effort": effort }));
+        }
         if let Some(cache_key) = &req.prompt_cache_key
             && !cache_key.trim().is_empty()
         {
@@ -193,12 +272,14 @@ pub(crate) fn build_responses_payload(
                 .iter()
                 .map(|t| {
                     let mut params = t.parameters_schema.clone();
-                    normalize_strict_json_schema(&mut params);
+                    if strict_tool_schemas {
+                        normalize_strict_json_schema(&mut params);
+                    }
                     json!({
                         "type": "function",
                         "name": t.name,
                         "description": t.description,
-                        "strict": true,
+                        "strict": strict_tool_schemas,
                         "parameters": params,
                     })
                 })
@@ -207,7 +288,36 @@ pub(crate) fn build_responses_payload(
             obj.insert("tool_choice".to_string(), json!("auto"));
         }
 
-        if let Some(structured) = &req.structured_output {
+        if let Some(ref fmt) = req.response_format {
+            match fmt {
+                ResponseFormat::JsonObject => {
+                    obj.insert(
+                        "text".to_string(),
+                        json!({ "format": { "type": "json_object" } }),
+                    );
+                }
+                ResponseFormat::Raw(raw) => {
+                    obj.insert("text".to_string(), json!({ "format": raw }));
+                }
+                ResponseFormat::JsonSchema(structured) => {
+                    let mut schema = structured.schema.clone();
+                    if structured.strict {
+                        normalize_strict_json_schema(&mut schema);
+                    }
+                    obj.insert(
+                        "text".to_string(),
+                        json!({
+                            "format": {
+                                "type": "json_schema",
+                                "name": structured.name,
+                                "strict": structured.strict,
+                                "schema": schema,
+                            }
+                        }),
+                    );
+                }
+            }
+        } else if let Some(structured) = &req.structured_output {
             let mut schema = structured.schema.clone();
             if structured.strict {
                 normalize_strict_json_schema(&mut schema);
@@ -223,6 +333,12 @@ pub(crate) fn build_responses_payload(
                     }
                 }),
             );
+        }
+
+        if let Some(ref extra) = req.extra_body {
+            for (k, v) in extra {
+                obj.insert(k.clone(), v.clone());
+            }
         }
     }
 
@@ -462,9 +578,16 @@ impl Model for OpenAiResponsesModel {
     #[tracing::instrument(skip_all, fields(provider = "openai"))]
     async fn generate(&self, req: ModelRequest) -> Result<ModelResponse, RagoError> {
         let url = self.endpoint("/v1/responses");
-        let payload = build_responses_payload(&req, &self.config.model_id, false);
+        let payload = build_responses_payload_with_opts(
+            &req,
+            &self.config.model_id,
+            false,
+            self.config.strict_tool_schemas,
+        );
         let cancel = CancellationToken::new();
-        let resp = self.send_with_retry(&url, &payload, &cancel).await?;
+        let resp = self
+            .send_with_retry(&url, &payload, &cancel, Some(self.config.timeout))
+            .await?;
         let json_body: Value = resp.json().await.map_err(|_| {
             RagoError::provider(
                 ProviderErrorCode::InvalidResponse,
@@ -481,11 +604,17 @@ impl Model for OpenAiResponsesModel {
         cancel: CancellationToken,
     ) -> Result<BoxStream<'static, Result<ModelStreamChunk, RagoError>>, RagoError> {
         let url = self.endpoint("/v1/responses");
-        let payload = build_responses_payload(&req, &self.config.model_id, true);
-        let resp = self.send_with_retry(&url, &payload, &cancel).await?;
+        let payload = build_responses_payload_with_opts(
+            &req,
+            &self.config.model_id,
+            true,
+            self.config.strict_tool_schemas,
+        );
+        let resp = self.send_with_retry(&url, &payload, &cancel, None).await?;
 
         let (tx, rx) = mpsc::channel::<Result<ModelStreamChunk, RagoError>>(64);
         let byte_stream = resp.bytes_stream();
+        let idle_timeout = self.config.stream_idle_timeout;
 
         tokio::spawn(async move {
             let mut event_stream = byte_stream.eventsource();
@@ -498,7 +627,18 @@ impl Model for OpenAiResponsesModel {
                         let _ = tx.send(Err(RagoError::Cancelled)).await;
                         return;
                     }
-                    evt = event_stream.next() => evt,
+                    timed = tokio::time::timeout(idle_timeout, event_stream.next()) => match timed {
+                        Ok(evt) => evt,
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(RagoError::provider(
+                                    ProviderErrorCode::Timeout,
+                                    "model backend SSE stream idle timeout",
+                                )))
+                                .await;
+                            return;
+                        }
+                    },
                 };
 
                 let Some(evt_res) = next_evt else {
@@ -677,6 +817,14 @@ impl Model for OpenAiResponsesModel {
                         }
                     }
                     "response.completed" | "response.done" => {
+                        if let Some(status) =
+                            data.pointer("/response/status").and_then(Value::as_str)
+                            && !status.is_empty()
+                        {
+                            let _ = tx
+                                .send(Ok(ModelStreamChunk::FinishReason(status.to_string())))
+                                .await;
+                        }
                         let usage_val = data
                             .get("response")
                             .and_then(|r| r.get("usage"))
@@ -685,6 +833,17 @@ impl Model for OpenAiResponsesModel {
                         if tx.send(Ok(ModelStreamChunk::Usage(usage))).await.is_err() {
                             return;
                         }
+                        let _ = tx.send(Ok(ModelStreamChunk::Done)).await;
+                        emitted_done = true;
+                    }
+                    "response.incomplete" => {
+                        let reason = data
+                            .pointer("/response/incomplete_details/reason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("length");
+                        let _ = tx
+                            .send(Ok(ModelStreamChunk::FinishReason(reason.to_string())))
+                            .await;
                         let _ = tx.send(Ok(ModelStreamChunk::Done)).await;
                         emitted_done = true;
                     }
@@ -702,7 +861,12 @@ impl Model for OpenAiResponsesModel {
             }
 
             if !emitted_done {
-                let _ = tx.send(Ok(ModelStreamChunk::Done)).await;
+                let _ = tx
+                    .send(Err(RagoError::provider(
+                        ProviderErrorCode::StreamInterrupted,
+                        "model backend stream ended before response.completed",
+                    )))
+                    .await;
             }
         });
 
@@ -723,15 +887,20 @@ pub struct OpenAiEmbeddingModel {
 
 impl OpenAiEmbeddingModel {
     pub fn new(config: OpenAiConfig, dimensions: Option<usize>) -> Result<Self, RagoError> {
-        let client = Client::builder()
-            .timeout(config.timeout)
-            .build()
-            .map_err(|_| {
-                RagoError::provider(
-                    ProviderErrorCode::UpstreamUnavailable,
-                    "failed to initialize HTTP client",
-                )
-            })?;
+        let client = match config.http_client.clone() {
+            Some(c) => c,
+            None => Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(config.connect_timeout)
+                .timeout(config.timeout)
+                .build()
+                .map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::UpstreamUnavailable,
+                        "failed to initialize HTTP client",
+                    )
+                })?,
+        };
         Ok(Self {
             client,
             config,

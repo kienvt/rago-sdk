@@ -54,10 +54,7 @@ fn sample_spec(id: &str) -> AgentSpec {
         model: ModelSpec {
             provider: "openai".to_string(),
             model_id: "mock-1".to_string(),
-            base_url: None,
-            api_key_env: None,
-            temperature: None,
-            max_output_tokens: None,
+            ..Default::default()
         },
         tools: vec!["deploy_config".to_string()],
         mcp_servers: vec![],

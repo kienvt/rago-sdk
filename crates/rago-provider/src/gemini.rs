@@ -24,6 +24,9 @@ pub struct GeminiConfig {
     pub thinking_budget: Option<u32>,
     pub retry: RetryPolicy,
     pub timeout_secs: u64,
+    pub connect_timeout_secs: u64,
+    pub stream_idle_timeout_secs: u64,
+    pub http_client: Option<reqwest::Client>,
 }
 
 impl std::fmt::Debug for GeminiConfig {
@@ -45,7 +48,25 @@ impl GeminiConfig {
             thinking_budget: None,
             retry: RetryPolicy::default(),
             timeout_secs: 120,
+            connect_timeout_secs: 15,
+            stream_idle_timeout_secs: 60,
+            http_client: None,
         }
+    }
+
+    pub fn with_http_client(mut self, client: reqwest::Client) -> Self {
+        self.http_client = Some(client);
+        self
+    }
+
+    pub fn with_connect_timeout_secs(mut self, secs: u64) -> Self {
+        self.connect_timeout_secs = secs;
+        self
+    }
+
+    pub fn with_stream_idle_timeout_secs(mut self, secs: u64) -> Self {
+        self.stream_idle_timeout_secs = secs;
+        self
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
@@ -74,15 +95,19 @@ pub struct GeminiModel {
 
 impl GeminiModel {
     pub fn new(cfg: GeminiConfig) -> Result<Self, RagoError> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_secs))
-            .build()
-            .map_err(|_| {
-                RagoError::provider(
-                    ProviderErrorCode::UpstreamUnavailable,
-                    "failed initializing model HTTP client",
-                )
-            })?;
+        let client = match cfg.http_client.clone() {
+            Some(c) => c,
+            None => reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(cfg.connect_timeout_secs))
+                .build()
+                .map_err(|_| {
+                    RagoError::provider(
+                        ProviderErrorCode::UpstreamUnavailable,
+                        "failed initializing model HTTP client",
+                    )
+                })?,
+        };
         Ok(Self { cfg, client })
     }
 
@@ -125,6 +150,9 @@ impl GeminiModel {
         let mut gen_cfg = serde_json::Map::new();
         if let Some(temp) = req.temperature {
             gen_cfg.insert("temperature".to_string(), json!(temp));
+        }
+        if let Some(top_p) = req.top_p {
+            gen_cfg.insert("topP".to_string(), json!(top_p));
         }
         if let Some(max_out) = req.max_output_tokens {
             gen_cfg.insert("maxOutputTokens".to_string(), json!(max_out));
@@ -170,6 +198,11 @@ impl GeminiModel {
                     "tools".to_string(),
                     json!([{ "functionDeclarations": decls }]),
                 );
+            }
+            if let Some(ref extra) = req.extra_body {
+                for (k, v) in extra {
+                    obj.insert(k.clone(), v.clone());
+                }
             }
         }
         body
@@ -275,6 +308,7 @@ impl Model for GeminiModel {
         let byte_stream = resp.bytes_stream().eventsource();
 
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<ModelStreamChunk, RagoError>>(64);
+        let idle_timeout = Duration::from_secs(self.cfg.stream_idle_timeout_secs);
         tokio::spawn(async move {
             let mut stream = byte_stream;
             let mut usage = TokenUsage::default();
@@ -286,7 +320,18 @@ impl Model for GeminiModel {
                         let _ = tx.send(Err(RagoError::Cancelled)).await;
                         return;
                     }
-                    item = stream.next() => item,
+                    timed = tokio::time::timeout(idle_timeout, stream.next()) => match timed {
+                        Ok(item) => item,
+                        Err(_) => {
+                            let _ = tx
+                                .send(Err(RagoError::provider(
+                                    ProviderErrorCode::Timeout,
+                                    "model SSE stream idle timeout",
+                                )))
+                                .await;
+                            return;
+                        }
+                    },
                 };
                 let Some(ev_res) = next_item else {
                     break;
@@ -310,6 +355,16 @@ impl Model for GeminiModel {
                 let Ok(val) = serde_json::from_str::<Value>(data) else {
                     continue;
                 };
+
+                if let Some(fr) = val
+                    .pointer("/candidates/0/finishReason")
+                    .and_then(Value::as_str)
+                    && !fr.is_empty()
+                {
+                    let _ = tx
+                        .send(Ok(ModelStreamChunk::FinishReason(fr.to_string())))
+                        .await;
+                }
 
                 if let Some(u) = val.get("usageMetadata") {
                     usage.prompt_tokens = u

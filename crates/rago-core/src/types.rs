@@ -285,7 +285,16 @@ fn default_true() -> bool {
     true
 }
 
+/// Flexible structured/JSON response format specification for LLM backends.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ResponseFormat {
+    JsonSchema(StructuredOutputSpec),
+    JsonObject,
+    Raw(serde_json::Value),
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ModelRequest {
     pub model_id: String,
     pub instructions: Option<String>,
@@ -294,7 +303,19 @@ pub struct ModelRequest {
     pub tools: Vec<ToolDefinition>,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     pub structured_output: Option<StructuredOutputSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
     /// Optional deterministic routing key for provider-side prompt caching (e.g., OpenAI `prompt_cache_key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
@@ -317,6 +338,7 @@ pub enum ModelStreamChunk {
     TextDelta(String),
     ToolCall(ToolCallRequest),
     Usage(TokenUsage),
+    FinishReason(String),
     Done,
 }
 
@@ -403,6 +425,13 @@ pub struct RunInput {
     pub attachments: Vec<ContentPart>,
     #[serde(default)]
     pub structured_output: Option<StructuredOutputSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<ResponseFormat>,
+    /// Ephemeral frontend/external tools registered only for this run.
+    /// When the model invokes one of these tools, the runtime pauses and returns the
+    /// pending tool call(s) so the client can execute them and resume on the next turn.
+    #[serde(default)]
+    pub frontend_tools: Vec<ToolDefinition>,
     /// Internal trust flag: when `false` (default for all untrusted client/HTTP/AG-UI inputs),
     /// any `Role::System` message inside `history` is rejected by the runtime.
     #[serde(skip)]
@@ -416,12 +445,38 @@ impl RunInput {
             history: Vec::new(),
             attachments: Vec::new(),
             structured_output: None,
+            response_format: None,
+            frontend_tools: Vec::new(),
+            trust_system_history: false,
+        }
+    }
+
+    /// Creates a `RunInput` continuing directly from an existing ordered message list
+    /// (e.g. ending in `Role::Tool` or `Role::System`) without appending an empty `User` message.
+    pub fn from_messages(messages: Vec<Message>) -> Self {
+        Self {
+            message: String::new(),
+            history: messages,
+            attachments: Vec::new(),
+            structured_output: None,
+            response_format: None,
+            frontend_tools: Vec::new(),
             trust_system_history: false,
         }
     }
 
     pub fn with_history(mut self, history: Vec<Message>) -> Self {
         self.history = history;
+        self
+    }
+
+    pub fn with_frontend_tools(mut self, tools: Vec<ToolDefinition>) -> Self {
+        self.frontend_tools = tools;
+        self
+    }
+
+    pub fn with_response_format(mut self, format: ResponseFormat) -> Self {
+        self.response_format = Some(format);
         self
     }
 
@@ -474,6 +529,23 @@ pub struct RunOutput {
     pub messages: Vec<Message>,
     #[serde(default)]
     pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+impl RunOutput {
+    /// Returns the provider-reported `finish_reason` (e.g. `"stop"`, `"length"`, `"tool_calls"`).
+    pub fn finish_reason(&self) -> Option<&str> {
+        self.metadata
+            .get("rago.finish_reason")
+            .and_then(serde_json::Value::as_str)
+    }
+
+    /// Returns frontend/external tool calls awaiting client execution, if the run paused for them.
+    pub fn pending_frontend_tool_calls(&self) -> Vec<ToolCallRequest> {
+        self.metadata
+            .get("rago.pending_frontend_tool_calls")
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

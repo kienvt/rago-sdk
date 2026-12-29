@@ -168,11 +168,9 @@ impl EvalJudge for LlmRubricJudge {
                 "You are an impartial evaluation judge. Respond ONLY with valid JSON.".to_string(),
             ),
             messages: vec![Message::user(prompt)],
-            tools: Vec::new(),
             temperature: Some(0.0),
             max_output_tokens: Some(256),
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
         let resp = self.model.generate(req).await?;
         let trimmed = resp.text.trim();

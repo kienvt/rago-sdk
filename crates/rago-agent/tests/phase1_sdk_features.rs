@@ -23,10 +23,7 @@ fn basic_spec(id: &str, guardian_enabled: bool) -> AgentSpec {
         model: ModelSpec {
             provider: "openai".to_string(),
             model_id: "mock-model".to_string(),
-            base_url: None,
-            api_key_env: None,
-            temperature: None,
-            max_output_tokens: None,
+            ..Default::default()
         },
         tools: Vec::new(),
         mcp_servers: Vec::new(),

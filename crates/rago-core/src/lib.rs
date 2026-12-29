@@ -21,13 +21,14 @@ pub use hooks::{
 };
 pub use mock::{MockModel, MockTurn};
 pub use spec::{
-    AgentSpec, BudgetSpec, GuardianSpec, ModelSpec, TeamModeSpec, TeamSpec, WorkflowSpec,
+    AgentSpec, BudgetSpec, GuardianSpec, ModelPricing, ModelSpec, TeamModeSpec, TeamSpec,
+    WorkflowSpec,
 };
 pub use traits::{EmbeddingModel, Member, Model, Storage, Tool};
 pub use types::{
     AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,
-    ModelRequest, ModelResponse, ModelStreamChunk, Principal, Role, RunCheckpoint, RunContext,
-    RunInput, RunOutput, SessionOwner, StructuredOutputSpec, TaintLevel, TokenUsage,
+    ModelRequest, ModelResponse, ModelStreamChunk, Principal, ResponseFormat, Role, RunCheckpoint,
+    RunContext, RunInput, RunOutput, SessionOwner, StructuredOutputSpec, TaintLevel, TokenUsage,
     ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
 };
 
@@ -135,13 +136,8 @@ model:
         cancel.cancel();
         let req = ModelRequest {
             model_id: "gpt-5-mini".to_string(),
-            instructions: None,
             messages: vec![Message::user("hi")],
-            tools: vec![],
-            temperature: None,
-            max_output_tokens: None,
-            structured_output: None,
-            prompt_cache_key: None,
+            ..Default::default()
         };
         assert!(matches!(
             mock.generate_stream(req, cancel).await,
