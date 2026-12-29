@@ -7,8 +7,8 @@ use futures::Future;
 use futures::future::join_all;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    Member, Message, RagoError, RunCheckpoint, RunContext, RunEvent, RunInput, RunOutput, Storage,
-    TokenUsage, WorkflowSpec,
+    DataClassification, Member, Message, RagoError, RunCheckpoint, RunContext, RunEvent, RunInput,
+    RunOutput, Storage, TaintLevel, TokenUsage, WorkflowSpec,
 };
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,12 @@ pub struct WorkflowState<S> {
     pub completed_steps: BTreeSet<String>,
     #[serde(default)]
     pub total_usage: TokenUsage,
+    /// Monotonic taint level propagated across workflow steps (S10).
+    #[serde(default)]
+    pub taint: TaintLevel,
+    /// High-water mark data classification propagated across workflow steps (S10).
+    #[serde(default)]
+    pub data_classification: DataClassification,
 }
 
 impl<S> WorkflowState<S> {
@@ -33,6 +39,8 @@ impl<S> WorkflowState<S> {
             step_outputs: BTreeMap::new(),
             completed_steps: BTreeSet::new(),
             total_usage: TokenUsage::default(),
+            taint: TaintLevel::Trusted,
+            data_classification: DataClassification::Level1Public,
         }
     }
 }
@@ -293,8 +301,11 @@ where
             match step {
                 Step::Agent { id, member, prompt } | Step::Team { id, member, prompt } => {
                     let msg = prompt(&state);
+                    let mut step_ctx = ctx.clone();
+                    step_ctx.elevate_taint(state.taint);
+                    step_ctx.elevate_data_classification(state.data_classification);
                     let out = if let Some(ref sender) = tx {
-                        let mut stream = member.run_stream(ctx.clone(), RunInput::new(msg)).await?;
+                        let mut stream = member.run_stream(step_ctx, RunInput::new(msg)).await?;
                         let mut final_out = None;
                         while let Some(evt_res) = stream.next().await {
                             let evt = evt_res?;
@@ -315,8 +326,24 @@ where
                             ))
                         })?
                     } else {
-                        member.run(ctx.clone(), RunInput::new(msg)).await?
+                        member.run(step_ctx, RunInput::new(msg)).await?
                     };
+                    if let Some(child_taint) = out
+                        .metadata
+                        .get("rago.taint")
+                        .and_then(|v| serde_json::from_value::<TaintLevel>(v.clone()).ok())
+                    {
+                        state.taint = state.taint.max(child_taint);
+                    }
+                    if let Some(raw_dc) = out
+                        .metadata
+                        .get("rago.data_classification")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|n| u8::try_from(n).ok())
+                        .and_then(|n| DataClassification::try_from(n).ok())
+                    {
+                        state.data_classification = state.data_classification.max(raw_dc);
+                    }
                     state.total_usage.add_assign(out.usage);
                     state.step_outputs.insert(id.clone(), out.text);
                     state.completed_steps.insert(qualified_id);
@@ -358,6 +385,9 @@ where
                         for c in b.completed_steps {
                             merged.completed_steps.insert(c);
                         }
+                        merged.taint = merged.taint.max(b.taint);
+                        merged.data_classification =
+                            merged.data_classification.max(b.data_classification);
                         // Add only each branch's delta usage on top of base.
                         let delta_prompt = b
                             .total_usage
@@ -403,6 +433,9 @@ where
                         for c in b.completed_steps {
                             merged.completed_steps.insert(c);
                         }
+                        merged.taint = merged.taint.max(b.taint);
+                        merged.data_classification =
+                            merged.data_classification.max(b.data_classification);
                         let delta_prompt = b
                             .total_usage
                             .prompt_tokens

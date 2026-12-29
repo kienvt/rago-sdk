@@ -10,8 +10,9 @@ pub use audit::AuditSink;
 pub use budget::{BudgetSnapshot, BudgetTracker};
 pub use circuit_breaker::CircuitBreaker;
 pub use policy::{
-    ApprovalDecision, PolicyAction, PolicyDecision, PolicyEvaluation, PolicyGate,
-    SessionApprovalCache,
+    ApprovalDecision, ApprovalScope, ParsedShellSegments, PolicyAction, PolicyDecision,
+    PolicyEvaluation, PolicyGate, SessionApprovalCache, normalize_policy_path,
+    split_shell_segments,
 };
 pub use taint::{apply_taint_escalation, is_taint_sensitive};
 

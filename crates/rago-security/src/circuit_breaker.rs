@@ -1,8 +1,12 @@
+use std::collections::HashMap;
 use std::hash::Hasher;
 use std::sync::Mutex;
 
 use ahash::AHasher;
 use rago_core::RagoError;
+
+const DEFAULT_RUN_KEY: &str = "_default";
+const MAX_TRACKED_RUNS: usize = 4096;
 
 #[derive(Debug, Default)]
 struct BreakerState {
@@ -12,11 +16,12 @@ struct BreakerState {
 }
 
 /// Prevents infinite tool-call loops and cascading tool error storms.
+/// State is strictly isolated per `run_id` so concurrent users/sessions never trip each other.
 #[derive(Debug)]
 pub struct CircuitBreaker {
     max_identical_calls: u32,
     max_consecutive_errors: u32,
-    state: Mutex<BreakerState>,
+    states: Mutex<HashMap<String, BreakerState>>,
 }
 
 impl Default for CircuitBreaker {
@@ -30,17 +35,34 @@ impl CircuitBreaker {
         Self {
             max_identical_calls: max_identical_calls.max(1),
             max_consecutive_errors: max_consecutive_errors.max(1),
-            state: Mutex::new(BreakerState::default()),
+            states: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Checks whether invoking `(tool_name, args)` trips the repeated-call circuit breaker.
+    /// Checks whether invoking `(tool_name, args)` trips the repeated-call circuit breaker
+    /// within the default (unscoped) bucket. Prefer `check_call_for_run` in multi-run runtimes.
     pub fn check_call(&self, tool_name: &str, args: &serde_json::Value) -> Result<(), RagoError> {
+        self.check_call_for_run(DEFAULT_RUN_KEY, tool_name, args)
+    }
+
+    /// Checks whether invoking `(tool_name, args)` trips the repeated-call circuit breaker
+    /// strictly inside `run_id`.
+    pub fn check_call_for_run(
+        &self,
+        run_id: &str,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> Result<(), RagoError> {
         let h = hash_tool_call(tool_name, args);
-        let mut guard = self
-            .state
+        let mut map = self
+            .states
             .lock()
             .map_err(|_| RagoError::Internal("circuit breaker lock poisoned".to_string()))?;
+
+        if map.len() >= MAX_TRACKED_RUNS && !map.contains_key(run_id) {
+            map.clear();
+        }
+        let guard = map.entry(run_id.to_string()).or_default();
 
         if guard.last_call_hash == Some(h) {
             guard.identical_streak += 1;
@@ -58,12 +80,21 @@ impl CircuitBreaker {
         Ok(())
     }
 
-    /// Records the execution outcome of a tool call to track consecutive error streaks.
+    /// Records the execution outcome of a tool call in the default bucket.
     pub fn record_outcome(&self, is_error: bool) -> Result<(), RagoError> {
-        let mut guard = self
-            .state
+        self.record_outcome_for_run(DEFAULT_RUN_KEY, is_error)
+    }
+
+    /// Records the execution outcome of a tool call strictly inside `run_id`.
+    pub fn record_outcome_for_run(&self, run_id: &str, is_error: bool) -> Result<(), RagoError> {
+        let mut map = self
+            .states
             .lock()
             .map_err(|_| RagoError::Internal("circuit breaker lock poisoned".to_string()))?;
+        if map.len() >= MAX_TRACKED_RUNS && !map.contains_key(run_id) {
+            map.clear();
+        }
+        let guard = map.entry(run_id.to_string()).or_default();
         if is_error {
             guard.consecutive_errors += 1;
             if guard.consecutive_errors >= self.max_consecutive_errors {
@@ -76,6 +107,13 @@ impl CircuitBreaker {
             guard.consecutive_errors = 0;
         }
         Ok(())
+    }
+
+    /// Releases per-run state once a run completes, pauses, or fails.
+    pub fn clear_run(&self, run_id: &str) {
+        if let Ok(mut map) = self.states.lock() {
+            map.remove(run_id);
+        }
     }
 }
 

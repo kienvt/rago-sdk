@@ -249,7 +249,7 @@ impl Tool for SearchKnowledgeTool {
                     .to_string(),
             parameters_schema: schema,
             capabilities: vec![ToolCapability::ReadFs],
-            default_taint: TaintLevel::Trusted,
+            default_taint: TaintLevel::Untrusted,
         }
     }
 
@@ -277,7 +277,7 @@ impl Tool for SearchKnowledgeTool {
             .await?;
 
         let (max_class, citations) = extract_hits_compliance_metadata(&hits);
-        let mut output = ToolOutput::ok(serde_json::to_string_pretty(&hits)?);
+        let mut output = ToolOutput::untrusted(serde_json::to_string_pretty(&hits)?);
         if let Some(level) = max_class {
             output.metadata.insert(
                 "max_data_classification".to_string(),

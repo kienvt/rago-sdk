@@ -119,7 +119,7 @@ impl Tool for ReadFileTool {
             description: "Read a text file inside the workspace root jail.".to_string(),
             parameters_schema: schema_value::<ReadFileArgs>(),
             capabilities: vec![ToolCapability::ReadFs],
-            default_taint: TaintLevel::Trusted,
+            default_taint: TaintLevel::Untrusted,
         }
     }
 
@@ -157,7 +157,7 @@ impl Tool for ReadFileTool {
         };
 
         let processed = process_output(&sliced, self.0.max_output_bytes, Some(&self.0.spill_dir));
-        Ok(ToolOutput::ok(processed.text))
+        Ok(ToolOutput::untrusted(processed.text))
     }
 }
 
@@ -405,7 +405,7 @@ impl Tool for GrepSearchTool {
                 .to_string(),
             parameters_schema: schema_value::<GrepSearchArgs>(),
             capabilities: vec![ToolCapability::ReadFs],
-            default_taint: TaintLevel::Trusted,
+            default_taint: TaintLevel::Untrusted,
         }
     }
 
@@ -459,7 +459,7 @@ impl Tool for GrepSearchTool {
 
         let raw = hits.join("\n");
         let processed = process_output(&raw, self.0.max_output_bytes, Some(&self.0.spill_dir));
-        Ok(ToolOutput::ok(processed.text))
+        Ok(ToolOutput::untrusted(processed.text))
     }
 }
 
@@ -491,7 +491,7 @@ impl Tool for ExecCommandTool {
             description: "Execute a shell command inside the isolated OS sandbox with AST inspection and env scrubbing.".to_string(),
             parameters_schema: schema_value::<ExecCommandArgs>(),
             capabilities: vec![ToolCapability::ExecShell],
-            default_taint: TaintLevel::Trusted,
+            default_taint: TaintLevel::Untrusted,
         }
     }
 
@@ -506,7 +506,7 @@ impl Tool for ExecCommandTool {
                 reason: e.to_string(),
             })?;
 
-        // 1. Inspect command via `tree-sitter-bash` AST before running.
+        // 1. Inspect command via `tree-sitter-bash` AST before running (S13: reject both Deny and Ask!).
         let ast_report = BashAstInspector::inspect(&parsed.command)?;
         if let Some(policy) = &self.0.shell_policy {
             for simple_cmd in &ast_report.simple_commands {
@@ -515,13 +515,23 @@ impl Tool for ExecCommandTool {
                     capabilities: vec![ToolCapability::ExecShell],
                     target_paths: ast_report.redirections.clone(),
                     command_line: Some(simple_cmd.clone()),
+                    scope: None,
                 };
                 let eval = policy.evaluate(&action, None);
-                if eval.decision == PolicyDecision::Deny {
-                    return Err(RagoError::PolicyDenied(format!(
-                        "shell AST policy denied '{}': {}",
-                        simple_cmd, eval.reason
-                    )));
+                match eval.decision {
+                    PolicyDecision::Deny => {
+                        return Err(RagoError::PolicyDenied(format!(
+                            "shell AST policy denied '{}': {}",
+                            simple_cmd, eval.reason
+                        )));
+                    }
+                    PolicyDecision::Ask => {
+                        return Err(RagoError::PolicyDenied(format!(
+                            "shell AST policy requires explicit approval for '{}': {}",
+                            simple_cmd, eval.reason
+                        )));
+                    }
+                    PolicyDecision::Allow => {}
                 }
             }
         }
@@ -571,7 +581,7 @@ impl Tool for ExecCommandTool {
                 exec_out.backend, exec_out.exit_code, exec_out.timed_out, processed.text
             ),
             is_error: exec_out.exit_code != 0 || exec_out.timed_out,
-            taint: TaintLevel::Trusted,
+            taint: TaintLevel::Untrusted,
             metadata: BTreeMap::new(),
         };
         out.metadata

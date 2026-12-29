@@ -608,7 +608,10 @@ async fn run_tasks(
     team_budget: &BudgetTracker,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<RunOutput, RagoError> {
+    let run_key = parent_ctx.run_id.clone();
     let board = if let Some(shared) = &team.shared_task_board {
+        // S11: Initialize a fresh isolated board scoped strictly to this run_id!
+        shared.init_run(&run_key).await;
         shared.clone()
     } else {
         let initial_tasks = if team.tasks.is_empty() {
@@ -623,14 +626,16 @@ async fn run_tasks(
         } else {
             team.tasks.clone()
         };
-        SharedTaskBoard::new(initial_tasks)?
+        let b = SharedTaskBoard::new(initial_tasks)?;
+        b.init_run(&run_key).await;
+        b
     };
 
     let mut total_usage = TokenUsage::default();
     let mut total_turns = 0u32;
 
-    while !board.all_finished().await {
-        let wave = board.ready_tasks().await;
+    while !board.all_finished_for_run(&run_key).await {
+        let wave = board.ready_tasks_for_run(&run_key).await;
         if wave.is_empty() {
             return Err(RagoError::Internal(
                 "TaskBoard deadlocked with unresolved dependencies".to_string(),
@@ -639,22 +644,26 @@ async fn run_tasks(
 
         let mut futs = Vec::with_capacity(wave.len());
         for (idx, task) in wave.into_iter().enumerate() {
-            board.mark_claimed(&task.id).await;
+            board.mark_claimed_for_run(&run_key, &task.id).await;
             let member = task
                 .assignee_id
                 .as_deref()
                 .and_then(|id| team.member(id))
                 .unwrap_or_else(|| Arc::clone(&team.members[idx % team.members.len()]));
 
-            let child_ctx = derive_child_context(
+            let mut child_ctx = derive_child_context(
                 parent_ctx,
                 team.allowed_capabilities.as_ref(),
                 member.capabilities(),
                 team_budget,
                 team.max_nesting_depth,
             )?;
+            child_ctx.metadata.insert(
+                crate::tasks::TEAM_RUN_ID_KEY.to_string(),
+                serde_json::json!(run_key),
+            );
 
-            let dep_ctx = board.dependency_context(&task).await;
+            let dep_ctx = board.dependency_context_for_run(&run_key, &task).await;
             let brief = if dep_ctx.is_empty() {
                 format!("Task [{}]: {}", task.id, task.description)
             } else {
@@ -687,10 +696,12 @@ async fn run_tasks(
                     charge_child_output(team_budget, &out)?;
                     total_usage.add_assign(out.usage);
                     total_turns = total_turns.saturating_add(out.turns);
-                    board.mark_done(&task_id, out.text).await;
+                    board.mark_done_for_run(&run_key, &task_id, out.text).await;
                 }
                 Err(err) => {
-                    board.mark_failed(&task_id, err.to_string()).await;
+                    board
+                        .mark_failed_for_run(&run_key, &task_id, err.to_string())
+                        .await;
                     return Err(err);
                 }
             }
@@ -698,7 +709,7 @@ async fn run_tasks(
     }
 
     let summary = board
-        .items()
+        .items_for_run(&run_key)
         .await
         .into_iter()
         .map(|t| format!("[{}]: {}", t.id, t.output.unwrap_or_default()))

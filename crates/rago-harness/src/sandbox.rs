@@ -292,21 +292,67 @@ impl SandboxBackend for BubblewrapSandbox {
     }
 }
 
+/// Fail-closed sandbox returned when no native OS sandbox (`sandbox-exec` / `bwrap`) is installed
+/// on the host (S12). Callers that explicitly want unsandboxed host execution must opt in with
+/// `DirectSandbox`.
+#[derive(Debug, Clone)]
+pub struct UnavailableSandbox {
+    pub reason: String,
+}
+
+impl UnavailableSandbox {
+    pub fn new(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+        }
+    }
+}
+
+#[async_trait]
+impl SandboxBackend for UnavailableSandbox {
+    fn backend_name(&self) -> &'static str {
+        "unavailable"
+    }
+
+    async fn exec(
+        &self,
+        _spec: SandboxExecSpec,
+        _cancel: CancellationToken,
+    ) -> Result<SandboxExecOutput, RagoError> {
+        Err(RagoError::PolicyDenied(format!(
+            "OS sandbox unavailable (fail-closed): {}. Install bwrap/sandbox-exec or explicitly configure DirectSandbox for local development.",
+            self.reason
+        )))
+    }
+}
+
 /// Selects the strongest native OS sandbox available on the current host.
+/// Fails closed with `UnavailableSandbox` if neither macOS Seatbelt nor Linux Bubblewrap is present (S12).
 pub fn default_os_sandbox() -> std::sync::Arc<dyn SandboxBackend> {
     #[cfg(target_os = "macos")]
     {
         if Path::new("/usr/bin/sandbox-exec").exists() {
             return std::sync::Arc::new(SeatbeltSandbox);
         }
+        std::sync::Arc::new(UnavailableSandbox::new(
+            "/usr/bin/sandbox-exec not found on macOS host",
+        ))
     }
     #[cfg(target_os = "linux")]
     {
-        if Path::new("/usr/bin/bwrap").exists() {
+        if Path::new("/usr/bin/bwrap").exists() || Path::new("/bin/bwrap").exists() {
             return std::sync::Arc::new(BubblewrapSandbox);
         }
+        std::sync::Arc::new(UnavailableSandbox::new(
+            "bubblewrap (bwrap) binary not found on Linux host",
+        ))
     }
-    std::sync::Arc::new(DirectSandbox)
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        std::sync::Arc::new(UnavailableSandbox::new(
+            "no supported native OS sandbox on this platform",
+        ))
+    }
 }
 
 pub(crate) async fn exec_process_group(

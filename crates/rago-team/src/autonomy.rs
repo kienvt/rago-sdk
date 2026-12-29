@@ -222,7 +222,19 @@ impl Tool for DelegateToMemberTool {
             turns: out.turns,
         });
 
-        Ok(ToolOutput::ok(out.text))
+        let child_taint = out
+            .metadata
+            .get("rago.taint")
+            .and_then(|v| serde_json::from_value::<TaintLevel>(v.clone()).ok())
+            .unwrap_or(TaintLevel::Trusted);
+        let mut tool_out = ToolOutput::ok(out.text);
+        tool_out.taint = ctx.taint.max(child_taint);
+        if let Some(dc) = out.metadata.get("rago.data_classification") {
+            tool_out
+                .metadata
+                .insert("max_data_classification".to_string(), dc.clone());
+        }
+        Ok(tool_out)
     }
 }
 
@@ -234,10 +246,15 @@ pub struct HandoffRequest {
     pub handoff_message: Option<String>,
 }
 
-/// Shared signal mailbox connecting `HandoffTool` instances to a `SwarmRunner`.
+/// Metadata key carrying the owning `SwarmRunner` run ID so `HandoffTool` signals stay strictly
+/// isolated per concurrent Swarm run (S11).
+pub const SWARM_RUN_ID_KEY: &str = "rago.swarm.run_id";
+const DEFAULT_HANDOFF_RUN_KEY: &str = "_default";
+
+/// Per-run isolated signal mailbox connecting `HandoffTool` instances to a `SwarmRunner` (S11).
 #[derive(Debug, Clone, Default)]
 pub struct HandoffSignal {
-    inner: Arc<RwLock<Option<HandoffRequest>>>,
+    inner: Arc<RwLock<HashMap<String, HandoffRequest>>>,
 }
 
 impl HandoffSignal {
@@ -246,15 +263,31 @@ impl HandoffSignal {
     }
 
     pub async fn set(&self, req: HandoffRequest) {
-        *self.inner.write().await = Some(req);
+        self.set_for_run(DEFAULT_HANDOFF_RUN_KEY, req).await;
+    }
+
+    pub async fn set_for_run(&self, run_id: impl Into<String>, req: HandoffRequest) {
+        self.inner.write().await.insert(run_id.into(), req);
     }
 
     pub async fn take(&self) -> Option<HandoffRequest> {
-        self.inner.write().await.take()
+        self.take_for_run(DEFAULT_HANDOFF_RUN_KEY).await
+    }
+
+    pub async fn take_for_run(&self, run_id: &str) -> Option<HandoffRequest> {
+        self.inner.write().await.remove(run_id)
     }
 
     pub async fn peek(&self) -> Option<HandoffRequest> {
-        self.inner.read().await.clone()
+        self.peek_for_run(DEFAULT_HANDOFF_RUN_KEY).await
+    }
+
+    pub async fn peek_for_run(&self, run_id: &str) -> Option<HandoffRequest> {
+        self.inner.read().await.get(run_id).cloned()
+    }
+
+    pub async fn clear_run(&self, run_id: &str) {
+        self.inner.write().await.remove(run_id);
     }
 }
 
@@ -456,12 +489,20 @@ impl Tool for HandoffTool {
 
         match &self.mode {
             HandoffMode::Signal(signal) => {
+                let run_key = ctx
+                    .metadata
+                    .get(SWARM_RUN_ID_KEY)
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&ctx.run_id);
                 signal
-                    .set(HandoffRequest {
-                        target_member_id: target_id.to_string(),
-                        reason: reason.clone(),
-                        handoff_message: context_summary,
-                    })
+                    .set_for_run(
+                        run_key,
+                        HandoffRequest {
+                            target_member_id: target_id.to_string(),
+                            reason: reason.clone(),
+                            handoff_message: context_summary,
+                        },
+                    )
                     .await;
                 Ok(ToolOutput::ok(format!(
                     "Handoff to '{target_id}' scheduled (reason: {reason})."
@@ -481,7 +522,14 @@ impl Tool for HandoffTool {
                     self.budget.record_turn()?;
                 }
                 self.budget.record_usage(out.usage, 0.0)?;
-                Ok(ToolOutput::ok(out.text))
+                let child_taint = out
+                    .metadata
+                    .get("rago.taint")
+                    .and_then(|v| serde_json::from_value::<TaintLevel>(v.clone()).ok())
+                    .unwrap_or(TaintLevel::Trusted);
+                let mut tool_out = ToolOutput::ok(out.text);
+                tool_out.taint = ctx.taint.max(child_taint);
+                Ok(tool_out)
             }
         }
     }
@@ -661,9 +709,9 @@ async fn execute_swarm(
         }))
         .await;
 
-    // Clear stale signals and reset trace for this run.
-    let _ = swarm.signal.take().await;
-    swarm.trace.write().await.clear();
+    // Clear any stale signal strictly for THIS run_id (never touches concurrent runs!).
+    let swarm_run_id = parent_ctx.run_id.clone();
+    swarm.signal.clear_run(&swarm_run_id).await;
 
     let swarm_budget = BudgetTracker::from_spec(&swarm.budget_spec);
     let mut current_id = swarm.entry_member_id.clone();
@@ -671,9 +719,12 @@ async fn execute_swarm(
     let mut current_msg = input.message.clone();
     let mut total_usage = TokenUsage::default();
     let mut total_turns = 0u32;
+    let mut local_trace: Vec<String> = Vec::new();
+    let mut effective_taint = parent_ctx.taint;
 
     for hop in 0..=swarm.max_handoffs {
         if parent_ctx.cancel.is_cancelled() {
+            swarm.signal.clear_run(&swarm_run_id).await;
             return Err(RagoError::Cancelled);
         }
 
@@ -683,15 +734,19 @@ async fn execute_swarm(
             ))
         })?;
 
-        swarm.trace.write().await.push(current_id.clone());
+        local_trace.push(current_id.clone());
 
-        let child_ctx = derive_child_context(
+        let mut child_ctx = derive_child_context(
             &parent_ctx,
             swarm.allowed_capabilities.as_ref(),
             member.capabilities(),
             &swarm_budget,
             swarm.max_nesting_depth,
         )?;
+        child_ctx.elevate_taint(effective_taint);
+        child_ctx
+            .metadata
+            .insert(SWARM_RUN_ID_KEY.to_string(), json!(swarm_run_id));
         let child_input = match swarm.context_mode {
             SwarmContextMode::FullHistory => {
                 RunInput::new(current_msg.clone()).with_history(history.clone())
@@ -703,6 +758,14 @@ async fn execute_swarm(
             run_member_with_forwarding(&parent_ctx.run_id, member, child_ctx, child_input, tx)
                 .await?;
 
+        if let Some(child_taint) = out
+            .metadata
+            .get("rago.taint")
+            .and_then(|v| serde_json::from_value::<TaintLevel>(v.clone()).ok())
+        {
+            effective_taint = effective_taint.max(child_taint);
+        }
+
         for _ in 0..out.turns.max(1) {
             swarm_budget.record_turn()?;
         }
@@ -713,14 +776,16 @@ async fn execute_swarm(
         history.push(Message::user(current_msg.clone()));
         history.push(Message::assistant(format!("[{current_id}]: {}", out.text)));
 
-        if let Some(req) = swarm.signal.take().await {
+        if let Some(req) = swarm.signal.take_for_run(&swarm_run_id).await {
             if hop >= swarm.max_handoffs {
+                swarm.signal.clear_run(&swarm_run_id).await;
                 return Err(RagoError::BudgetExceeded(format!(
                     "swarm exceeded max_handoffs ({}) while transferring to '{}'",
                     swarm.max_handoffs, req.target_member_id
                 )));
             }
             if !swarm.members.contains_key(&req.target_member_id) {
+                swarm.signal.clear_run(&swarm_run_id).await;
                 return Err(RagoError::InvalidSpec(format!(
                     "swarm handoff requested unknown member '{}'",
                     req.target_member_id
@@ -738,10 +803,12 @@ async fn execute_swarm(
                 ),
             };
         } else {
-            let trace_snapshot = swarm.trace.read().await.clone();
+            swarm.signal.clear_run(&swarm_run_id).await;
+            *swarm.trace.write().await = local_trace.clone();
             let mut metadata = BTreeMap::new();
-            metadata.insert("rago.swarm.trace".to_string(), json!(trace_snapshot));
+            metadata.insert("rago.swarm.trace".to_string(), json!(local_trace));
             metadata.insert("rago.swarm.final_member".to_string(), json!(current_id));
+            metadata.insert("rago.taint".to_string(), json!(effective_taint));
 
             let _ = tx
                 .send(Ok(RunEvent::TextDelta {

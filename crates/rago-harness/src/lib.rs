@@ -21,8 +21,8 @@ pub use jobs::{JobManager, JobSnapshot, JobState};
 pub use output::{ProcessedOutput, process_output, strip_ansi};
 pub use sandbox::{
     BubblewrapSandbox, DirectSandbox, SandboxBackend, SandboxExecOutput, SandboxExecSpec,
-    SeatbeltSandbox, build_bubblewrap_args, build_seatbelt_profile, default_os_sandbox,
-    scrubbed_env,
+    SeatbeltSandbox, UnavailableSandbox, build_bubblewrap_args, build_seatbelt_profile,
+    default_os_sandbox, scrubbed_env,
 };
 pub use tools::{
     EditFileTool, ExecCommandTool, GrepSearchTool, HarnessContext, JobKillTool, JobStatusTool,

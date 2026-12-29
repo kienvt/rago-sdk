@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -270,21 +270,143 @@ impl TaskBoard {
     }
 }
 
+/// Metadata key carrying the parent `Team` run ID so `AddTaskTool`/`ListTasksTool`/`ReopenTaskTool`
+/// always operate on the isolated per-run `TaskBoard` (S11).
+pub const TEAM_RUN_ID_KEY: &str = "rago.team.run_id";
+const DEFAULT_BOARD_RUN_KEY: &str = "_default";
+
 /// Thread-safe shared `TaskBoard` handle enabling live dynamic re-planning during `TeamMode::Tasks`.
+/// Each `Team` run gets its own isolated board instance keyed by `run_id` so concurrent or
+/// sequential runs never leak tasks or return stale results from previous runs (S11).
 #[derive(Debug, Clone, Default)]
 pub struct SharedTaskBoard {
-    inner: Arc<RwLock<TaskBoard>>,
+    template: Arc<TaskBoard>,
+    runs: Arc<RwLock<HashMap<String, TaskBoard>>>,
+    last_run_id: Arc<RwLock<Option<String>>>,
 }
 
 impl SharedTaskBoard {
     pub fn new(items: Vec<TaskItem>) -> Result<Self, RagoError> {
+        let mut clean_items = items;
+        for item in &mut clean_items {
+            item.status = TaskStatus::Pending;
+            item.output = None;
+        }
+        let template = TaskBoard::new(clean_items)?;
+        let mut runs = HashMap::new();
+        runs.insert(DEFAULT_BOARD_RUN_KEY.to_string(), template.clone());
         Ok(Self {
-            inner: Arc::new(RwLock::new(TaskBoard::new(items)?)),
+            template: Arc::new(template),
+            runs: Arc::new(RwLock::new(runs)),
+            last_run_id: Arc::new(RwLock::new(None)),
         })
     }
 
+    /// Initializes a fresh, clean `TaskBoard` snapshot strictly scoped to `run_id`.
+    pub async fn init_run(&self, run_id: &str) {
+        let mut fresh = (*self.template).clone();
+        for task in fresh.tasks.values_mut() {
+            task.status = TaskStatus::Pending;
+            task.output = None;
+        }
+        self.runs.write().await.insert(run_id.to_string(), fresh);
+        *self.last_run_id.write().await = Some(run_id.to_string());
+    }
+
+    fn resolve_run_key(ctx: &RunContext) -> String {
+        ctx.metadata
+            .get(TEAM_RUN_ID_KEY)
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| ctx.run_id.clone())
+    }
+
+    pub async fn add_task_for_run(&self, run_id: &str, item: TaskItem) -> Result<(), RagoError> {
+        let mut runs = self.runs.write().await;
+        let board = runs
+            .entry(run_id.to_string())
+            .or_insert_with(|| (*self.template).clone());
+        board.add_task(item)
+    }
+
+    pub async fn reopen_task_for_run(
+        &self,
+        run_id: &str,
+        id: &str,
+        new_description: Option<String>,
+    ) -> Result<(), RagoError> {
+        let mut runs = self.runs.write().await;
+        let board = runs
+            .entry(run_id.to_string())
+            .or_insert_with(|| (*self.template).clone());
+        board.reopen_task(id, new_description)
+    }
+
+    pub async fn cancel_task_for_run(&self, run_id: &str, id: &str) -> Result<(), RagoError> {
+        let mut runs = self.runs.write().await;
+        let board = runs
+            .entry(run_id.to_string())
+            .or_insert_with(|| (*self.template).clone());
+        board.cancel_task(id)
+    }
+
+    pub async fn ready_tasks_for_run(&self, run_id: &str) -> Vec<TaskItem> {
+        let runs = self.runs.read().await;
+        runs.get(run_id)
+            .map(TaskBoard::ready_tasks)
+            .unwrap_or_else(|| self.template.ready_tasks())
+    }
+
+    pub async fn mark_claimed_for_run(&self, run_id: &str, id: &str) {
+        let mut runs = self.runs.write().await;
+        if let Some(board) = runs.get_mut(run_id) {
+            board.mark_claimed(id);
+        }
+    }
+
+    pub async fn mark_done_for_run(&self, run_id: &str, id: &str, output: String) {
+        let mut runs = self.runs.write().await;
+        if let Some(board) = runs.get_mut(run_id) {
+            board.mark_done(id, output);
+        }
+    }
+
+    pub async fn mark_failed_for_run(&self, run_id: &str, id: &str, err: String) {
+        let mut runs = self.runs.write().await;
+        if let Some(board) = runs.get_mut(run_id) {
+            board.mark_failed(id, err);
+        }
+    }
+
+    pub async fn dependency_context_for_run(&self, run_id: &str, task: &TaskItem) -> String {
+        let runs = self.runs.read().await;
+        runs.get(run_id)
+            .map(|b| b.dependency_context(task))
+            .unwrap_or_default()
+    }
+
+    pub async fn all_finished_for_run(&self, run_id: &str) -> bool {
+        let runs = self.runs.read().await;
+        runs.get(run_id)
+            .map(TaskBoard::all_finished)
+            .unwrap_or(true)
+    }
+
+    pub async fn items_for_run(&self, run_id: &str) -> Vec<TaskItem> {
+        let runs = self.runs.read().await;
+        runs.get(run_id)
+            .map(TaskBoard::items)
+            .unwrap_or_else(|| self.template.items())
+    }
+
     pub async fn add_task(&self, item: TaskItem) -> Result<(), RagoError> {
-        self.inner.write().await.add_task(item)
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.add_task_for_run(&key, item).await
     }
 
     pub async fn reopen_task(
@@ -292,39 +414,93 @@ impl SharedTaskBoard {
         id: &str,
         new_description: Option<String>,
     ) -> Result<(), RagoError> {
-        self.inner.write().await.reopen_task(id, new_description)
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.reopen_task_for_run(&key, id, new_description).await
     }
 
     pub async fn cancel_task(&self, id: &str) -> Result<(), RagoError> {
-        self.inner.write().await.cancel_task(id)
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.cancel_task_for_run(&key, id).await
     }
 
     pub async fn ready_tasks(&self) -> Vec<TaskItem> {
-        self.inner.read().await.ready_tasks()
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.ready_tasks_for_run(&key).await
     }
 
     pub async fn mark_claimed(&self, id: &str) {
-        self.inner.write().await.mark_claimed(id);
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.mark_claimed_for_run(&key, id).await;
     }
 
     pub async fn mark_done(&self, id: &str, output: String) {
-        self.inner.write().await.mark_done(id, output);
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.mark_done_for_run(&key, id, output).await;
     }
 
     pub async fn mark_failed(&self, id: &str, err: String) {
-        self.inner.write().await.mark_failed(id, err);
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.mark_failed_for_run(&key, id, err).await;
     }
 
     pub async fn dependency_context(&self, task: &TaskItem) -> String {
-        self.inner.read().await.dependency_context(task)
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.dependency_context_for_run(&key, task).await
     }
 
     pub async fn all_finished(&self) -> bool {
-        self.inner.read().await.all_finished()
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.all_finished_for_run(&key).await
     }
 
     pub async fn items(&self) -> Vec<TaskItem> {
-        self.inner.read().await.items()
+        let key = self
+            .last_run_id
+            .read()
+            .await
+            .clone()
+            .unwrap_or_else(|| DEFAULT_BOARD_RUN_KEY.to_string());
+        self.items_for_run(&key).await
     }
 
     /// Returns the 3 dynamic planning tools (`add_task`, `list_tasks`, `reopen_task`) bound to this board.
@@ -377,7 +553,7 @@ impl Tool for AddTaskTool {
 
     async fn execute(
         &self,
-        _ctx: &RunContext,
+        ctx: &RunContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, RagoError> {
         let id =
@@ -409,7 +585,8 @@ impl Tool for AddTaskTool {
             }
         }
 
-        self.board.add_task(item).await?;
+        let run_key = SharedTaskBoard::resolve_run_key(ctx);
+        self.board.add_task_for_run(&run_key, item).await?;
         Ok(ToolOutput::ok(format!(
             "Task '{id}' added to live TaskBoard."
         )))
@@ -446,10 +623,11 @@ impl Tool for ListTasksTool {
 
     async fn execute(
         &self,
-        _ctx: &RunContext,
+        ctx: &RunContext,
         _args: serde_json::Value,
     ) -> Result<ToolOutput, RagoError> {
-        let items = self.board.items().await;
+        let run_key = SharedTaskBoard::resolve_run_key(ctx);
+        let items = self.board.items_for_run(&run_key).await;
         let json_str = serde_json::to_string_pretty(&items)?;
         Ok(ToolOutput::ok(json_str))
     }
@@ -489,7 +667,7 @@ impl Tool for ReopenTaskTool {
 
     async fn execute(
         &self,
-        _ctx: &RunContext,
+        ctx: &RunContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, RagoError> {
         let id =
@@ -503,7 +681,10 @@ impl Tool for ReopenTaskTool {
             .get("new_description")
             .and_then(|v| v.as_str())
             .map(ToString::to_string);
-        self.board.reopen_task(id, new_desc).await?;
+        let run_key = SharedTaskBoard::resolve_run_key(ctx);
+        self.board
+            .reopen_task_for_run(&run_key, id, new_desc)
+            .await?;
         Ok(ToolOutput::ok(format!("Task '{id}' reopened to Pending.")))
     }
 }

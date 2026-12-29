@@ -488,18 +488,19 @@ async fn agent_hitl_approve_session_caches_write_for_subsequent_turns() {
         }],
         usage: TokenUsage::default(),
     });
-    // Turn 2 (after ApproveSession): second write -> should auto-allow via SessionApprovalCache!
+    // Turn 2 (after ApproveSession): second write to the same approved path (even via `./a.txt`)
+    // auto-allows via scoped SessionApprovalCache!
     mock.push_response(ModelResponse {
         thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "w2".to_string(),
             name: "write_file".to_string(),
-            arguments: json!({"path": "b.txt", "content": "two"}),
+            arguments: json!({"path": "./a.txt", "content": "two"}),
         }],
         usage: TokenUsage::default(),
     });
-    mock.push_text("Đã ghi xong cả a.txt và b.txt!");
+    mock.push_text("Đã ghi xong cả 2 lần vào a.txt!");
 
     let mut providers = ProviderRegistry::new();
     providers.register_model("openai", mock);
@@ -530,7 +531,7 @@ async fn agent_hitl_approve_session_caches_write_for_subsequent_turns() {
         .resume(RunContext::new(), &cp_id, ApprovalDecision::ApproveSession)
         .await
         .unwrap();
-    assert_eq!(out.text, "Đã ghi xong cả a.txt và b.txt!");
+    assert_eq!(out.text, "Đã ghi xong cả 2 lần vào a.txt!");
 }
 
 #[tokio::test]

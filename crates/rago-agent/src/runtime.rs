@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -9,15 +9,15 @@ use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     AgentSpec, AuditRecord, ComplianceIncident, ContentPart, DataClassification, HookRegistry,
     KnowledgeRetriever, Member, Message, Model, ModelPricing, ModelRequest, ModelStreamChunk,
-    RagoError, ResponseFormat, Role, RouteRequest, RunCheckpoint, RunContext, RunEvent, RunInput,
-    RunOutput, RunRecord, Storage, StructuredOutputSpec, TokenUsage, Tool, ToolCallRequest,
-    ToolCapability, ToolDefinition, ToolOutput,
+    Principal, RagoError, ResponseFormat, Role, RouteRequest, RunCheckpoint, RunContext, RunEvent,
+    RunInput, RunOutput, RunRecord, Storage, StructuredOutputSpec, TaintLevel, TokenUsage, Tool,
+    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
 };
 use rago_guardian::{GuardedSession, GuardianConfig, MaskVaultSnapshot, ScrubAction, UnmaskPolicy};
 use rago_provider::{ProviderRegistry, strip_null_optional_fields};
 use rago_security::{
-    ApprovalDecision, AuditSink, BudgetSnapshot, BudgetTracker, PolicyAction, PolicyDecision,
-    SecurityGuard,
+    ApprovalDecision, ApprovalScope, AuditSink, BudgetSnapshot, BudgetTracker, PolicyAction,
+    PolicyDecision, SecurityGuard,
 };
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -142,6 +142,21 @@ struct AgentCheckpointState {
     frontend_tools: Vec<ToolDefinition>,
     approval_target_tool: String,
     approval_cache_key: String,
+    /// Frozen least-privilege capabilities captured at pause time (S9).
+    #[serde(default)]
+    allowed_capabilities: Option<BTreeSet<ToolCapability>>,
+    /// Frozen caller principal snapshot captured at pause time (S9).
+    #[serde(default)]
+    principal: Option<Principal>,
+    /// Frozen compliance force-HITL flag captured at pause time (S9).
+    #[serde(default)]
+    compliance_force_hitl: bool,
+    /// Frozen taint level captured at pause time (S9).
+    #[serde(default)]
+    taint: TaintLevel,
+    /// Frozen data classification captured at pause time (S9).
+    #[serde(default)]
+    data_classification: DataClassification,
 }
 
 /// Single-Agent runtime executing multi-turn streaming loops with:
@@ -461,7 +476,27 @@ impl Agent {
         ctx.session_id = cp.session_id;
         ctx.tenant_id = cp.tenant_id;
         ctx.elevate_taint(cp.taint);
+        ctx.elevate_taint(state.taint);
         ctx.elevate_data_classification(cp.data_classification);
+        ctx.elevate_data_classification(state.data_classification);
+
+        // S9: Restore frozen least-privilege capabilities (intersect with any caller restriction
+        // so resuming with a broader RunContext can NEVER widen a restricted agent's capabilities).
+        ctx.allowed_capabilities = match (&state.allowed_capabilities, &ctx.allowed_capabilities) {
+            (Some(saved), Some(caller)) => Some(saved.intersection(caller).copied().collect()),
+            (Some(saved), None) => Some(saved.clone()),
+            (None, Some(caller)) => Some(caller.clone()),
+            (None, None) => None,
+        };
+        if ctx.principal.is_none() && state.principal.is_some() {
+            ctx.principal = state.principal.clone();
+        }
+        if state.compliance_force_hitl {
+            ctx.metadata.insert(
+                "rago.compliance.force_hitl".to_string(),
+                serde_json::json!(true),
+            );
+        }
 
         let agent = self.clone();
         let (tx, rx) = mpsc::channel::<Result<RunEvent, RagoError>>(128);
@@ -587,6 +622,9 @@ async fn handle_loop_result(
     result: Result<(), RagoError>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) {
+    if let Some(sec) = &agent.security {
+        sec.circuit_breaker.clear_run(&ctx.run_id);
+    }
     if let Err(err) = result {
         if let RagoError::GuardianBlocked { ref reason_code } = err {
             let _ = tx
@@ -977,7 +1015,20 @@ async fn execute_resumed_loop(
         state.messages.push(msg);
     }
 
+    let budget = BudgetTracker::from_snapshot(state.budget_snapshot);
+    let max_parallel = agent.spec.budget.max_parallel_tools.max(1);
+    let loop_started = Instant::now();
+    let run_created_utc = Utc::now();
+    let tools_used: Vec<String> = state
+        .pending_tool_calls
+        .iter()
+        .map(|tc| tc.name.clone())
+        .collect();
+
     // Handle pending tool calls according to human ApprovalDecision.
+    // S7: ONLY the single approved target tool (`pending[0]`) is pre-approved; every remaining
+    // tool call in `pending[1..]` MUST be re-evaluated through PolicyGate, least-privilege caps,
+    // taint escalation, compliance HITL, and the per-run CircuitBreaker.
     let pending = std::mem::take(&mut state.pending_tool_calls);
     match decision {
         ApprovalDecision::Deny => {
@@ -1011,20 +1062,49 @@ async fn execute_resumed_loop(
             }
         }
         ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
-            // Execute the approved pending calls (with PII unmasking for authorized tools!).
-            execute_approved_tool_batch(
-                agent,
-                ctx,
-                guardian.as_ref(),
-                &pending,
-                &mut state.messages,
-                tx,
-            )
-            .await?;
+            if let Some((approved_call, remaining_calls)) = pending.split_first() {
+                // Execute ONLY the approved tool first.
+                execute_approved_tool_batch(
+                    agent,
+                    ctx,
+                    guardian.as_ref(),
+                    std::slice::from_ref(approved_call),
+                    &mut state.messages,
+                    tx,
+                )
+                .await?;
+
+                // S7: Re-evaluate all remaining tool calls through the full security gate!
+                if !remaining_calls.is_empty() {
+                    let paused = evaluate_and_dispatch_tool_calls(
+                        agent,
+                        ctx,
+                        guardian.as_ref(),
+                        remaining_calls,
+                        &mut state.messages,
+                        &budget,
+                        state.total_usage,
+                        &state.structured_output,
+                        &state.response_format,
+                        &state.frontend_tools,
+                        max_parallel,
+                        &audit_sink,
+                        loop_started,
+                        run_created_utc,
+                        &tools_used,
+                        &agent.spec.model.model_id,
+                        None,
+                        tx,
+                    )
+                    .await?;
+                    if paused {
+                        return Ok(());
+                    }
+                }
+            }
         }
     }
 
-    let budget = BudgetTracker::from_snapshot(state.budget_snapshot);
     run_turns(
         agent,
         ctx,
@@ -1448,298 +1528,357 @@ async fn run_turns(
             return Ok(());
         }
 
-        // Evaluate security policies, circuit breaker, and taint escalation BEFORE executing tools.
-        let mut allowed_calls = Vec::new();
-        let mut immediate_denied: Vec<(ToolCallRequest, String)> = Vec::new();
-        let mut pause_request: Option<(usize, ToolCapability, String, String)> = None;
-
-        for (idx, tc) in turn_tool_calls.iter().enumerate() {
-            let caps = agent
-                .tools
-                .get(&tc.name)
-                .map(|t| t.definition().capabilities)
-                .unwrap_or_default();
-
-            // Enforce Least-Privilege Inheritance: a sub-agent can NEVER invoke a capability
-            // outside `ctx.allowed_capabilities`, regardless of local PolicyGate settings.
-            if let Some(ref allowed_caps) = ctx.allowed_capabilities
-                && let Some(forbidden_cap) = caps.iter().find(|c| !allowed_caps.contains(c))
-            {
-                let reason = format!(
-                    "capability {forbidden_cap:?} is not permitted by parent least-privilege context"
-                );
-                let audit = AuditRecord::new(
-                    &ctx.tenant_id,
-                    &ctx.run_id,
-                    &agent.spec.id,
-                    format!("least_privilege_deny:{}", tc.name),
-                    "denied",
-                );
-                audit_sink.emit(&audit).await?;
-                immediate_denied.push((tc.clone(), reason));
-                continue;
-            }
-
-            let compliance_force_hitl = ctx
-                .metadata
-                .get("rago.compliance.force_hitl")
-                .and_then(serde_json::Value::as_bool)
-                .unwrap_or(false);
-            let is_mutating_or_external = caps.iter().any(|c| {
-                matches!(
-                    c,
-                    ToolCapability::WriteFs
-                        | ToolCapability::ExecShell
-                        | ToolCapability::Network
-                        | ToolCapability::ExternalWrite
-                )
-            });
-
-            if let Some(sec) = &agent.security {
-                sec.circuit_breaker.check_call(&tc.name, &tc.arguments)?;
-                let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments);
-                let eval = sec.evaluate_action(&action, ctx.taint);
-
-                let effective_decision = if compliance_force_hitl
-                    && is_mutating_or_external
-                    && eval.decision == PolicyDecision::Allow
-                {
-                    PolicyDecision::Ask
-                } else {
-                    eval.decision
-                };
-
-                match effective_decision {
-                    PolicyDecision::Allow => {
-                        allowed_calls.push(tc.clone());
-                    }
-                    PolicyDecision::Deny => {
-                        let audit = AuditRecord::new(
-                            &ctx.tenant_id,
-                            &ctx.run_id,
-                            &agent.spec.id,
-                            format!("tool_deny:{}", tc.name),
-                            "denied",
-                        );
-                        audit_sink.emit(&audit).await?;
-                        immediate_denied.push((tc.clone(), eval.reason));
-                    }
-                    PolicyDecision::Ask => {
-                        let primary_cap = caps
-                            .first()
-                            .copied()
-                            .unwrap_or(ToolCapability::ExternalWrite);
-                        let ask_reason = if compliance_force_hitl
-                            && eval.decision == PolicyDecision::Allow
-                        {
-                            format!(
-                                "Mandatory HITL required by compliance directive (high-risk AI tier) for tool '{}'",
-                                tc.name
-                            )
-                        } else {
-                            eval.reason
-                        };
-                        pause_request =
-                            Some((idx, primary_cap, ask_reason, action.approval_cache_key()));
-                        break;
-                    }
-                }
-            } else if compliance_force_hitl && is_mutating_or_external {
-                let primary_cap = caps
-                    .first()
-                    .copied()
-                    .unwrap_or(ToolCapability::ExternalWrite);
-                let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments);
-                pause_request = Some((
-                    idx,
-                    primary_cap,
-                    format!(
-                        "Mandatory HITL required by compliance directive (high-risk AI tier) for tool '{}'",
-                        tc.name
-                    ),
-                    action.approval_cache_key(),
-                ));
-                break;
-            } else {
-                allowed_calls.push(tc.clone());
-            }
+        let paused = evaluate_and_dispatch_tool_calls(
+            agent,
+            ctx,
+            guardian.as_ref(),
+            &turn_tool_calls,
+            &mut messages,
+            &budget,
+            total_usage,
+            &structured_output,
+            &response_format,
+            &frontend_tools,
+            max_parallel,
+            &audit_sink,
+            loop_started,
+            run_created_utc,
+            &tools_used,
+            &last_model_id,
+            turn_finish_reason.as_deref(),
+            tx,
+        )
+        .await?;
+        if paused {
+            return Ok(());
         }
+    }
+}
 
-        // If any call requires human approval, save checkpoint and pause cleanly!
-        if let Some((ask_idx, primary_cap, reason, cache_key)) = pause_request {
-            let mut prefix_results = Vec::new();
-            for (denied_call, denied_reason) in immediate_denied {
-                prefix_results.push((
-                    denied_call.call_id,
-                    ToolOutput::error(format!("Policy denied: {denied_reason}")),
-                ));
-            }
+fn approval_scope_for_ctx(ctx: &RunContext) -> ApprovalScope {
+    ApprovalScope {
+        tenant_id: ctx.tenant_id.clone(),
+        subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+        session_id: ctx.session_id.clone(),
+    }
+}
 
-            // Execute any already-approved earlier calls before pausing if desired, or keep simple:
-            if !allowed_calls.is_empty() {
-                let mut temp_msgs = Vec::new();
-                execute_approved_tool_batch(
-                    agent,
-                    ctx,
-                    guardian.as_ref(),
-                    &allowed_calls,
-                    &mut temp_msgs,
-                    tx,
-                )
-                .await?;
-                for m in temp_msgs {
-                    for part in m.content {
-                        if let ContentPart::ToolResult {
-                            call_id,
-                            output,
-                            is_error,
-                        } = part
-                        {
-                            prefix_results.push((
-                                call_id,
-                                ToolOutput {
-                                    content: output,
-                                    is_error,
-                                    taint: ctx.taint,
-                                    metadata: BTreeMap::new(),
-                                },
-                            ));
-                        }
-                    }
-                }
-            }
+/// Evaluates security policies, least-privilege capabilities, compliance HITL, taint escalation,
+/// and per-run circuit breaker across `tool_calls`, executing allowed batches or pausing with a
+/// durable `RunCheckpoint` on the first `Ask` call. Returns `Ok(true)` if paused for approval.
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_and_dispatch_tool_calls(
+    agent: &Agent,
+    ctx: &mut RunContext,
+    guardian: Option<&GuardedSession>,
+    tool_calls: &[ToolCallRequest],
+    messages: &mut Vec<Message>,
+    budget: &BudgetTracker,
+    total_usage: TokenUsage,
+    structured_output: &Option<StructuredOutputSpec>,
+    response_format: &Option<ResponseFormat>,
+    frontend_tools: &[ToolDefinition],
+    max_parallel: usize,
+    audit_sink: &AuditSink,
+    loop_started: Instant,
+    run_created_utc: chrono::DateTime<Utc>,
+    tools_used: &[String],
+    last_model_id: &str,
+    turn_finish_reason: Option<&str>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<bool, RagoError> {
+    let mut allowed_calls = Vec::new();
+    let mut immediate_denied: Vec<(ToolCallRequest, String)> = Vec::new();
+    let mut pause_request: Option<(usize, ToolCapability, String, String)> = None;
+    let scope = approval_scope_for_ctx(ctx);
 
-            let pending_calls = turn_tool_calls[ask_idx..].to_vec();
-            let target_tool = pending_calls
-                .first()
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
+    let compliance_force_hitl = ctx
+        .metadata
+        .get("rago.compliance.force_hitl")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
 
-            let checkpoint_id = format!("cp_{}", Uuid::new_v4());
-            let cp_state = AgentCheckpointState {
-                messages,
-                pending_tool_calls: pending_calls,
-                approved_prefix_results: prefix_results,
-                budget_snapshot: budget.snapshot(),
-                total_usage,
-                structured_output,
-                response_format,
-                frontend_tools,
-                approval_target_tool: target_tool.clone(),
-                approval_cache_key: cache_key,
-            };
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        let caps = agent
+            .tools
+            .get(&tc.name)
+            .map(|t| t.definition().capabilities)
+            .unwrap_or_default();
 
-            let checkpoint = RunCheckpoint {
-                checkpoint_id: checkpoint_id.clone(),
-                run_id: ctx.run_id.clone(),
-                session_id: ctx.session_id.clone(),
-                tenant_id: ctx.tenant_id.clone(),
-                subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
-                agent_id: agent.spec.id.clone(),
-                state_json: serde_json::to_value(&cp_state)?,
-                taint: ctx.taint,
-                data_classification: ctx.data_classification,
-                created_at: Utc::now(),
-            };
-
-            if let Some(store) = &agent.storage {
-                store.save_checkpoint(&checkpoint).await?;
-            } else {
-                return Err(RagoError::Storage(
-                    "PolicyGate returned Ask, but no Storage backend is configured for HITL checkpoint"
-                        .to_string(),
-                ));
-            }
-
-            // Stash zeroizing MaskVault snapshot in memory so approved tools can unmask PII on resume.
-            if let Some(g) = &guardian {
-                let snap = g.export_vault_snapshot().await;
-                if let Ok(mut stash) = agent.vault_stash.lock() {
-                    stash.insert(checkpoint_id.clone(), snap);
-                }
-            }
-
+        // Enforce Least-Privilege Inheritance: a sub-agent can NEVER invoke a capability
+        // outside `ctx.allowed_capabilities`, regardless of local PolicyGate settings.
+        if let Some(ref allowed_caps) = ctx.allowed_capabilities
+            && let Some(forbidden_cap) = caps.iter().find(|c| !allowed_caps.contains(c))
+        {
+            let reason = format!(
+                "capability {forbidden_cap:?} is not permitted by parent least-privilege context"
+            );
             let audit = AuditRecord::new(
                 &ctx.tenant_id,
                 &ctx.run_id,
                 &agent.spec.id,
-                format!("hitl_pause:{target_tool}"),
-                "paused",
+                format!("least_privilege_deny:{}", tc.name),
+                "denied",
             );
             audit_sink.emit(&audit).await?;
-
-            if let Some(store) = &agent.storage {
-                let now = Utc::now();
-                let created_at = store
-                    .get_run(&ctx.run_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or(run_created_utc, |r| r.created_at);
-                let _ = store
-                    .upsert_run(&RunRecord {
-                        run_id: ctx.run_id.clone(),
-                        session_id: ctx.session_id.clone(),
-                        tenant_id: ctx.tenant_id.clone(),
-                        subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
-                        agent_id: agent.spec.id.clone(),
-                        model_id: last_model_id.clone(),
-                        status: "paused".to_string(),
-                        usage: total_usage,
-                        cost_usd: budget.snapshot().cost_usd_used,
-                        duration_ms: u64::try_from(loop_started.elapsed().as_millis())
-                            .unwrap_or(u64::MAX),
-                        tools_used: tools_used.clone(),
-                        finish_reason: turn_finish_reason.clone(),
-                        error_message: None,
-                        created_at,
-                        updated_at: now,
-                    })
-                    .await;
-            }
-
-            let _ = tx
-                .send(Ok(RunEvent::ApprovalRequired {
-                    checkpoint_id: checkpoint_id.clone(),
-                    tool_name: target_tool,
-                    capability: primary_cap,
-                    summary: reason,
-                    diff_preview: None,
-                }))
-                .await;
-            let _ = tx.send(Ok(RunEvent::RunPaused { checkpoint_id })).await;
-            return Ok(());
+            immediate_denied.push((tc.clone(), reason));
+            continue;
         }
 
-        // Emit denied tool results first.
-        for (call, reason) in immediate_denied {
-            let denied_text = format!("Policy denied execution: {reason}");
-            let _ = tx
-                .send(Ok(RunEvent::ToolCallCompleted {
-                    call_id: call.call_id.clone(),
-                    tool_name: call.name.clone(),
-                    is_error: true,
-                    duration_ms: 0,
-                    output: if agent.hide_tool_event_output {
-                        None
+        let is_mutating_or_external = caps.iter().any(|c| {
+            matches!(
+                c,
+                ToolCapability::WriteFs
+                    | ToolCapability::ExecShell
+                    | ToolCapability::Network
+                    | ToolCapability::ExternalWrite
+            )
+        });
+
+        if let Some(sec) = &agent.security {
+            sec.circuit_breaker
+                .check_call_for_run(&ctx.run_id, &tc.name, &tc.arguments)?;
+            let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments)
+                .with_scope(scope.clone());
+            let eval = sec.evaluate_action(&action, ctx.taint);
+
+            let effective_decision = if compliance_force_hitl
+                && is_mutating_or_external
+                && eval.decision == PolicyDecision::Allow
+            {
+                PolicyDecision::Ask
+            } else {
+                eval.decision
+            };
+
+            match effective_decision {
+                PolicyDecision::Allow => {
+                    allowed_calls.push(tc.clone());
+                }
+                PolicyDecision::Deny => {
+                    let audit = AuditRecord::new(
+                        &ctx.tenant_id,
+                        &ctx.run_id,
+                        &agent.spec.id,
+                        format!("tool_deny:{}", tc.name),
+                        "denied",
+                    );
+                    audit_sink.emit(&audit).await?;
+                    immediate_denied.push((tc.clone(), eval.reason));
+                }
+                PolicyDecision::Ask => {
+                    let primary_cap = caps
+                        .first()
+                        .copied()
+                        .unwrap_or(ToolCapability::ExternalWrite);
+                    let ask_reason = if compliance_force_hitl
+                        && eval.decision == PolicyDecision::Allow
+                    {
+                        format!(
+                            "Mandatory HITL required by compliance directive (high-risk AI tier) for tool '{}'",
+                            tc.name
+                        )
                     } else {
-                        Some(denied_text.clone())
-                    },
-                }))
-                .await;
-            let msg = Message::tool_result(call.call_id, denied_text, true);
-            if let Some(store) = &agent.storage {
-                append_scoped_message(store.as_ref(), ctx, &msg).await?;
+                        eval.reason
+                    };
+                    pause_request =
+                        Some((idx, primary_cap, ask_reason, action.approval_cache_key()));
+                    break;
+                }
             }
-            messages.push(msg);
-        }
-
-        // Execute all allowed tool calls in parallel batches.
-        for batch in allowed_calls.chunks(max_parallel) {
-            execute_approved_tool_batch(agent, ctx, guardian.as_ref(), batch, &mut messages, tx)
-                .await?;
+        } else if compliance_force_hitl && is_mutating_or_external {
+            let primary_cap = caps
+                .first()
+                .copied()
+                .unwrap_or(ToolCapability::ExternalWrite);
+            let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments)
+                .with_scope(scope.clone());
+            pause_request = Some((
+                idx,
+                primary_cap,
+                format!(
+                    "Mandatory HITL required by compliance directive (high-risk AI tier) for tool '{}'",
+                    tc.name
+                ),
+                action.approval_cache_key(),
+            ));
+            break;
+        } else {
+            allowed_calls.push(tc.clone());
         }
     }
+
+    // If any call requires human approval, save checkpoint and pause cleanly!
+    if let Some((ask_idx, primary_cap, reason, cache_key)) = pause_request {
+        let mut prefix_results = Vec::new();
+        for (denied_call, denied_reason) in immediate_denied {
+            prefix_results.push((
+                denied_call.call_id,
+                ToolOutput::error(format!("Policy denied: {denied_reason}")),
+            ));
+        }
+
+        if !allowed_calls.is_empty() {
+            let mut temp_msgs = Vec::new();
+            execute_approved_tool_batch(agent, ctx, guardian, &allowed_calls, &mut temp_msgs, tx)
+                .await?;
+            for m in temp_msgs {
+                for part in m.content {
+                    if let ContentPart::ToolResult {
+                        call_id,
+                        output,
+                        is_error,
+                    } = part
+                    {
+                        prefix_results.push((
+                            call_id,
+                            ToolOutput {
+                                content: output,
+                                is_error,
+                                taint: ctx.taint,
+                                metadata: BTreeMap::new(),
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+
+        let pending_calls = tool_calls[ask_idx..].to_vec();
+        let target_tool = pending_calls
+            .first()
+            .map(|c| c.name.clone())
+            .unwrap_or_default();
+
+        let checkpoint_id = format!("cp_{}", Uuid::new_v4());
+        let cp_state = AgentCheckpointState {
+            messages: messages.clone(),
+            pending_tool_calls: pending_calls,
+            approved_prefix_results: prefix_results,
+            budget_snapshot: budget.snapshot(),
+            total_usage,
+            structured_output: structured_output.clone(),
+            response_format: response_format.clone(),
+            frontend_tools: frontend_tools.to_vec(),
+            approval_target_tool: target_tool.clone(),
+            approval_cache_key: cache_key,
+            allowed_capabilities: ctx.allowed_capabilities.clone(),
+            principal: ctx.principal.clone(),
+            compliance_force_hitl,
+            taint: ctx.taint,
+            data_classification: ctx.data_classification,
+        };
+
+        let checkpoint = RunCheckpoint {
+            checkpoint_id: checkpoint_id.clone(),
+            run_id: ctx.run_id.clone(),
+            session_id: ctx.session_id.clone(),
+            tenant_id: ctx.tenant_id.clone(),
+            subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+            agent_id: agent.spec.id.clone(),
+            state_json: serde_json::to_value(&cp_state)?,
+            taint: ctx.taint,
+            data_classification: ctx.data_classification,
+            created_at: Utc::now(),
+        };
+
+        if let Some(store) = &agent.storage {
+            store.save_checkpoint(&checkpoint).await?;
+        } else {
+            return Err(RagoError::Storage(
+                "PolicyGate returned Ask, but no Storage backend is configured for HITL checkpoint"
+                    .to_string(),
+            ));
+        }
+
+        if let Some(g) = guardian {
+            let snap = g.export_vault_snapshot().await;
+            if let Ok(mut stash) = agent.vault_stash.lock() {
+                stash.insert(checkpoint_id.clone(), snap);
+            }
+        }
+
+        let audit = AuditRecord::new(
+            &ctx.tenant_id,
+            &ctx.run_id,
+            &agent.spec.id,
+            format!("hitl_pause:{target_tool}"),
+            "paused",
+        );
+        audit_sink.emit(&audit).await?;
+
+        if let Some(store) = &agent.storage {
+            let now = Utc::now();
+            let created_at = store
+                .get_run(&ctx.run_id)
+                .await
+                .ok()
+                .flatten()
+                .map_or(run_created_utc, |r| r.created_at);
+            let _ = store
+                .upsert_run(&RunRecord {
+                    run_id: ctx.run_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    tenant_id: ctx.tenant_id.clone(),
+                    subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                    agent_id: agent.spec.id.clone(),
+                    model_id: last_model_id.to_string(),
+                    status: "paused".to_string(),
+                    usage: total_usage,
+                    cost_usd: budget.snapshot().cost_usd_used,
+                    duration_ms: u64::try_from(loop_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    tools_used: tools_used.to_vec(),
+                    finish_reason: turn_finish_reason.map(str::to_string),
+                    error_message: None,
+                    created_at,
+                    updated_at: now,
+                })
+                .await;
+        }
+
+        let _ = tx
+            .send(Ok(RunEvent::ApprovalRequired {
+                checkpoint_id: checkpoint_id.clone(),
+                tool_name: target_tool,
+                capability: primary_cap,
+                summary: reason,
+                diff_preview: None,
+            }))
+            .await;
+        let _ = tx.send(Ok(RunEvent::RunPaused { checkpoint_id })).await;
+        return Ok(true);
+    }
+
+    // Emit denied tool results first.
+    for (call, reason) in immediate_denied {
+        let denied_text = format!("Policy denied execution: {reason}");
+        let _ = tx
+            .send(Ok(RunEvent::ToolCallCompleted {
+                call_id: call.call_id.clone(),
+                tool_name: call.name.clone(),
+                is_error: true,
+                duration_ms: 0,
+                output: if agent.hide_tool_event_output {
+                    None
+                } else {
+                    Some(denied_text.clone())
+                },
+            }))
+            .await;
+        let msg = Message::tool_result(call.call_id, denied_text, true);
+        if let Some(store) = &agent.storage {
+            append_scoped_message(store.as_ref(), ctx, &msg).await?;
+        }
+        messages.push(msg);
+    }
+
+    // Execute all allowed tool calls in parallel batches.
+    for batch in allowed_calls.chunks(max_parallel) {
+        execute_approved_tool_batch(agent, ctx, guardian, batch, messages, tx).await?;
+    }
+
+    Ok(false)
 }
 
 fn collect_output_metadata(
@@ -1761,6 +1900,7 @@ fn collect_output_metadata(
         "rago.data_classification".to_string(),
         serde_json::json!(u8::from(ctx.data_classification)),
     );
+    meta.insert("rago.taint".to_string(), serde_json::json!(ctx.taint));
     if let Some(fr) = finish_reason
         && !fr.is_empty()
     {
@@ -1848,7 +1988,8 @@ async fn execute_approved_tool_batch(
         }
 
         if let Some(sec) = &agent.security {
-            sec.circuit_breaker.record_outcome(tool_output.is_error)?;
+            sec.circuit_breaker
+                .record_outcome_for_run(&ctx.run_id, tool_output.is_error)?;
         }
 
         ctx.elevate_taint(tool_output.taint);

@@ -24,6 +24,15 @@ pub enum ApprovalDecision {
     Deny,
 }
 
+/// Tenant/subject/session scoping for `SessionApprovalCache` (prevents cross-tenant/cross-session
+/// approval leakage when a `SecurityGuard` is shared across multiple runs).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalScope {
+    pub tenant_id: String,
+    pub subject_id: Option<String>,
+    pub session_id: String,
+}
+
 /// Action descriptor evaluated by `PolicyGate`.
 #[derive(Debug, Clone, Default)]
 pub struct PolicyAction {
@@ -31,6 +40,195 @@ pub struct PolicyAction {
     pub capabilities: Vec<ToolCapability>,
     pub target_paths: Vec<String>,
     pub command_line: Option<String>,
+    pub scope: Option<ApprovalScope>,
+}
+
+/// Lexically normalizes a file path before policy glob evaluation so `./secrets/a`,
+/// `foo/../secrets/a`, `secrets//a`, or `.\secrets\a` cannot bypass `secrets/**` rules.
+pub fn normalize_policy_path(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    let is_abs = unified.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for comp in unified.split('/') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                if let Some(last) = stack.last()
+                    && *last != ".."
+                {
+                    stack.pop();
+                } else if !is_abs {
+                    stack.push("..");
+                }
+            }
+            other => stack.push(other),
+        }
+    }
+    if is_abs {
+        format!("/{}", stack.join("/"))
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// Result of splitting a shell command line into individual command segments (quote-aware).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedShellSegments {
+    pub segments: Vec<String>,
+    pub has_command_substitution: bool,
+}
+
+/// Splits a shell command into individual simple command segments across `;`, `&&`, `||`, `|`,
+/// `&`, and newlines while respecting single/double quotes and detecting `$(...)` / backtick
+/// command substitutions.
+pub fn split_shell_segments(cmd: &str) -> ParsedShellSegments {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut has_substitution = false;
+    let chars: Vec<char> = cmd.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && i + 1 < chars.len() {
+            cur.push(ch);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if ch == '"' {
+            in_double = !in_double;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+        if !in_double && ch == '\'' {
+            in_single = true;
+            cur.push(ch);
+            i += 1;
+            continue;
+        }
+
+        // Detect command substitution `$(...)` or backticks (active outside single quotes).
+        if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+            has_substitution = true;
+            // Extract inner content as an additional inspectable segment so Deny/Ask rules catch it.
+            let mut depth = 1usize;
+            let mut j = i + 2;
+            let mut inner = String::new();
+            while j < chars.len() && depth > 0 {
+                if chars[j] == '(' {
+                    depth += 1;
+                    inner.push(chars[j]);
+                } else if chars[j] == ')' {
+                    depth -= 1;
+                    if depth > 0 {
+                        inner.push(chars[j]);
+                    }
+                } else {
+                    inner.push(chars[j]);
+                }
+                j += 1;
+            }
+            let inner_parsed = split_shell_segments(&inner);
+            segments.extend(inner_parsed.segments);
+            cur.push_str("$(");
+            cur.push_str(&inner);
+            if depth == 0 {
+                cur.push(')');
+            }
+            i = j;
+            continue;
+        }
+        if ch == '`' {
+            has_substitution = true;
+            let mut j = i + 1;
+            let mut inner = String::new();
+            while j < chars.len() && chars[j] != '`' {
+                inner.push(chars[j]);
+                j += 1;
+            }
+            let inner_parsed = split_shell_segments(&inner);
+            segments.extend(inner_parsed.segments);
+            cur.push('`');
+            cur.push_str(&inner);
+            if j < chars.len() {
+                cur.push('`');
+                j += 1;
+            }
+            i = j;
+            continue;
+        }
+
+        if !in_double {
+            if matches!(ch, ';' | '\n') {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_string());
+                }
+                cur.clear();
+                i += 1;
+                continue;
+            }
+            if matches!(ch, '&' | '|') {
+                let trimmed = cur.trim();
+                if !trimmed.is_empty() {
+                    segments.push(trimmed.to_string());
+                }
+                cur.clear();
+                if i + 1 < chars.len() && chars[i + 1] == ch {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        cur.push(ch);
+        i += 1;
+    }
+
+    let trimmed = cur.trim();
+    if !trimmed.is_empty() {
+        segments.push(trimmed.to_string());
+    }
+
+    ParsedShellSegments {
+        segments,
+        has_command_substitution: has_substitution,
+    }
+}
+
+fn command_segment_matches_pattern(segment: &str, pattern: &str) -> bool {
+    let seg = segment.trim();
+    let pat = pattern.trim();
+    if seg.is_empty() || pat.is_empty() {
+        return false;
+    }
+    let seg_lower = seg.to_lowercase();
+    let pat_lower = pat.to_lowercase();
+    if seg_lower == pat_lower {
+        return true;
+    }
+    if let Some(rest) = seg_lower.strip_prefix(&pat_lower) {
+        return rest.starts_with(char::is_whitespace)
+            || rest.starts_with('/')
+            || rest.starts_with('=');
+    }
+    false
 }
 
 impl PolicyAction {
@@ -78,13 +276,62 @@ impl PolicyAction {
             capabilities,
             target_paths,
             command_line,
+            scope: None,
         }
     }
 
+    pub fn with_scope(mut self, scope: ApprovalScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// Computes a tenant-, subject-, session-, and target/command-scoped approval cache key
+    /// so approving `exec_command("ls")` for user A in session 1 NEVER unlocks other commands,
+    /// sessions, subjects, or tenants.
     pub fn approval_cache_key(&self) -> String {
         let mut caps: Vec<String> = self.capabilities.iter().map(|c| format!("{c:?}")).collect();
         caps.sort();
-        format!("{}|{}", self.tool_name, caps.join(","))
+
+        let (tenant, subject, session) = match &self.scope {
+            Some(s) => (
+                s.tenant_id.as_str(),
+                s.subject_id.as_deref().unwrap_or(""),
+                s.session_id.as_str(),
+            ),
+            None => ("", "", ""),
+        };
+
+        let mut normalized_paths: Vec<String> = self
+            .target_paths
+            .iter()
+            .map(|p| normalize_policy_path(p))
+            .collect();
+        normalized_paths.sort();
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(tenant.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(subject.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(session.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(self.tool_name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(caps.join(",").as_bytes());
+        hasher.update(&[0]);
+        hasher.update(normalized_paths.join("\x1f").as_bytes());
+        hasher.update(&[0]);
+        if let Some(cmd) = &self.command_line {
+            hasher.update(cmd.trim().as_bytes());
+        }
+
+        format!(
+            "{}:{}:{}|{}",
+            tenant,
+            session,
+            self.tool_name,
+            hasher.finalize().to_hex()
+        )
     }
 }
 
@@ -190,7 +437,10 @@ impl CompiledRule {
             if action.target_paths.is_empty() {
                 return false;
             }
-            let any_path = action.target_paths.iter().any(|p| globs.is_match(p));
+            let any_path = action.target_paths.iter().any(|p| {
+                let norm = normalize_policy_path(p);
+                globs.is_match(&norm) || globs.is_match(p)
+            });
             if !any_path {
                 return false;
             }
@@ -200,13 +450,40 @@ impl CompiledRule {
             let Some(cmd) = &action.command_line else {
                 return false;
             };
-            let cmd_lower = cmd.to_lowercase();
-            if !self
-                .command_patterns
-                .iter()
-                .any(|pat| cmd_lower.contains(&pat.to_lowercase()))
-            {
+            let parsed = split_shell_segments(cmd);
+            if parsed.segments.is_empty() {
                 return false;
+            }
+            match self.decision {
+                PolicyDecision::Allow => {
+                    // An Allow rule MUST match EVERY parsed command segment by exact command/prefix
+                    // token AND refuse uninspected command substitutions (`$(...)` / backticks).
+                    if parsed.has_command_substitution {
+                        return false;
+                    }
+                    let all_allowed = parsed.segments.iter().all(|seg| {
+                        self.command_patterns
+                            .iter()
+                            .any(|pat| command_segment_matches_pattern(seg, pat))
+                    });
+                    if !all_allowed {
+                        return false;
+                    }
+                }
+                PolicyDecision::Deny | PolicyDecision::Ask => {
+                    // Deny/Ask triggers if ANY parsed segment (including inside `$(...)`/backticks)
+                    // matches a pattern by token prefix or whole substring.
+                    let any_matched = parsed.segments.iter().any(|seg| {
+                        let seg_lower = seg.to_lowercase();
+                        self.command_patterns.iter().any(|pat| {
+                            command_segment_matches_pattern(seg, pat)
+                                || seg_lower.contains(&pat.to_lowercase())
+                        })
+                    });
+                    if !any_matched {
+                        return false;
+                    }
+                }
             }
         }
 

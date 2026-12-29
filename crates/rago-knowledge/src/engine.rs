@@ -1054,7 +1054,7 @@ impl Tool for KnowledgeEngineSearchTool {
             description: "Hybrid search across internal knowledge base (Lexical BM25/FTS5 + Vector + Knowledge Graph + Parent Expansion) respecting ACL pre-filters.".to_string(),
             parameters_schema: schema,
             capabilities: vec![ToolCapability::ReadFs],
-            default_taint: TaintLevel::Trusted,
+            default_taint: TaintLevel::Untrusted,
         }
     }
 
@@ -1081,7 +1081,7 @@ impl Tool for KnowledgeEngineSearchTool {
             )
             .await?;
 
-        let mut output = ToolOutput::ok(serde_json::to_string_pretty(&res)?);
+        let mut output = ToolOutput::untrusted(serde_json::to_string_pretty(&res)?);
         if let Some(level) = res.max_classification {
             output.metadata.insert(
                 "max_data_classification".to_string(),
