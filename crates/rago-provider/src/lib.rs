@@ -6,13 +6,23 @@ pub mod retry;
 pub mod schema;
 pub mod scrub;
 
+#[cfg(feature = "anthropic")]
+pub mod anthropic;
+
+#[cfg(feature = "gemini")]
+pub mod gemini;
+
 #[cfg(feature = "openai")]
 pub mod openai;
 
 #[cfg(feature = "openai-compat")]
 pub mod openai_compat;
 
+#[cfg(feature = "anthropic")]
+pub use anthropic::{AnthropicConfig, AnthropicMessagesModel};
 pub use fallback::FallbackModel;
+#[cfg(feature = "gemini")]
+pub use gemini::{GeminiConfig, GeminiEmbeddingModel, GeminiModel};
 #[cfg(feature = "openai")]
 pub use openai::{OpenAiConfig, OpenAiEmbeddingModel, OpenAiResponsesModel};
 #[cfg(feature = "openai-compat")]

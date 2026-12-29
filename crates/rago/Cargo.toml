@@ -11,6 +11,11 @@ workspace = true
 default = ["standard"]
 provider-openai = ["rago-provider/openai"]
 provider-openai-compat = ["rago-provider/openai-compat"]
+provider-anthropic = ["rago-provider/anthropic"]
+provider-gemini = ["rago-provider/gemini"]
+agui = ["dep:rago-agui"]
+acp = ["dep:rago-acp"]
+eval = ["dep:rago-eval"]
 guardian = ["dep:rago-guardian"]
 security = ["dep:rago-security"]
 sqlite = ["dep:rago-storage", "rago-storage/sqlite", "rago-knowledge?/sqlite"]
@@ -54,6 +59,11 @@ standard = [
 enterprise = [
     "standard",
     "provider-openai-compat",
+    "provider-anthropic",
+    "provider-gemini",
+    "agui",
+    "acp",
+    "eval",
     "postgres",
     "pgvector",
     "qdrant",
@@ -86,6 +96,9 @@ rago-team = { workspace = true, optional = true }
 rago-workflow = { workspace = true, optional = true }
 rago-knowledge = { workspace = true, default-features = false, optional = true }
 rago-gateway-sdk = { workspace = true, optional = true }
+rago-agui = { workspace = true, optional = true }
+rago-acp = { workspace = true, optional = true }
+rago-eval = { workspace = true, optional = true }
 rago-enterprise = { workspace = true, default-features = false, optional = true }
 rago-gov-vn = { workspace = true, default-features = false, optional = true }
 rago-server = { workspace = true, default-features = false, optional = true }

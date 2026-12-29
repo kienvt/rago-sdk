@@ -3,6 +3,10 @@ use std::sync::Arc;
 
 use rago_core::{Model, ModelSpec, ProviderErrorCode, RagoError};
 
+#[cfg(feature = "anthropic")]
+use crate::anthropic::{AnthropicConfig, AnthropicMessagesModel};
+#[cfg(feature = "gemini")]
+use crate::gemini::{GeminiConfig, GeminiModel};
 #[cfg(feature = "openai")]
 use crate::openai::{OpenAiConfig, OpenAiResponsesModel};
 #[cfg(feature = "openai-compat")]
@@ -56,6 +60,40 @@ impl ProviderRegistry {
                 cfg = cfg.with_api_key(key);
             }
             let model = OpenAiCompatModel::new(cfg)?;
+            Ok(Arc::new(model))
+        });
+
+        #[cfg(feature = "anthropic")]
+        self.register_factory("anthropic", |spec: &ModelSpec| {
+            let env_name = spec.api_key_env.as_deref().unwrap_or("ANTHROPIC_API_KEY");
+            let api_key = std::env::var(env_name).map_err(|_| {
+                RagoError::provider(
+                    ProviderErrorCode::AuthFailed,
+                    "missing model backend credentials in environment",
+                )
+            })?;
+            let mut cfg = AnthropicConfig::new(api_key, &spec.model_id);
+            if let Some(base_url) = &spec.base_url {
+                cfg = cfg.with_base_url(base_url);
+            }
+            let model = AnthropicMessagesModel::new(cfg)?;
+            Ok(Arc::new(model))
+        });
+
+        #[cfg(feature = "gemini")]
+        self.register_factory("gemini", |spec: &ModelSpec| {
+            let env_name = spec.api_key_env.as_deref().unwrap_or("GEMINI_API_KEY");
+            let api_key = std::env::var(env_name).map_err(|_| {
+                RagoError::provider(
+                    ProviderErrorCode::AuthFailed,
+                    "missing model backend credentials in environment",
+                )
+            })?;
+            let mut cfg = GeminiConfig::new(api_key, &spec.model_id);
+            if let Some(base_url) = &spec.base_url {
+                cfg = cfg.with_base_url(base_url);
+            }
+            let model = GeminiModel::new(cfg)?;
             Ok(Arc::new(model))
         });
     }

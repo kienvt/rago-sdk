@@ -15,6 +15,9 @@ members = [
     "crates/rago-workflow",
     "crates/rago-knowledge",
     "crates/rago-gateway-sdk",
+    "crates/rago-agui",
+    "crates/rago-acp",
+    "crates/rago-eval",
     "crates/rago-enterprise",
     "crates/rago-gov-vn",
     "crates/rago-server",
@@ -47,6 +50,9 @@ rago-team = { path = "crates/rago-team", version = "0.1.0" }
 rago-workflow = { path = "crates/rago-workflow", version = "0.1.0" }
 rago-knowledge = { path = "crates/rago-knowledge", version = "0.1.0" }
 rago-gateway-sdk = { path = "crates/rago-gateway-sdk", version = "0.1.0" }
+rago-agui = { path = "crates/rago-agui", version = "0.1.0" }
+rago-acp = { path = "crates/rago-acp", version = "0.1.0" }
+rago-eval = { path = "crates/rago-eval", version = "0.1.0" }
 rago-enterprise = { path = "crates/rago-enterprise", version = "0.1.0" }
 rago-gov-vn = { path = "crates/rago-gov-vn", version = "0.1.0" }
 rago-server = { path = "crates/rago-server", version = "0.1.0" }

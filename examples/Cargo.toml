@@ -53,12 +53,16 @@ path = "p1_sdk_upgrade_demo.rs"
 name = "p2_hybrid_graph_rag_demo"
 path = "p2_hybrid_graph_rag_demo.rs"
 
+[[bin]]
+name = "p3_ecosystem_agui_acp_eval_demo"
+path = "p3_ecosystem_agui_acp_eval_demo.rs"
+
 [features]
 default = []
 gov-vn = ["rago/gov-vn", "rago/server"]
 
 [dependencies]
-rago = { path = "../crates/rago", features = ["standard"] }
+rago = { path = "../crates/rago", features = ["standard", "agui", "acp", "eval"] }
 async-trait.workspace = true
 base64.workspace = true
 futures.workspace = true

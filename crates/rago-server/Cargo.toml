@@ -16,6 +16,7 @@ gov-vn = ["enterprise", "dep:rago-gov-vn"]
 [dependencies]
 rago-core.workspace = true
 rago-agent.workspace = true
+rago-agui.workspace = true
 rago-knowledge.workspace = true
 rago-provider.workspace = true
 rago-security.workspace = true
@@ -23,6 +24,7 @@ rago-storage.workspace = true
 rago-enterprise = { workspace = true, optional = true }
 rago-gov-vn = { workspace = true, optional = true }
 arc-swap.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 blake3.workspace = true
 chrono.workspace = true

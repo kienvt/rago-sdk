@@ -2909,9 +2909,12 @@ checksum = "dc33ff2d4973d518d823d61aa239014831e521c75da58e3df4840d3f47749d09"
 name = "rago"
 version = "0.1.0"
 dependencies = [
+ "rago-acp",
  "rago-agent",
+ "rago-agui",
  "rago-core",
  "rago-enterprise",
+ "rago-eval",
  "rago-gateway-sdk",
  "rago-gov-vn",
  "rago-guardian",
@@ -2926,6 +2929,25 @@ dependencies = [
  "rago-storage",
  "rago-team",
  "rago-workflow",
+]
+
+[[package]]
+name = "rago-acp"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "futures",
+ "rago-agent",
+ "rago-core",
+ "rago-provider",
+ "rago-security",
+ "rago-storage",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -2948,6 +2970,22 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "rago-agui"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "futures",
+ "rago-agent",
+ "rago-core",
+ "rago-provider",
+ "serde",
+ "serde_json",
+ "tokio",
  "uuid",
 ]
 
@@ -2988,6 +3026,21 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+]
+
+[[package]]
+name = "rago-eval"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "rago-agent",
+ "rago-core",
+ "rago-knowledge",
+ "rago-provider",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3186,6 +3239,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -3220,6 +3274,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry_sdk",
  "rago-agent",
+ "rago-agui",
  "rago-core",
  "rago-enterprise",
  "rago-gov-vn",

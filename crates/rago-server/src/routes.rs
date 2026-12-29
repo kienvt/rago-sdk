@@ -11,6 +11,7 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::{BoxStream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
+use rago_agui::{AgUiAdapter, AgUiTargetResolver, RunAgentInput};
 use rago_core::{
     AgentSpec, AuditExporter, KnowledgeQuery, Member, Message, NoOpAuditExporter, RagoError,
     RunContext, RunEvent, RunInput, Storage,
@@ -52,6 +53,8 @@ pub struct AppState {
     pub vector_store: Option<Arc<dyn VectorStore>>,
     pub knowledge_base: Option<Arc<KnowledgeBase>>,
     pub knowledge_engine: Option<Arc<KnowledgeEngine>>,
+    pub agui_adapter: Option<Arc<AgUiAdapter>>,
+    pub default_agent_id: Option<String>,
     pub audit_exporter: Arc<dyn AuditExporter>,
     pub auth: ServerAuth,
     pub gateway_bridge: GatewayBridgeConfig,
@@ -80,6 +83,8 @@ impl AppState {
             vector_store: None,
             knowledge_base: None,
             knowledge_engine: None,
+            agui_adapter: None,
+            default_agent_id: None,
             audit_exporter: Arc::new(NoOpAuditExporter),
             auth: ServerAuth::disabled(),
             gateway_bridge: GatewayBridgeConfig::default(),
@@ -102,6 +107,19 @@ impl AppState {
 
     pub fn with_knowledge_engine(mut self, engine: Arc<KnowledgeEngine>) -> Self {
         self.knowledge_engine = Some(engine);
+        self
+    }
+
+    /// Mounts a custom open `AgUiAdapter` (wrapping any single `Agent`, `Team`, or dynamic
+    /// `AgUiTargetResolver`) onto `POST /v1/ag-ui` without coupling to `AgentRegistry`.
+    pub fn with_agui_adapter(mut self, adapter: Arc<AgUiAdapter>) -> Self {
+        self.agui_adapter = Some(adapter);
+        self
+    }
+
+    /// Sets the default target agent ID used when `POST /v1/ag-ui` does not specify one explicitly.
+    pub fn with_default_agent_id(mut self, agent_id: impl Into<String>) -> Self {
+        self.default_agent_id = Some(agent_id.into());
         self
     }
 
@@ -448,15 +466,76 @@ pub struct KnowledgeGraphQueryResponse {
     pub shortest_path: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct AgUiQueryParams {
+    #[serde(default)]
+    pub agent_id: Option<String>,
+}
+
+/// Default dynamic `AgUiTargetResolver` backed by `AgentRegistry` when the caller
+/// has not supplied a custom `AppState::with_agui_adapter(...)`.
+struct RegistryAgUiResolver {
+    registry: AgentRegistry,
+    explicit_target: Option<String>,
+    header_target: Option<String>,
+    query_target: Option<String>,
+    default_agent_id: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl AgUiTargetResolver for RegistryAgUiResolver {
+    async fn resolve(
+        &self,
+        _ctx: &RunContext,
+        input: &RunAgentInput,
+    ) -> Result<Arc<dyn Member>, RagoError> {
+        let forwarded_target = input
+            .forwarded_props
+            .get("agentId")
+            .or_else(|| input.forwarded_props.get("agent"))
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
+        let chosen_id = self
+            .explicit_target
+            .clone()
+            .or(forwarded_target)
+            .or_else(|| self.header_target.clone())
+            .or_else(|| self.query_target.clone())
+            .or_else(|| self.default_agent_id.clone())
+            .or_else(|| {
+                let specs = self.registry.list_specs();
+                if specs.len() == 1 {
+                    Some(specs[0].id.clone())
+                } else {
+                    None
+                }
+            });
+
+        let Some(agent_id) = chosen_id else {
+            return Err(RagoError::InvalidSpec(
+                "no target agent specified for AG-UI request (set forwardedProps.agentId, X-Rago-Agent-Id, or default_agent_id)".to_string(),
+            ));
+        };
+
+        let reg = self.registry.get(&agent_id).ok_or_else(|| {
+            RagoError::InvalidSpec(format!("AG-UI target agent '{agent_id}' not found"))
+        })?;
+        Ok(reg.agent as Arc<dyn Member>)
+    }
+}
+
 /// Constructs the complete `rago-server` Axum `Router` with REST, SSE, OpenAPI,
-/// Session History, Knowledge Ingestion, Run Cancellation, Right-to-Erasure,
-/// and Polyglot External Gateway Webhook Bridge endpoints.
+/// AG-UI 1.0 (CopilotKit compatible), Session History, Knowledge/Graph APIs, Run Cancellation,
+/// Right-to-Erasure, and Polyglot External Gateway Webhook Bridge endpoints.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
         .route("/openapi.json", get(openapi_json))
         .route("/v1/agents", get(list_agents).post(upsert_agent))
+        .route("/v1/ag-ui", post(agui_run_dynamic))
+        .route("/v1/ag-ui/{target_id}", post(agui_run_targeted))
         .route("/v1/runs", post(create_run))
         .route("/v1/runs/{id}/stream", get(stream_run))
         .route("/v1/runs/{id}/approve", post(approve_run))
@@ -559,6 +638,100 @@ pub(crate) async fn upsert_agent(
         model_id: stored.model.model_id,
         strict_grounded: stored.strict_grounded,
     }))
+}
+
+/// Dynamic AG-UI 1.0 SSE endpoint (CopilotKit-compatible) resolving any `Agent`, `Team`,
+/// or custom `AgUiTargetResolver` without requiring a fixed `agent_id` in the URL.
+#[utoipa::path(
+    post,
+    path = "/v1/ag-ui",
+    request_body = serde_json::Value,
+    responses(
+        (status = 200, description = "AG-UI 1.0 Server-Sent Events stream (RUN_STARTED, THINKING_*, TEXT_MESSAGE_*, TOOL_CALL_*, STATE_*, CUSTOM, RUN_FINISHED)"),
+        (status = 400, description = "Invalid AG-UI input or unresolved target agent", body = ErrorBody),
+        (status = 401, description = "Unauthorized", body = ErrorBody)
+    )
+)]
+pub(crate) async fn agui_run_dynamic(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<AgUiQueryParams>,
+    Json(input): Json<RunAgentInput>,
+) -> Result<Response, ApiError> {
+    dispatch_agui_sse(state, headers, None, query.agent_id, input).await
+}
+
+/// Optional explicit-target AG-UI 1.0 SSE alias (`POST /v1/ag-ui/{target_id}`).
+#[utoipa::path(
+    post,
+    path = "/v1/ag-ui/{target_id}",
+    params(("target_id" = String, Path, description = "Optional explicit target agent or team ID")),
+    request_body = serde_json::Value,
+    responses(
+        (status = 200, description = "AG-UI 1.0 Server-Sent Events stream"),
+        (status = 400, description = "Invalid AG-UI input or target not found", body = ErrorBody),
+        (status = 401, description = "Unauthorized", body = ErrorBody)
+    )
+)]
+pub(crate) async fn agui_run_targeted(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(target_id): Path<String>,
+    Query(query): Query<AgUiQueryParams>,
+    Json(input): Json<RunAgentInput>,
+) -> Result<Response, ApiError> {
+    dispatch_agui_sse(state, headers, Some(target_id), query.agent_id, input).await
+}
+
+async fn dispatch_agui_sse(
+    state: AppState,
+    headers: HeaderMap,
+    path_target: Option<String>,
+    query_target: Option<String>,
+    input: RunAgentInput,
+) -> Result<Response, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let header_target = headers
+        .get("x-rago-agent-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
+    ctx.principal = Some(principal);
+    if let Some(ref tid) = path_target {
+        ctx.metadata
+            .insert("rago.agui.path_target".to_string(), json!(tid));
+    }
+    if let Some(ref hid) = header_target {
+        ctx.metadata
+            .insert("rago.agui.header_target".to_string(), json!(hid));
+    }
+
+    let adapter = if let Some(custom) = &state.agui_adapter {
+        Arc::clone(custom)
+    } else {
+        Arc::new(AgUiAdapter::with_resolver(Arc::new(RegistryAgUiResolver {
+            registry: state.registry.clone(),
+            explicit_target: path_target,
+            header_target,
+            query_target,
+            default_agent_id: state.default_agent_id.clone(),
+        })))
+    };
+
+    let agui_stream = adapter.run_stream(ctx, input).await?;
+    let sse_stream = agui_stream
+        .filter_map(|evt| async move {
+            serde_json::to_string(&evt)
+                .ok()
+                .map(|payload| Ok::<Event, Infallible>(Event::default().data(payload)))
+        })
+        .boxed();
+
+    Ok(Sse::new(sse_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response())
 }
 
 #[utoipa::path(

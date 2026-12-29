@@ -65,3 +65,9 @@ Minh họa trọn vẹn các năng lực Đợt 2 trên 1 file SQLite duy nhất
 ```bash
 cargo run -p rago-examples --bin p2_hybrid_graph_rag_demo
 ```
+
+### Phase 3 — AG-UI 1.0 (CopilotKit), ACP Duplex Loopback & Model-Agnostic Eval Harness Demo (Offline)
+Minh họa trọn vẹn các năng lực Đợt 3 không cần API key: `AgUiAdapter::for_member` xuất luồng SSE chuẩn AG-UI 1.0 + RFC 6902 `STATE_DELTA`, `AcpClient ↔ AcpServer` JSON-RPC 2.0 loopback, và `rago-eval` chấm điểm Recall@K/MRR/NDCG + ACL Leakage Probe (`0.0%`) + báo cáo Markdown CI Quality Gate:
+```bash
+cargo run -p rago-examples --bin p3_ecosystem_agui_acp_eval_demo
+```

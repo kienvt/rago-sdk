@@ -3,7 +3,11 @@
 //! Rago SDK — Unified facade crate for Microkernel Core, Multi-Agent (`Team`, `Workflow`),
 //! Provider, Guardian, Security, Storage, Knowledge (RAG), Harness, MCP, and Skills APIs.
 
+#[cfg(feature = "acp")]
+pub use rago_acp as acp;
 pub use rago_agent as agent;
+#[cfg(feature = "agui")]
+pub use rago_agui as agui;
 pub use rago_core as core;
 #[cfg(any(
     feature = "enterprise-routing",
@@ -11,6 +15,8 @@ pub use rago_core as core;
     feature = "enterprise-audit"
 ))]
 pub use rago_enterprise as enterprise;
+#[cfg(feature = "eval")]
+pub use rago_eval as eval;
 #[cfg(feature = "gateway-sdk")]
 pub use rago_gateway_sdk as gateway_sdk;
 #[cfg(any(
@@ -42,9 +48,25 @@ pub use rago_team as team;
 #[cfg(feature = "workflow")]
 pub use rago_workflow as workflow;
 
+#[cfg(feature = "acp")]
+pub use rago_acp::{
+    ACP_PROTOCOL_VERSION, AcpClient, AcpContentBlock, AcpServer, AgentCapabilities, AgentInfo,
+    ClientCapabilities, DenyAllPermissionHandler, FnPermissionHandler, FsCapabilities,
+    InitializeParams, InitializeResult, McpServerSpec, PermissionHandler, PermissionOutcome,
+    RequestPermissionParams, RequestPermissionResult, SessionCancelParams, SessionNewParams,
+    SessionNewResult, SessionPromptParams, SessionPromptResult, SessionUpdate, SessionUpdateParams,
+    StopReason,
+};
 pub use rago_agent::{
     Agent, AgentFactory, AsyncContextCompactor, ContextCompactor, LlmSummarizationCompactor,
     RecallMemoryTool, SaveMemoryTool, SlidingWindowCompactor, ToolRegistry, memory_tools,
+};
+#[cfg(feature = "agui")]
+pub use rago_agui::{
+    AgUiAdapter, AgUiContext, AgUiEvent, AgUiEventTranslator, AgUiMessage, AgUiRole,
+    AgUiTargetResolver, AgUiTool, AgUiToolCall, AgUiToolFunction, FrontendToolProxy, JsonPatchOp,
+    RunAgentInput, StaticMemberResolver, agui_input_to_rago, agui_input_to_rago_input,
+    compute_json_patch, encode_sse_data, parse_sse_data, translate_run_stream,
 };
 pub use rago_core::{
     AgentMiddleware, AgentSpec, AiRiskTier, AuditExporter, AuditRecord, BudgetSpec,
@@ -57,6 +79,13 @@ pub use rago_core::{
     RunContext, RunEvent, RunInput, RunOutput, Storage, StructuredOutputSpec, TaintLevel,
     TeamModeSpec, TeamSpec, TokenUsage, Tool, ToolCallRequest, ToolCapability, ToolDefinition,
     ToolOutput, WorkflowSpec,
+};
+#[cfg(feature = "eval")]
+pub use rago_eval::{
+    AclAuditReport, AclProbeCase, AclProbeResult, CitationCase, CitationReport, EvalCase,
+    EvalJudge, EvalReport, ExactMatchJudge, GateViolation, JudgeScore, KeywordRubricJudge,
+    LlmRubricJudge, QualityGate, RetrievalCase, RetrievalCaseResult, RetrievalSummary,
+    evaluate_acl_leakage, evaluate_citation_grounding, evaluate_retrieval,
 };
 #[cfg(feature = "gateway-sdk")]
 pub use rago_gateway_sdk::{
@@ -120,9 +149,13 @@ pub use rago_mcp::{
 };
 #[cfg(feature = "provider-openai-compat")]
 pub use rago_provider::OpenAiCompatEmbeddingModel;
+#[cfg(feature = "provider-anthropic")]
+pub use rago_provider::{AnthropicConfig, AnthropicMessagesModel};
 pub use rago_provider::{
     FallbackModel, ProviderRegistry, RetryPolicy, normalize_strict_json_schema,
 };
+#[cfg(feature = "provider-gemini")]
+pub use rago_provider::{GeminiConfig, GeminiEmbeddingModel, GeminiModel};
 #[cfg(feature = "security")]
 pub use rago_security::{
     ApprovalDecision, AuditSink, BudgetSnapshot, BudgetTracker, CircuitBreaker, PolicyAction,

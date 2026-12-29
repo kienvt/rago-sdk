@@ -20,6 +20,8 @@ use crate::routes::{
         crate::routes::readyz,
         crate::routes::list_agents,
         crate::routes::upsert_agent,
+        crate::routes::agui_run_dynamic,
+        crate::routes::agui_run_targeted,
         crate::routes::create_run,
         crate::routes::stream_run,
         crate::routes::approve_run,

@@ -57,7 +57,7 @@ pub fn scrub_transport_error(err: &reqwest::Error) -> RagoError {
 }
 
 pub fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 408 | 429 | 500 | 502 | 503 | 504)
+    matches!(status, 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
 #[cfg(test)]

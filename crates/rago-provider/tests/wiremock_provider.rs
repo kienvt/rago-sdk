@@ -466,10 +466,12 @@ mod openai_compat_tests {
             .mount(&server)
             .await;
 
+        use rago_core::EmbeddingModel as _;
+
         let retry = rago_provider::RetryPolicy {
             max_retries: 2,
-            base_delay: std::time::Duration::from_millis(5),
-            max_delay: std::time::Duration::from_millis(20),
+            base_delay_ms: 5,
+            max_delay_ms: 20,
         };
         let embedder = rago_provider::OpenAiCompatEmbeddingModel::new(
             OpenAiCompatConfig::new(format!("{}/v1", server.uri()), "bge-m3-vi")
