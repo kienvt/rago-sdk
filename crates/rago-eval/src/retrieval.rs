@@ -102,7 +102,7 @@ pub async fn evaluate_retrieval(
             .find_map(|(idx, doc_id)| {
                 expected
                     .contains(doc_id.as_str())
-                    .then(|| 1.0 / (idx as f64 + 1.0))
+                    .then_some(1.0 / (idx as f64 + 1.0))
             })
             .unwrap_or(0.0);
 
