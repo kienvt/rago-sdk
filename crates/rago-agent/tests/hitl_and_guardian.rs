@@ -165,6 +165,7 @@ async fn agent_policy_gate_denies_env_read_and_audits_to_sqlite() {
     let store = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_env".to_string(),
@@ -221,6 +222,7 @@ async fn agent_hitl_pause_and_resume_survives_full_process_restart_on_sqlite() {
         let mock1 = Arc::new(MockModel::new("openai", "gpt-5-mini"));
         // Turn 1: allowed read_file
         mock1.push_response(ModelResponse {
+            thinking: None,
             text: String::new(),
             tool_calls: vec![ToolCallRequest {
                 call_id: "c_read".to_string(),
@@ -235,6 +237,7 @@ async fn agent_hitl_pause_and_resume_survives_full_process_restart_on_sqlite() {
         });
         // Turn 2: sensitive write_file -> PolicyGate returns Ask -> Pause!
         mock1.push_response(ModelResponse {
+            thinking: None,
             text: String::new(),
             tool_calls: vec![ToolCallRequest {
                 call_id: "c_write".to_string(),
@@ -327,6 +330,7 @@ async fn agent_hitl_resume_deny_reports_denial_to_model() {
     let store = Arc::new(SqliteStore::connect("sqlite::memory:").await.unwrap());
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_write".to_string(),
@@ -377,6 +381,7 @@ async fn agent_taint_escalation_forces_ask_after_reading_untrusted_tool() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     // Turn 1: call untrusted fetch_web (Policy is AllowAll -> executes and taints context!)
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_web".to_string(),
@@ -387,6 +392,7 @@ async fn agent_taint_escalation_forces_ask_after_reading_untrusted_tool() {
     });
     // Turn 2: call write_file -> PolicyGate is allow_all, BUT untrusted taint MUST escalate Allow -> Ask!
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_w".to_string(),
@@ -434,6 +440,7 @@ async fn agent_circuit_breaker_stops_infinite_identical_tool_loop() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     for i in 0..4 {
         mock.push_response(ModelResponse {
+            thinking: None,
             text: String::new(),
             tool_calls: vec![ToolCallRequest {
                 call_id: format!("c_{i}"),
@@ -472,6 +479,7 @@ async fn agent_hitl_approve_session_caches_write_for_subsequent_turns() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     // Turn 1: first write -> pauses for Ask
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "w1".to_string(),
@@ -482,6 +490,7 @@ async fn agent_hitl_approve_session_caches_write_for_subsequent_turns() {
     });
     // Turn 2 (after ApproveSession): second write -> should auto-allow via SessionApprovalCache!
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "w2".to_string(),
@@ -528,6 +537,7 @@ async fn agent_hitl_approve_session_caches_write_for_subsequent_turns() {
 async fn agent_enforces_token_budget_ceiling() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock.push_response(ModelResponse {
+        thinking: None,
         text: "Câu trả lời rất dài".to_string(),
         tool_calls: vec![],
         usage: TokenUsage {

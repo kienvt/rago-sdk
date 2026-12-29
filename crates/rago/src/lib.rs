@@ -42,17 +42,21 @@ pub use rago_team as team;
 #[cfg(feature = "workflow")]
 pub use rago_workflow as workflow;
 
-pub use rago_agent::{Agent, AgentFactory, ContextCompactor, SlidingWindowCompactor, ToolRegistry};
+pub use rago_agent::{
+    Agent, AgentFactory, AsyncContextCompactor, ContextCompactor, LlmSummarizationCompactor,
+    RecallMemoryTool, SaveMemoryTool, SlidingWindowCompactor, ToolRegistry, memory_tools,
+};
 pub use rago_core::{
-    AgentSpec, AiRiskTier, AuditExporter, AuditRecord, BudgetSpec, ComplianceDirective,
-    ComplianceHook, ComplianceIncident, ContentPart, DataClassification, EmbeddingModel,
-    ErasureReport, GuardianSpec, HookRegistry, KnowledgeQuery, Member, Message, MetadataFilter,
-    MockModel, Model, ModelRequest, ModelResponse, ModelRouterHook, ModelSpec, ModelStreamChunk,
-    NoOpAuditExporter, NoOpComplianceHook, NoOpModelRouter, NoOpPiiDetector, NoOpRagFilter,
-    PiiDetectorPlugin, PiiSpan, Principal, ProviderErrorCode, RagFilterHook, RagoError, Role,
-    RouteDecision, RouteRequest, RunCheckpoint, RunContext, RunEvent, RunInput, RunOutput, Storage,
-    StructuredOutputSpec, TaintLevel, TeamModeSpec, TeamSpec, TokenUsage, Tool, ToolCallRequest,
-    ToolCapability, ToolDefinition, ToolOutput, WorkflowSpec,
+    AgentMiddleware, AgentSpec, AiRiskTier, AuditExporter, AuditRecord, BudgetSpec,
+    ComplianceDirective, ComplianceHook, ComplianceIncident, ContentPart, DataClassification,
+    EmbeddingModel, ErasureReport, GuardianSpec, HookRegistry, KnowledgeQuery, Member,
+    MemoryRecord, Message, MetadataFilter, MockModel, Model, ModelRequest, ModelResponse,
+    ModelRouterHook, ModelSpec, ModelStreamChunk, NoOpAuditExporter, NoOpComplianceHook,
+    NoOpModelRouter, NoOpPiiDetector, NoOpRagFilter, PiiDetectorPlugin, PiiSpan, Principal,
+    ProviderErrorCode, RagFilterHook, RagoError, Role, RouteDecision, RouteRequest, RunCheckpoint,
+    RunContext, RunEvent, RunInput, RunOutput, Storage, StructuredOutputSpec, TaintLevel,
+    TeamModeSpec, TeamSpec, TokenUsage, Tool, ToolCallRequest, ToolCapability, ToolDefinition,
+    ToolOutput, WorkflowSpec,
 };
 #[cfg(feature = "gateway-sdk")]
 pub use rago_gateway_sdk::{
@@ -73,20 +77,46 @@ pub use rago_harness::{
 };
 #[cfg(feature = "docker-sandbox")]
 pub use rago_harness::{DockerSandbox, DockerSandboxConfig};
-#[cfg(feature = "pgvector")]
-pub use rago_knowledge::{CompiledPgFilter, PgBindValue, PgVectorStore, compile_pg_filter};
 #[cfg(feature = "knowledge")]
 pub use rago_knowledge::{
-    Document, DocumentChunk, InMemoryVectorStore, KnowledgeBase, LocalHashEmbedder, SearchHit,
-    SearchKnowledgeTool, StructuralChunker, VectorRecord, VectorStore,
+    AsyncChunker, AtomicBlockChunker, ChunkKind, Chunker, ChunkingOutput, CompositeGraphExtractor,
+    CompositeTocExtractor, ContentCipher, ContextualChunker, CrossDocCitationExtractor, Document,
+    DocumentChunk, DocumentLoader, DocumentOutline, DocumentStatus, DocumentSyncRecord,
+    ExternalTextExtractor, FixedWindowChunker, GetDocumentSectionTool, GetDocumentTocTool,
+    GlobalCommunityQuery, GraphEdge, GraphExtractor, GraphNode, GraphNodeKind, GraphPath,
+    GraphQueryMode, GraphQueryRequest, GraphQueryResult, GraphRelation, GraphSubgraph, HtmlLoader,
+    HtmlTocExtractor, HttpReranker, IdentityQueryTransformer, InMemoryBm25Index,
+    InMemoryGraphStore, InMemoryTocSyncStore, InMemoryVectorStore, IngestReport, JsonCsvLoader,
+    KnowledgeBase, KnowledgeEngine, KnowledgeEngineBuilder, KnowledgeEngineSearchTool,
+    KnowledgeGraphStore, KnowledgePreset, LexicalIndex, LlmEntityRelationExtractor, LoaderRegistry,
+    LocalHashEmbedder, LocalKHopQuery, MarkdownLoader, MarkdownTocExtractor, MultiQueryTransformer,
+    NoOpContentCipher, NoOpReranker, NumberedOutlineExtractor, OcrLoaderBridge, OntologySpec,
+    ParentChildChunker, PathFindingQuery, PlainTextLoader, QueryKnowledgeGraphTool,
+    QueryTransformer, RawDocument, ReciprocalRankFusion, RecursiveTextChunker, Reranker,
+    RetrievalMode, RetrievalResult, RulePattern, RulePatternEntityExtractor, ScoreFuser, SearchHit,
+    SearchKnowledgeTool, SemanticChunker, StructuralChunker, StructuralImpactQuery,
+    StructuralTocChunker, SyncDiff, SyncLedger, TocExtractor, TocHierarchyExtractor, TocNode,
+    TocTreeIndex, VectorRecord, VectorStore, VnLegalTocExtractor, WeightedLinearFusion,
+    extract_canonical_doc_code, knowledge_tools, tokenize_vietnamese_lexical,
+};
+#[cfg(feature = "pgvector")]
+pub use rago_knowledge::{
+    CompiledPgFilter, PgBindValue, PgVectorStore, PostgresGraphStore, compile_pg_filter,
 };
 #[cfg(feature = "qdrant")]
 pub use rago_knowledge::{QdrantStore, compile_qdrant_filter};
+#[cfg(all(feature = "knowledge", feature = "sqlite"))]
+pub use rago_knowledge::{SqliteGraphStore, SqliteHybridStore};
 #[cfg(feature = "mcp")]
 pub use rago_mcp::{
-    McpClient, McpManager, McpOAuthConfig, McpServerConfig, McpToolAdapter, McpTransportConfig,
+    FnPiiMasker, KbMcpServer, McpClient, McpManager, McpOAuthConfig, McpServerConfig,
+    McpToolAdapter, McpTransportConfig, NoOpPiiMasker, PiiMasker,
 };
-pub use rago_provider::{ProviderRegistry, RetryPolicy, normalize_strict_json_schema};
+#[cfg(feature = "provider-openai-compat")]
+pub use rago_provider::OpenAiCompatEmbeddingModel;
+pub use rago_provider::{
+    FallbackModel, ProviderRegistry, RetryPolicy, normalize_strict_json_schema,
+};
 #[cfg(feature = "security")]
 pub use rago_security::{
     ApprovalDecision, AuditSink, BudgetSnapshot, BudgetTracker, CircuitBreaker, PolicyAction,

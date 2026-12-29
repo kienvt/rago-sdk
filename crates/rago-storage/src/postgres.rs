@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rago_core::{
-    AuditRecord, DataClassification, ErasureReport, Message, RagoError, Role, RunCheckpoint,
-    Storage, TaintLevel,
+    AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError, Role,
+    RunCheckpoint, Storage, TaintLevel,
 };
 use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions};
@@ -399,6 +399,21 @@ impl Storage for PostgresStore {
 
     async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError> {
         self.append_chained_audit(event, None, None).await
+    }
+
+    async fn save_memory(&self, record: &MemoryRecord) -> Result<(), RagoError> {
+        PostgresStore::save_memory(self, record).await
+    }
+
+    async fn list_memories(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, RagoError> {
+        let all = PostgresStore::list_memories(self, tenant_id, subject_id).await?;
+        let skip = all.len().saturating_sub(limit);
+        Ok(all.into_iter().skip(skip).collect())
     }
 
     async fn erase_subject(

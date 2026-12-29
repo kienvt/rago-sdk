@@ -2,8 +2,14 @@
 
 pub mod compaction;
 pub mod factory;
+pub mod memory_tools;
 pub mod runtime;
 
-pub use compaction::{ContextCompactor, SlidingWindowCompactor};
+pub use compaction::{
+    AsyncContextCompactor, ContextCompactor, LlmSummarizationCompactor, SlidingWindowCompactor,
+};
 pub use factory::AgentFactory;
-pub use runtime::{Agent, ToolRegistry};
+pub use memory_tools::{RecallMemoryTool, SaveMemoryTool, memory_tools};
+pub use runtime::{
+    Agent, DEFAULT_MAX_TOOL_OUTPUT_BYTES, DEFAULT_SESSION_HISTORY_LIMIT, ToolRegistry,
+};

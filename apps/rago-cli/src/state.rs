@@ -516,10 +516,22 @@ impl HarnessAppState {
                     }
                 }
             }
+            RunEvent::ThinkingDelta { text } => {
+                if sub_agent_id.is_none() && !text.is_empty() {
+                    self.status.running = true;
+                }
+            }
             RunEvent::TextDelta { text } => {
                 if sub_agent_id.is_none() {
                     self.streaming_buffer.push_str(text);
                     self.recompute_context();
+                }
+            }
+            RunEvent::ToolProgress {
+                call_id, message, ..
+            } => {
+                if let Some(node) = self.tool_nodes.iter_mut().find(|n| n.call_id == *call_id) {
+                    node.args_preview = message.clone();
                 }
             }
             RunEvent::ToolCallRequested {

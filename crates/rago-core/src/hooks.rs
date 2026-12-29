@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::RagoError;
 use crate::spec::AgentSpec;
-use crate::types::{AuditRecord, DataClassification, RunContext, RunOutput};
+use crate::types::{
+    AuditRecord, DataClassification, ModelRequest, ModelResponse, RunContext, RunOutput,
+    ToolCallRequest, ToolOutput,
+};
 
 // ============================================================================
 // 1. ModelRouterHook (Hybrid Cloud / On-Prem / Air-Gapped routing)
@@ -233,7 +236,55 @@ impl PiiDetectorPlugin for NoOpPiiDetector {
 }
 
 // ============================================================================
-// HookRegistry — zero-overhead defaults for all 5 Extension Hooks
+// 6. AgentMiddleware (General-purpose developer lifecycle hooks)
+// ============================================================================
+
+/// General-purpose lifecycle middleware for observability, semantic caching,
+/// billing, rate-limiting, or custom request/response instrumentation.
+#[async_trait]
+pub trait AgentMiddleware: Send + Sync {
+    fn name(&self) -> &str;
+
+    async fn before_model(
+        &self,
+        _ctx: &RunContext,
+        _req: &mut ModelRequest,
+    ) -> Result<(), RagoError> {
+        Ok(())
+    }
+
+    async fn after_model(
+        &self,
+        _ctx: &RunContext,
+        _resp: &ModelResponse,
+        _duration_ms: u64,
+    ) -> Result<(), RagoError> {
+        Ok(())
+    }
+
+    async fn before_tool(
+        &self,
+        _ctx: &RunContext,
+        _call: &mut ToolCallRequest,
+    ) -> Result<(), RagoError> {
+        Ok(())
+    }
+
+    async fn after_tool(
+        &self,
+        _ctx: &RunContext,
+        _call: &ToolCallRequest,
+        _output: &ToolOutput,
+        _duration_ms: u64,
+    ) -> Result<(), RagoError> {
+        Ok(())
+    }
+
+    async fn on_error(&self, _ctx: &RunContext, _err: &RagoError) {}
+}
+
+// ============================================================================
+// HookRegistry — zero-overhead defaults for all Extension Hooks & Middleware
 // ============================================================================
 
 #[derive(Clone)]
@@ -243,6 +294,7 @@ pub struct HookRegistry {
     pub compliance: Arc<dyn ComplianceHook>,
     pub audit_exporter: Arc<dyn AuditExporter>,
     pub pii_detectors: Vec<Arc<dyn PiiDetectorPlugin>>,
+    pub middlewares: Vec<Arc<dyn AgentMiddleware>>,
 }
 
 impl Default for HookRegistry {
@@ -259,6 +311,7 @@ impl HookRegistry {
             compliance: Arc::new(NoOpComplianceHook),
             audit_exporter: Arc::new(NoOpAuditExporter),
             pii_detectors: Vec::new(),
+            middlewares: Vec::new(),
         }
     }
 
@@ -284,6 +337,11 @@ impl HookRegistry {
 
     pub fn with_pii_detector(mut self, plugin: Arc<dyn PiiDetectorPlugin>) -> Self {
         self.pii_detectors.push(plugin);
+        self
+    }
+
+    pub fn with_middleware(mut self, middleware: Arc<dyn AgentMiddleware>) -> Self {
+        self.middlewares.push(middleware);
         self
     }
 }

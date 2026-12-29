@@ -287,6 +287,7 @@ async fn agent_edits_and_tests_real_temp_repo_in_sandbox() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     // Turn 1: agent reads calc.py
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c1".to_string(),
@@ -297,6 +298,7 @@ async fn agent_edits_and_tests_real_temp_repo_in_sandbox() {
     });
     // Turn 2: agent fixes the bug via edit_file
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c2".to_string(),
@@ -307,6 +309,7 @@ async fn agent_edits_and_tests_real_temp_repo_in_sandbox() {
     });
     // Turn 3: agent runs test_calc.py inside sandbox
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c3".to_string(),

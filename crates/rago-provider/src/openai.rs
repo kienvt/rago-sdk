@@ -241,10 +241,56 @@ fn encode_message_for_responses(msg: &Message, out: &mut Vec<Value>) {
             }
         }
         Role::User => {
-            let text = msg.text_content();
+            let mut parts = Vec::new();
+            for part in &msg.content {
+                match part {
+                    ContentPart::Text { text } => {
+                        parts.push(json!({ "type": "input_text", "text": text }));
+                    }
+                    ContentPart::Image {
+                        url,
+                        base64,
+                        mime_type,
+                    } => {
+                        if let Some(u) = url {
+                            parts.push(json!({ "type": "input_image", "image_url": u }));
+                        } else if let Some(b64) = base64 {
+                            let data_uri = format!("data:{mime_type};base64,{b64}");
+                            parts.push(json!({ "type": "input_image", "image_url": data_uri }));
+                        }
+                    }
+                    ContentPart::File {
+                        filename,
+                        mime_type,
+                        base64,
+                        url,
+                    } => {
+                        if let Some(b64) = base64 {
+                            let file_data = format!("data:{mime_type};base64,{b64}");
+                            parts.push(json!({
+                                "type": "input_file",
+                                "filename": filename,
+                                "file_data": file_data,
+                            }));
+                        } else if let Some(u) = url {
+                            parts.push(json!({
+                                "type": "input_file",
+                                "filename": filename,
+                                "file_url": u,
+                            }));
+                        }
+                    }
+                    ContentPart::Thinking { .. }
+                    | ContentPart::ToolCall(_)
+                    | ContentPart::ToolResult { .. } => {}
+                }
+            }
+            if parts.is_empty() {
+                parts.push(json!({ "type": "input_text", "text": "" }));
+            }
             out.push(json!({
                 "role": "user",
-                "content": [{ "type": "input_text", "text": text }]
+                "content": parts
             }));
         }
         Role::Assistant => {
@@ -258,7 +304,10 @@ fn encode_message_for_responses(msg: &Message, out: &mut Vec<Value>) {
                         }
                     }
                     ContentPart::ToolCall(tc) => tool_calls.push(tc),
-                    ContentPart::ToolResult { .. } => {}
+                    ContentPart::Thinking { .. }
+                    | ContentPart::Image { .. }
+                    | ContentPart::File { .. }
+                    | ContentPart::ToolResult { .. } => {}
                 }
             }
             if !text_parts.is_empty() {
@@ -297,12 +346,22 @@ fn encode_message_for_responses(msg: &Message, out: &mut Vec<Value>) {
 
 pub(crate) fn parse_responses_body(body: &Value) -> Result<ModelResponse, RagoError> {
     let mut text = String::new();
+    let mut thinking = String::new();
     let mut tool_calls = Vec::new();
 
     if let Some(outputs) = body.get("output").and_then(Value::as_array) {
         for item in outputs {
             let item_type = item.get("type").and_then(Value::as_str).unwrap_or_default();
             match item_type {
+                "reasoning" => {
+                    if let Some(summaries) = item.get("summary").and_then(Value::as_array) {
+                        for s in summaries {
+                            if let Some(t) = s.get("text").and_then(Value::as_str) {
+                                thinking.push_str(t);
+                            }
+                        }
+                    }
+                }
                 "message" => {
                     if let Some(contents) = item.get("content").and_then(Value::as_array) {
                         for c in contents {
@@ -351,6 +410,7 @@ pub(crate) fn parse_responses_body(body: &Value) -> Result<ModelResponse, RagoEr
 
     Ok(ModelResponse {
         text,
+        thinking: (!thinking.is_empty()).then_some(thinking),
         tool_calls,
         usage,
     })
@@ -472,6 +532,17 @@ impl Model for OpenAiResponsesModel {
                     .unwrap_or(event.event.as_str());
 
                 match evt_type {
+                    "response.reasoning_summary_text.delta" | "response.reasoning.delta" => {
+                        if let Some(delta) = data.get("delta").and_then(Value::as_str)
+                            && !delta.is_empty()
+                            && tx
+                                .send(Ok(ModelStreamChunk::ThinkingDelta(delta.to_string())))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
                     "response.output_text.delta" | "response.text.delta" => {
                         if let Some(delta) = data.get("delta").and_then(Value::as_str)
                             && !delta.is_empty()

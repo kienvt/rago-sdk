@@ -120,6 +120,7 @@ async fn run_pause_phase(db_path: &PathBuf) -> Result<String, Box<dyn std::error
 
     let mock1 = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock1.push_response(ModelResponse {
+        thinking: None,
         text: "Đang đọc tài liệu hiện tại...".to_string(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_read".to_string(),
@@ -133,6 +134,7 @@ async fn run_pause_phase(db_path: &PathBuf) -> Result<String, Box<dyn std::error
         },
     });
     mock1.push_response(ModelResponse {
+        thinking: None,
         text: "Chuẩn bị cập nhật báo cáo...".to_string(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_write".to_string(),

@@ -185,6 +185,7 @@ async fn agent_progressively_loads_skill_and_reads_reference_in_loop() {
 
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_load".to_string(),
@@ -194,6 +195,7 @@ async fn agent_progressively_loads_skill_and_reads_reference_in_loop() {
         usage: TokenUsage::default(),
     });
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_res".to_string(),

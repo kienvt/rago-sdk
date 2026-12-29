@@ -133,6 +133,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![
             ToolCallRequest {
@@ -149,6 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         usage: TokenUsage::default(),
     });
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_ref".to_string(),

@@ -248,6 +248,7 @@ async fn least_privilege_blocks_sub_agent_from_exceeding_parent_capabilities() {
     let child_mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     // Sub-agent attempts to call `dangerous_write` (WriteFs), which parent team does NOT allow!
     child_mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_esc".to_string(),
@@ -294,6 +295,7 @@ async fn least_privilege_blocks_sub_agent_from_exceeding_parent_capabilities() {
 async fn budget_inheritance_prevents_sub_agent_from_exceeding_parent_budget() {
     let greedy_mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     greedy_mock.push_response(ModelResponse {
+        thinking: None,
         text: "Response using 500 tokens".to_string(),
         tool_calls: vec![],
         usage: TokenUsage {

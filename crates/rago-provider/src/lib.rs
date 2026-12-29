@@ -1,5 +1,6 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used, clippy::panic))]
 
+pub mod fallback;
 pub mod registry;
 pub mod retry;
 pub mod schema;
@@ -11,10 +12,13 @@ pub mod openai;
 #[cfg(feature = "openai-compat")]
 pub mod openai_compat;
 
+pub use fallback::FallbackModel;
 #[cfg(feature = "openai")]
 pub use openai::{OpenAiConfig, OpenAiEmbeddingModel, OpenAiResponsesModel};
 #[cfg(feature = "openai-compat")]
-pub use openai_compat::{CompatApiMode, OpenAiCompatConfig, OpenAiCompatModel};
+pub use openai_compat::{
+    CompatApiMode, OpenAiCompatConfig, OpenAiCompatEmbeddingModel, OpenAiCompatModel,
+};
 pub use registry::{ModelFactory, ProviderRegistry};
 pub use retry::RetryPolicy;
 pub use schema::normalize_strict_json_schema;

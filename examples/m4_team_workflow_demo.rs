@@ -88,6 +88,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("[2/3] Kiểm chứng Least-Privilege (Sub-agent KHÔNG vượt quyền cha):");
     let m_rogue = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     m_rogue.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_rogue".to_string(),

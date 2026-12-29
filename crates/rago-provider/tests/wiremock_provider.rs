@@ -156,6 +156,7 @@ mod openai_tests {
 
         while let Some(item) = stream.next().await {
             match item.unwrap() {
+                ModelStreamChunk::ThinkingDelta(_) => {}
                 ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                 ModelStreamChunk::ToolCall(tc) => calls.push(tc),
                 ModelStreamChunk::Usage(u) => total_tokens = u.total_tokens,
@@ -440,5 +441,104 @@ mod openai_compat_tests {
             }
         }
         assert_eq!(collected, "Chào Air-Gapped!");
+    }
+
+    #[tokio::test]
+    async fn compat_embedding_and_reasoning_and_multimodal_wiremock() {
+        let server = MockServer::start().await;
+
+        // 1. Embeddings endpoint with 429 retry -> 200 success
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(429))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/embeddings"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "data": [
+                    { "index": 1, "embedding": [0.3, 0.4] },
+                    { "index": 0, "embedding": [0.1, 0.2] }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let retry = rago_provider::RetryPolicy {
+            max_retries: 2,
+            base_delay: std::time::Duration::from_millis(5),
+            max_delay: std::time::Duration::from_millis(20),
+        };
+        let embedder = rago_provider::OpenAiCompatEmbeddingModel::new(
+            OpenAiCompatConfig::new(format!("{}/v1", server.uri()), "bge-m3-vi")
+                .with_api_key("local-key")
+                .with_retry(retry),
+        )
+        .unwrap()
+        .with_dimensions(2);
+
+        let vecs = embedder
+            .embed(&["Văn bản A".to_string(), "Văn bản B".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(vecs.len(), 2);
+        assert_eq!(vecs[0], vec![0.1, 0.2]);
+        assert_eq!(vecs[1], vec![0.3, 0.4]);
+
+        // 2. Chat completions with image_url multimodal payload + reasoning_content SSE
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Đang soi ảnh...\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Đây là quyết định 120.\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse),
+            )
+            .mount(&server)
+            .await;
+
+        let model =
+            OpenAiCompatModel::new(OpenAiCompatConfig::new(server.uri(), "deepseek-r1-local"))
+                .unwrap();
+        let req = ModelRequest {
+            model_id: "deepseek-r1-local".to_string(),
+            instructions: None,
+            messages: vec![Message::user_with_parts(vec![
+                rago_core::ContentPart::Text {
+                    text: "Đọc ảnh".to_string(),
+                },
+                rago_core::ContentPart::Image {
+                    url: None,
+                    base64: Some("iVBORw0KGgo=".to_string()),
+                    mime_type: "image/png".to_string(),
+                },
+            ])],
+            tools: vec![],
+            temperature: None,
+            max_output_tokens: None,
+            structured_output: None,
+            prompt_cache_key: None,
+        };
+        let mut stream = model
+            .generate_stream(req, CancellationToken::new())
+            .await
+            .unwrap();
+        let mut thinking = String::new();
+        let mut text = String::new();
+        while let Some(chunk) = stream.next().await {
+            match chunk.unwrap() {
+                ModelStreamChunk::ThinkingDelta(t) => thinking.push_str(&t),
+                ModelStreamChunk::TextDelta(t) => text.push_str(&t),
+                _ => {}
+            }
+        }
+        assert_eq!(thinking, "Đang soi ảnh...");
+        assert_eq!(text, "Đây là quyết định 120.");
     }
 }

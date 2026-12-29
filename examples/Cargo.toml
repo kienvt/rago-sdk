@@ -45,6 +45,14 @@ name = "m6_enterprise_gov_demo"
 path = "m6_enterprise_gov_demo.rs"
 required-features = ["gov-vn"]
 
+[[bin]]
+name = "p1_sdk_upgrade_demo"
+path = "p1_sdk_upgrade_demo.rs"
+
+[[bin]]
+name = "p2_hybrid_graph_rag_demo"
+path = "p2_hybrid_graph_rag_demo.rs"
+
 [features]
 default = []
 gov-vn = ["rago/gov-vn", "rago/server"]

@@ -342,6 +342,7 @@ capabilities = ["write_fs"]
 
     let model = Arc::new(MockModel::new("mock", "coder"));
     model.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "w1".to_string(),

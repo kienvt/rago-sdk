@@ -197,6 +197,7 @@ async fn mcp_tool_taint_escalates_subsequent_agent_write_to_hitl_ask() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     // Turn 1: call untrusted MCP tool -> sets ctx.taint = Untrusted
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_mcp".to_string(),
@@ -207,6 +208,7 @@ async fn mcp_tool_taint_escalates_subsequent_agent_write_to_hitl_ask() {
     });
     // Turn 2: call write_summary -> even under PolicyGate::allow_all(), Untrusted taint forces Ask!
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_write".to_string(),

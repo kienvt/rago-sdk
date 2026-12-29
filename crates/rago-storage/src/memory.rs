@@ -2,41 +2,12 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
-use chrono::{DateTime, Utc};
-use rago_core::{AuditRecord, ErasureReport, Message, RagoError, RunCheckpoint, Storage};
-use serde::{Deserialize, Serialize};
-use uuid::Uuid;
+use rago_core::{
+    AuditRecord, ErasureReport, MemoryRecord, Message, RagoError, RunCheckpoint, Storage,
+};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct MemoryEntry {
-    pub memory_id: String,
-    pub tenant_id: String,
-    pub subject_id: String,
-    pub agent_id: String,
-    pub key: String,
-    pub value: serde_json::Value,
-    pub created_at: DateTime<Utc>,
-}
-
-impl MemoryEntry {
-    pub fn new(
-        tenant_id: impl Into<String>,
-        subject_id: impl Into<String>,
-        agent_id: impl Into<String>,
-        key: impl Into<String>,
-        value: serde_json::Value,
-    ) -> Self {
-        Self {
-            memory_id: Uuid::new_v4().to_string(),
-            tenant_id: tenant_id.into(),
-            subject_id: subject_id.into(),
-            agent_id: agent_id.into(),
-            key: key.into(),
-            value,
-            created_at: Utc::now(),
-        }
-    }
-}
+/// Backward-compatible alias for `rago_core::MemoryRecord`.
+pub type MemoryEntry = MemoryRecord;
 
 #[derive(Debug, Clone)]
 struct StoredMessage {
@@ -193,6 +164,43 @@ impl Storage for InMemoryStore {
             .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
         guard.audit_logs.push(event.clone());
         Ok(())
+    }
+
+    async fn save_memory(&self, record: &MemoryRecord) -> Result<(), RagoError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        if let Some(existing) = guard
+            .memories
+            .iter_mut()
+            .find(|m| m.memory_id == record.memory_id)
+        {
+            *existing = record.clone();
+        } else {
+            guard.memories.push(record.clone());
+        }
+        Ok(())
+    }
+
+    async fn list_memories(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+        limit: usize,
+    ) -> Result<Vec<MemoryRecord>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        let matched: Vec<MemoryRecord> = guard
+            .memories
+            .iter()
+            .filter(|m| m.tenant_id == tenant_id && m.subject_id == subject_id)
+            .cloned()
+            .collect();
+        let skip = matched.len().saturating_sub(limit);
+        Ok(matched.into_iter().skip(skip).collect())
     }
 
     async fn erase_subject(

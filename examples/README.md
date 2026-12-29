@@ -53,3 +53,15 @@ cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
 # 2. Khởi chạy AI Platform Control Plane (`rago-server` REST/SSE + OpenAPI + Hot-Reload)
 cargo run -p rago-server --features gov-vn -- configs/platform.gov-vn.toml
 ```
+
+### Phase 1 — Reusable AI Agent SDK Upgrade Demo (Offline, Không cần API Key)
+Minh họa trọn vẹn các năng lực Đợt 1: `FallbackModel` (503 failover), `AgentMiddleware`, Multimodal (`Image`/`File`), `ThinkingDelta` streaming qua Egress Guardian, `SaveMemoryTool`/`RecallMemoryTool`, Auto Multi-Turn Session Recall từ SQLite, và `LlmSummarizationCompactor`:
+```bash
+cargo run -p rago-examples --bin p1_sdk_upgrade_demo
+```
+
+### Phase 2 — Model-Agnostic Hybrid RAG, TOC Tree, Dual-Layer Graph KB & `kb-mcp` Demo (Offline)
+Minh họa trọn vẹn các năng lực Đợt 2 trên 1 file SQLite duy nhất: `SqliteHybridStore` (`FTS5` + Vector + RRF + Parent Expansion), `blake3` incremental sync, bóc TOC 0-LLM, `CrossDocCitationExtractor` với `StubTarget` auto-resolution, Graph Impact Analysis (*"Điều 18 bị văn bản nào sửa đổi?"*), Pre-Filter ACL chặn tài liệu `MẬT`, `KbMcpServer` che PII đầu ra, và Right-to-Erasure:
+```bash
+cargo run -p rago-examples --bin p2_hybrid_graph_rag_demo
+```

@@ -100,6 +100,45 @@ match agent.run(RunContext::new(), RunInput::new("Sửa file Cargo.toml")).await
 }
 ```
 
+### 1.4 Các tính năng Reusable SDK (Đợt 1): Auto Multi-Turn Recall, Long-Term Memory, Middleware, Fallback & Summarization
+```rust
+use std::sync::Arc;
+use rago::{
+    Agent, AgentMiddleware, FallbackModel, HookRegistry, LlmSummarizationCompactor,
+    OpenAiCompatConfig, OpenAiCompatEmbeddingModel, RunContext, RunInput, SqliteStore,
+    Storage, ToolRegistry, memory_tools,
+};
+
+// 1) Fallback Chain (Primary -> Backup On-Prem khi gặp 429/503/timeout)
+let resilient = Arc::new(FallbackModel::new(vec![primary_model, backup_onprem_model])?);
+
+// 2) On-Prem Embeddings (vLLM / Ollama / HuggingFace TEI bge-m3-vi)
+let embedder = OpenAiCompatEmbeddingModel::new(
+    OpenAiCompatConfig::new("http://10.10.8.20:8081/v1", "bge-m3-vi"),
+)?.with_dimensions(1024);
+
+// 3) Long-Term Memory tools + Auto Multi-Turn Session Recall + LLM Summarization Compactor
+let store: Arc<dyn Storage> = Arc::new(SqliteStore::connect_file(".rago/agent.db").await?);
+let mut tools = ToolRegistry::new();
+for t in memory_tools(Arc::clone(&store), "gov-assistant") {
+    tools.register_arc(t);
+}
+
+let agent = Agent::new(spec, resilient, tools, HookRegistry::new().with_middleware(my_mw))
+    .with_storage(Arc::clone(&store))
+    .with_session_history_limit(40) // tự nạp 40 tin nhắn gần nhất khi input.history rỗng
+    .with_async_compactor(Arc::new(LlmSummarizationCompactor::new(fast_model, 16_000, 10)));
+
+// 4) Multimodal input (Ảnh + Văn bản)
+let input = RunInput::new("Tóm tắt nội dung ảnh công văn này")
+    .with_image_base64(png_base64, "image/png");
+let out = agent.run(RunContext::new().with_session_id("sess-1"), input).await?;
+```
+Chạy thử trực tiếp ví dụ offline đầy đủ:
+```bash
+cargo run -p rago-examples --bin p1_sdk_upgrade_demo
+```
+
 ---
 
 ## 2. Sử dụng Coding-Agent CLI & TUI (`apps/rago-cli`)
@@ -193,10 +232,11 @@ editor_keymap = "emacs"          # emacs | vim
 - **`StateGraphBuilder<S>`:** xây dựng đồ thị chu trình (Supervisor → Coder → Reviewer → quay lại Coder nếu chưa đạt), tự lưu checkpoint sau mỗi node vào `Storage`, và hỗ trợ **Time-Travel Forking** (`fork_from_checkpoint`).
 - Xem mã nguồn chạy thử đầy đủ tại [examples/m4_team_workflow_demo.rs](../examples/m4_team_workflow_demo.rs) và [examples/src/bin/m4_autonomy_demo.rs](../examples/src/bin/m4_autonomy_demo.rs).
 
-### 3.2 Pre-Filtered RAG (`rago-knowledge`)
-- `KnowledgeBase` luôn gọi `RagFilterHook::build_filter` **trước** khi tìm kiếm vector (tuyệt đối không post-filter trong RAM).
-- Hỗ trợ 3 backend: `InMemoryVectorStore`, `PgVectorStore` (`feature = "pgvector"`), và `QdrantStore` (`feature = "qdrant"` dùng `qdrant-client 1.20` gRPC).
-- Xem [examples/m4_rag_knowledge_demo.rs](../examples/m4_rag_knowledge_demo.rs).
+### 3.2 Model-Agnostic Hybrid RAG, Document TOC & Dual-Layer Graph KB (`rago-knowledge`)
+- **`KnowledgeEngine`** hỗ trợ từ chế độ **Zero-Model** (`KnowledgeEngine::zero_model_sqlite` — không cần Embedding/LLM) đến **Hybrid Local-First** (`KnowledgeEngine::hybrid_sqlite` — FTS5 + Vector BLOB + RRF + Parent Expansion) và **Enterprise GraphRAG** (`PgVectorStore`/`QdrantStore` + `PostgresGraphStore` + `HttpReranker`).
+- **6 Common Chunkers:** `FixedWindowChunker`, `RecursiveTextChunker`, `StructuralTocChunker`, `ParentChildChunker`, `AtomicBlockChunker`, `SemanticChunker`/`ContextualChunker` cùng `blake3` incremental sync.
+- **TOC & Dual-Layer Graph KB:** `CompositeTocExtractor` (VN Legal `Phần/Chương/Mục/Điều/Khoản`, Markdown, Numbered, HTML), `CrossDocCitationExtractor` (tự tạo & tự nối `StubTarget` cho `IMPLEMENTS`/`AMENDS`/`REPLACES`), ACL-aware K-hop traversal & 4 Agentic Tools (`knowledge_tools(engine)`).
+- Xem cẩm nang chi tiết tại [docs/KNOWLEDGE_AND_GRAPH_GUIDE.md](KNOWLEDGE_AND_GRAPH_GUIDE.md) và ví dụ offline tại [examples/p2_hybrid_graph_rag_demo.rs](../examples/p2_hybrid_graph_rag_demo.rs).
 
 ### 3.3 External Chat Gateways (`rago-gateway-sdk` + `plugins-examples/`)
 - Core SDK không phụ thuộc Telegram/Zalo. Implement trait `GatewayPlugin` trong crate ngoài và chạy qua `GatewayHost`:

@@ -2,6 +2,8 @@
 
 pub mod client;
 pub mod config;
+pub mod kb_server;
 
 pub use client::{McpClient, McpManager, McpToolAdapter};
 pub use config::{McpOAuthConfig, McpServerConfig, McpTransportConfig};
+pub use kb_server::{FnPiiMasker, KbMcpServer, NoOpPiiMasker, PiiMasker};

@@ -184,6 +184,7 @@ async fn agent_enforces_max_turns_budget_and_compaction() {
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     for i in 0..3 {
         mock.push_response(ModelResponse {
+            thinking: None,
             text: String::new(),
             tool_calls: vec![ToolCallRequest {
                 call_id: format!("loop_{i}"),

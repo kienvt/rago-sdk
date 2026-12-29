@@ -48,6 +48,7 @@ impl MockModel {
     pub fn push_text(&self, text: impl Into<String>) -> &Self {
         self.push_response(ModelResponse {
             text: text.into(),
+            thinking: None,
             tool_calls: Vec::new(),
             usage: TokenUsage {
                 prompt_tokens: 10,
@@ -114,10 +115,12 @@ impl Model for MockModel {
             MockTurn::Response(r) => Ok(r),
             MockTurn::Stream(chunks) => {
                 let mut text = String::new();
+                let mut thinking = String::new();
                 let mut tool_calls = Vec::new();
                 let mut usage = TokenUsage::default();
                 for chunk in chunks {
                     match chunk {
+                        ModelStreamChunk::ThinkingDelta(t) => thinking.push_str(&t),
                         ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                         ModelStreamChunk::ToolCall(tc) => tool_calls.push(tc),
                         ModelStreamChunk::Usage(u) => usage.add_assign(u),
@@ -126,6 +129,7 @@ impl Model for MockModel {
                 }
                 Ok(ModelResponse {
                     text,
+                    thinking: (!thinking.is_empty()).then_some(thinking),
                     tool_calls,
                     usage,
                 })
@@ -154,6 +158,11 @@ impl Model for MockModel {
             }
             MockTurn::Response(resp) => {
                 let mut chunks = Vec::new();
+                if let Some(thinking) = resp.thinking
+                    && !thinking.is_empty()
+                {
+                    chunks.push(Ok(ModelStreamChunk::ThinkingDelta(thinking)));
+                }
                 if !resp.text.is_empty() {
                     chunks.push(Ok(ModelStreamChunk::TextDelta(resp.text)));
                 }

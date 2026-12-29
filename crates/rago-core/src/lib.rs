@@ -14,10 +14,10 @@ pub mod types;
 pub use error::{ProviderErrorCode, RagoError};
 pub use event::RunEvent;
 pub use hooks::{
-    AuditExporter, ComplianceDirective, ComplianceHook, ComplianceIncident, HookRegistry,
-    KnowledgeQuery, MetadataFilter, ModelRouterHook, NoOpAuditExporter, NoOpComplianceHook,
-    NoOpModelRouter, NoOpPiiDetector, NoOpRagFilter, PiiDetectorPlugin, PiiSpan, RagFilterHook,
-    RouteDecision, RouteRequest,
+    AgentMiddleware, AuditExporter, ComplianceDirective, ComplianceHook, ComplianceIncident,
+    HookRegistry, KnowledgeQuery, MetadataFilter, ModelRouterHook, NoOpAuditExporter,
+    NoOpComplianceHook, NoOpModelRouter, NoOpPiiDetector, NoOpRagFilter, PiiDetectorPlugin,
+    PiiSpan, RagFilterHook, RouteDecision, RouteRequest,
 };
 pub use mock::{MockModel, MockTurn};
 pub use spec::{
@@ -25,10 +25,10 @@ pub use spec::{
 };
 pub use traits::{EmbeddingModel, Member, Model, Storage, Tool};
 pub use types::{
-    AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, Message, ModelRequest,
-    ModelResponse, ModelStreamChunk, Principal, Role, RunCheckpoint, RunContext, RunInput,
-    RunOutput, StructuredOutputSpec, TaintLevel, TokenUsage, ToolCallRequest, ToolCapability,
-    ToolDefinition, ToolOutput,
+    AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,
+    ModelRequest, ModelResponse, ModelStreamChunk, Principal, Role, RunCheckpoint, RunContext,
+    RunInput, RunOutput, StructuredOutputSpec, TaintLevel, TokenUsage, ToolCallRequest,
+    ToolCapability, ToolDefinition, ToolOutput,
 };
 
 #[cfg(test)]

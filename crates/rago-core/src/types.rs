@@ -20,6 +20,26 @@ pub enum ContentPart {
     Text {
         text: String,
     },
+    Thinking {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    Image {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base64: Option<String>,
+        mime_type: String,
+    },
+    File {
+        filename: String,
+        mime_type: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base64: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
+    },
     ToolCall(ToolCallRequest),
     ToolResult {
         call_id: String,
@@ -41,6 +61,14 @@ impl Message {
         Self {
             role: Role::User,
             content: vec![ContentPart::Text { text: text.into() }],
+            timestamp: Utc::now(),
+        }
+    }
+
+    pub fn user_with_parts(parts: Vec<ContentPart>) -> Self {
+        Self {
+            role: Role::User,
+            content: parts,
             timestamp: Utc::now(),
         }
     }
@@ -267,6 +295,8 @@ pub struct ModelRequest {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelResponse {
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRequest>,
     #[serde(default)]
@@ -275,6 +305,7 @@ pub struct ModelResponse {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ModelStreamChunk {
+    ThinkingDelta(String),
     TextDelta(String),
     ToolCall(ToolCallRequest),
     Usage(TokenUsage),
@@ -361,6 +392,8 @@ pub struct RunInput {
     #[serde(default)]
     pub history: Vec<Message>,
     #[serde(default)]
+    pub attachments: Vec<ContentPart>,
+    #[serde(default)]
     pub structured_output: Option<StructuredOutputSpec>,
 }
 
@@ -369,12 +402,40 @@ impl RunInput {
         Self {
             message: message.into(),
             history: Vec::new(),
+            attachments: Vec::new(),
             structured_output: None,
         }
     }
 
     pub fn with_history(mut self, history: Vec<Message>) -> Self {
         self.history = history;
+        self
+    }
+
+    pub fn with_attachment(mut self, part: ContentPart) -> Self {
+        self.attachments.push(part);
+        self
+    }
+
+    pub fn with_image_url(mut self, url: impl Into<String>, mime_type: impl Into<String>) -> Self {
+        self.attachments.push(ContentPart::Image {
+            url: Some(url.into()),
+            base64: None,
+            mime_type: mime_type.into(),
+        });
+        self
+    }
+
+    pub fn with_image_base64(
+        mut self,
+        base64: impl Into<String>,
+        mime_type: impl Into<String>,
+    ) -> Self {
+        self.attachments.push(ContentPart::Image {
+            url: None,
+            base64: Some(base64.into()),
+            mime_type: mime_type.into(),
+        });
         self
     }
 
@@ -450,4 +511,36 @@ pub struct ErasureReport {
     pub checkpoints_deleted: u64,
     pub memories_deleted: u64,
     pub vectors_deleted: u64,
+}
+
+/// Persistent long-term memory record scoped to `(tenant_id, subject_id, agent_id)`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemoryRecord {
+    pub memory_id: String,
+    pub tenant_id: String,
+    pub subject_id: String,
+    pub agent_id: String,
+    pub key: String,
+    pub value: serde_json::Value,
+    pub created_at: DateTime<Utc>,
+}
+
+impl MemoryRecord {
+    pub fn new(
+        tenant_id: impl Into<String>,
+        subject_id: impl Into<String>,
+        agent_id: impl Into<String>,
+        key: impl Into<String>,
+        value: serde_json::Value,
+    ) -> Self {
+        Self {
+            memory_id: Uuid::new_v4().to_string(),
+            tenant_id: tenant_id.into(),
+            subject_id: subject_id.into(),
+            agent_id: agent_id.into(),
+            key: key.into(),
+            value,
+            created_at: Utc::now(),
+        }
+    }
 }

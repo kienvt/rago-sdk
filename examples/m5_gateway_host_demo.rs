@@ -143,6 +143,7 @@ capabilities = ["write_fs"]
     let model = Arc::new(MockModel::new("mock", "shared"));
     // Channel 1 (Telegram): requests write_note -> HITL pause -> ApproveOnce -> final
     model.push_response(ModelResponse {
+        thinking: None,
         text: "Đang lưu ghi chú cho [EMAIL_1]...".to_string(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c1".to_string(),

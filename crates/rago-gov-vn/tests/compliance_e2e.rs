@@ -103,6 +103,7 @@ async fn high_risk_ai_agent_forces_hitl_attaches_watermark_and_fires_72h_inciden
 
     let mock = MockModel::new("openai", "gpt-4o-mini");
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c-permit".to_string(),
@@ -215,6 +216,7 @@ async fn dynamic_high_water_mark_from_rag_tool_switches_next_turn_to_on_prem_and
     let mock = MockModel::new("openai", "gpt-4o-mini");
     // Turn 1 (Level 1): agent calls `search_knowledge` -> retrieves Level 3 doc!
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "rag-1".to_string(),

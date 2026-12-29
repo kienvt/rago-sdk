@@ -40,6 +40,16 @@ pub trait VectorStore: Send + Sync {
 
     /// Right-to-Erasure support: permanently deletes all vectors belonging to `(tenant_id, subject_id)`.
     async fn delete_by_subject(&self, tenant_id: &str, subject_id: &str) -> Result<u64, RagoError>;
+
+    /// Optional document-level deletion for incremental sync updates.
+    async fn delete_by_doc(&self, _doc_id: &str) -> Result<u64, RagoError> {
+        Ok(0)
+    }
+
+    /// Optional chunk-ID batch deletion for delta sync updates.
+    async fn delete_by_ids(&self, _ids: &[String]) -> Result<u64, RagoError> {
+        Ok(0)
+    }
 }
 
 /// Evaluates `MetadataFilter` against a record's metadata map (used for pre-filtering in `InMemoryVectorStore`).
@@ -181,5 +191,29 @@ impl VectorStore for InMemoryVectorStore {
             !(t_match && s_match)
         });
         Ok((before - guard.len()) as u64)
+    }
+
+    async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| RagoError::Storage("vector store lock poisoned".to_string()))?;
+        let before = guard.len();
+        guard.retain(|_, rec| rec.doc_id != doc_id);
+        Ok((before - guard.len()) as u64)
+    }
+
+    async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError> {
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| RagoError::Storage("vector store lock poisoned".to_string()))?;
+        let mut removed = 0u64;
+        for id in ids {
+            if guard.remove(id).is_some() {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }

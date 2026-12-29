@@ -200,6 +200,51 @@ impl GuardedSession {
                 };
 
                 match chunk {
+                    ModelStreamChunk::ThinkingDelta(delta) => {
+                        rolling_window.push_str(&delta);
+                        if rolling_window.len() > window_bytes {
+                            let trimmed =
+                                tail_within_bytes(&rolling_window, window_bytes).to_string();
+                            rolling_window = trimmed;
+                        }
+                        if enable_canary && canary.contains_canary(&rolling_window) {
+                            cancel.cancel();
+                            let _ = tx
+                                .send(Err(RagoError::GuardianBlocked {
+                                    reason_code: "canary_leak".to_string(),
+                                }))
+                                .await;
+                            return;
+                        }
+                        if enable_ngram && ngram.detect_leak(&rolling_window) {
+                            cancel.cancel();
+                            let _ = tx
+                                .send(Err(RagoError::GuardianBlocked {
+                                    reason_code: "system_prompt_ngram_leak".to_string(),
+                                }))
+                                .await;
+                            return;
+                        }
+                        let scrub = scrubber.scrub(&delta);
+                        if scrub.blocked {
+                            cancel.cancel();
+                            let _ = tx
+                                .send(Err(RagoError::GuardianBlocked {
+                                    reason_code: "model_identity_leak".to_string(),
+                                }))
+                                .await;
+                            return;
+                        }
+                        let safe_delta = if scrub.matched { scrub.text } else { delta };
+                        if !safe_delta.is_empty()
+                            && tx
+                                .send(Ok(ModelStreamChunk::ThinkingDelta(safe_delta)))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
+                    }
                     ModelStreamChunk::TextDelta(delta) => {
                         pending.push_str(&delta);
                         rolling_window.push_str(&delta);

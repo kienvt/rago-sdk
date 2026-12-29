@@ -86,6 +86,7 @@ async fn server_rest_sse_auth_openapi_hot_reload_hitl_erasure_and_gateway_bridge
     mock.push_text("Xin chào từ SSE stream!");
     // 2. HITL run turn 1 -> calls deploy_config (policy = Ask -> pauses!)
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "call-1".to_string(),

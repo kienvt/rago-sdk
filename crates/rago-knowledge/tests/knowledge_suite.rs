@@ -176,6 +176,7 @@ async fn auto_rag_and_agentic_search_knowledge_and_subject_erasure() {
 
     let mock = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     mock.push_response(ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: "c_rag".to_string(),

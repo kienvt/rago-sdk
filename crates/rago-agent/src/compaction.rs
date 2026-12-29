@@ -1,4 +1,7 @@
-use rago_core::{ContentPart, Message};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use rago_core::{ContentPart, Message, Model, ModelRequest, RagoError};
 
 /// Default threshold (bytes) above which stale tool results are pruned to save prompt tokens.
 pub const DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES: usize = 512;
@@ -10,6 +13,12 @@ pub const DEFAULT_PRUNE_PROTECT_RECENT_MESSAGES: usize = 4;
 /// Strategy for compacting conversation history when approaching the model context window.
 pub trait ContextCompactor: Send + Sync {
     fn compact(&self, messages: &mut Vec<Message>);
+}
+
+/// Asynchronous context compaction strategy (e.g., LLM-powered history summarization).
+#[async_trait]
+pub trait AsyncContextCompactor: Send + Sync {
+    async fn compact_async(&self, messages: &mut Vec<Message>) -> Result<(), RagoError>;
 }
 
 /// UTF-8 safe floor char boundary helper (never splits multi-byte Vietnamese diacritics or emoji).
@@ -80,7 +89,11 @@ impl SlidingWindowCompactor {
                 m.content
                     .iter()
                     .map(|p| match p {
-                        ContentPart::Text { text } => text.chars().count(),
+                        ContentPart::Text { text } | ContentPart::Thinking { text, .. } => {
+                            text.chars().count()
+                        }
+                        ContentPart::Image { .. } => 256,
+                        ContentPart::File { filename, .. } => filename.chars().count() + 128,
                         ContentPart::ToolCall(tc) => {
                             tc.name.len() + tc.arguments.to_string().chars().count()
                         }
@@ -146,6 +159,99 @@ impl ContextCompactor for SlidingWindowCompactor {
             "[Context compacted: {dropped_count} earlier messages omitted to stay within context window.]"
         ));
         messages.splice(1..drop_end, std::iter::once(summary_msg));
+    }
+}
+
+/// LLM-backed context compactor that summarizes older conversation turns instead of dropping them.
+///
+/// First runs `SlidingWindowCompactor`'s stale tool-result pruning; if tokens still exceed
+/// `max_context_tokens`, invokes `summarizer_model` to produce a dense structured summary of
+/// dropped turns. Automatically falls back to `SlidingWindowCompactor` if the summarizer fails.
+#[derive(Clone)]
+pub struct LlmSummarizationCompactor {
+    summarizer: Arc<dyn Model>,
+    fallback: SlidingWindowCompactor,
+    summary_prompt: String,
+    max_summary_tokens: u32,
+}
+
+impl LlmSummarizationCompactor {
+    pub fn new(summarizer: Arc<dyn Model>, max_context_tokens: usize, keep_recent: usize) -> Self {
+        Self {
+            summarizer,
+            fallback: SlidingWindowCompactor::new(max_context_tokens, keep_recent),
+            summary_prompt: "Summarize the earlier conversation turns concisely, preserving key facts, decisions, file paths, identifiers, and user constraints. Respond in the same language as the conversation."
+                .to_string(),
+            max_summary_tokens: 512,
+        }
+    }
+
+    pub fn with_summary_prompt(mut self, prompt: impl Into<String>) -> Self {
+        self.summary_prompt = prompt.into();
+        self
+    }
+
+    pub fn with_max_summary_tokens(mut self, max_tokens: u32) -> Self {
+        self.max_summary_tokens = max_tokens;
+        self
+    }
+}
+
+#[async_trait]
+impl AsyncContextCompactor for LlmSummarizationCompactor {
+    async fn compact_async(&self, messages: &mut Vec<Message>) -> Result<(), RagoError> {
+        self.fallback.prune_stale_tool_results(messages);
+
+        if messages.len() <= self.fallback.keep_recent_messages + 1 {
+            return Ok(());
+        }
+        if SlidingWindowCompactor::estimate_tokens(messages) <= self.fallback.max_context_tokens {
+            return Ok(());
+        }
+
+        let total = messages.len();
+        let drop_end = total.saturating_sub(self.fallback.keep_recent_messages);
+        if drop_end <= 1 {
+            return Ok(());
+        }
+
+        let mut transcript = String::new();
+        for msg in &messages[1..drop_end] {
+            let text = msg.text_content();
+            if !text.trim().is_empty() {
+                transcript.push_str(&format!("{:?}: {}\n", msg.role, text.trim()));
+            }
+        }
+        if transcript.is_empty() {
+            self.fallback.compact(messages);
+            return Ok(());
+        }
+
+        let req = ModelRequest {
+            model_id: self.summarizer.model_id().to_string(),
+            instructions: Some(self.summary_prompt.clone()),
+            messages: vec![Message::user(transcript)],
+            tools: Vec::new(),
+            temperature: Some(0.1),
+            max_output_tokens: Some(self.max_summary_tokens),
+            structured_output: None,
+            prompt_cache_key: None,
+        };
+
+        match self.summarizer.generate(req).await {
+            Ok(resp) if !resp.text.trim().is_empty() => {
+                let summary_msg = Message::assistant(format!(
+                    "[Summary of {} earlier messages]\n{}",
+                    drop_end - 1,
+                    resp.text.trim()
+                ));
+                messages.splice(1..drop_end, std::iter::once(summary_msg));
+            }
+            _ => {
+                self.fallback.compact(messages);
+            }
+        }
+        Ok(())
     }
 }
 

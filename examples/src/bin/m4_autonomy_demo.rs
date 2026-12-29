@@ -37,6 +37,7 @@ guardian:
 
 fn tool_turn(call_id: &str, name: &str, args: serde_json::Value) -> ModelResponse {
     ModelResponse {
+        thinking: None,
         text: String::new(),
         tool_calls: vec![ToolCallRequest {
             call_id: call_id.to_string(),

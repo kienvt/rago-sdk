@@ -5,8 +5,9 @@ use tokio_util::sync::CancellationToken;
 use crate::error::RagoError;
 use crate::event::RunEvent;
 use crate::types::{
-    AuditRecord, ErasureReport, Message, ModelRequest, ModelResponse, ModelStreamChunk,
-    RunCheckpoint, RunContext, RunInput, RunOutput, ToolCapability, ToolDefinition, ToolOutput,
+    AuditRecord, ErasureReport, MemoryRecord, Message, ModelRequest, ModelResponse,
+    ModelStreamChunk, RunCheckpoint, RunContext, RunInput, RunOutput, ToolCapability,
+    ToolDefinition, ToolOutput,
 };
 
 /// Provider-agnostic LLM interface.
@@ -77,6 +78,17 @@ pub trait Storage: Send + Sync {
         checkpoint_id: &str,
     ) -> Result<Option<RunCheckpoint>, RagoError>;
     async fn append_audit(&self, event: &AuditRecord) -> Result<(), RagoError>;
+    async fn save_memory(&self, _record: &MemoryRecord) -> Result<(), RagoError> {
+        Ok(())
+    }
+    async fn list_memories(
+        &self,
+        _tenant_id: &str,
+        _subject_id: &str,
+        _limit: usize,
+    ) -> Result<Vec<MemoryRecord>, RagoError> {
+        Ok(Vec::new())
+    }
     async fn erase_subject(
         &self,
         tenant_id: &str,

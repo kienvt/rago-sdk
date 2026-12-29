@@ -409,6 +409,7 @@ capabilities = ["write_fs"]
         }
     } else {
         model.push_response(ModelResponse {
+            thinking: None,
             text: "Đang kiểm tra `crates/rago-mcp/src/client.rs` và chuẩn bị thêm timeout..."
                 .to_string(),
             tool_calls: vec![ToolCallRequest {

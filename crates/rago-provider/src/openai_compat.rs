@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    ContentPart, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk, ProviderErrorCode,
-    RagoError, Role, TokenUsage, ToolCallRequest,
+    ContentPart, EmbeddingModel, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk,
+    ProviderErrorCode, RagoError, Role, TokenUsage, ToolCallRequest,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -234,7 +234,56 @@ fn build_chat_completions_payload(req: &ModelRequest, default_model: &str, strea
 fn encode_message_for_chat(msg: &Message, out: &mut Vec<Value>) {
     match msg.role {
         Role::System => out.push(json!({ "role": "system", "content": msg.text_content() })),
-        Role::User => out.push(json!({ "role": "user", "content": msg.text_content() })),
+        Role::User => {
+            let has_multimodal = msg
+                .content
+                .iter()
+                .any(|p| matches!(p, ContentPart::Image { .. } | ContentPart::File { .. }));
+            if !has_multimodal {
+                out.push(json!({ "role": "user", "content": msg.text_content() }));
+            } else {
+                let mut parts = Vec::new();
+                for part in &msg.content {
+                    match part {
+                        ContentPart::Text { text } => {
+                            parts.push(json!({ "type": "text", "text": text }));
+                        }
+                        ContentPart::Image {
+                            url,
+                            base64,
+                            mime_type,
+                        } => {
+                            if let Some(u) = url {
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": u }
+                                }));
+                            } else if let Some(b64) = base64 {
+                                let data_uri = format!("data:{mime_type};base64,{b64}");
+                                parts.push(json!({
+                                    "type": "image_url",
+                                    "image_url": { "url": data_uri }
+                                }));
+                            }
+                        }
+                        ContentPart::File {
+                            filename,
+                            mime_type,
+                            ..
+                        } => {
+                            parts.push(json!({
+                                "type": "text",
+                                "text": format!("[Attached file: {filename} ({mime_type})]")
+                            }));
+                        }
+                        ContentPart::Thinking { .. }
+                        | ContentPart::ToolCall(_)
+                        | ContentPart::ToolResult { .. } => {}
+                    }
+                }
+                out.push(json!({ "role": "user", "content": parts }));
+            }
+        }
         Role::Assistant => {
             let text = msg.text_content();
             let mut tool_calls = Vec::new();
@@ -343,6 +392,12 @@ impl Model for OpenAiCompatModel {
             .unwrap_or_default()
             .to_string();
 
+        let thinking = choice_msg
+            .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned);
+
         let mut tool_calls = Vec::new();
         if let Some(calls) = choice_msg
             .and_then(|m| m.get("tool_calls"))
@@ -380,6 +435,7 @@ impl Model for OpenAiCompatModel {
 
         Ok(ModelResponse {
             text,
+            thinking,
             tool_calls,
             usage: parse_chat_usage(body.get("usage")),
         })
@@ -456,6 +512,19 @@ impl Model for OpenAiCompatModel {
                     .and_then(|arr| arr.first())
                     .and_then(|c| c.get("delta"))
                 {
+                    if let Some(reasoning) = delta
+                        .get("reasoning_content")
+                        .or_else(|| delta.get("reasoning"))
+                        .and_then(Value::as_str)
+                        && !reasoning.is_empty()
+                        && tx
+                            .send(Ok(ModelStreamChunk::ThinkingDelta(reasoning.to_string())))
+                            .await
+                            .is_err()
+                    {
+                        return;
+                    }
+
                     if let Some(content) = delta.get("content").and_then(Value::as_str)
                         && !content.is_empty()
                         && tx
@@ -531,5 +600,161 @@ impl Model for OpenAiCompatModel {
         });
 
         Ok(stream.boxed())
+    }
+}
+
+/// OpenAI-compatible embeddings client (`/v1/embeddings`) for local & on-prem servers
+/// such as Ollama, vLLM, HuggingFace TEI (`bge-m3-vi`), and LiteLLM.
+pub struct OpenAiCompatEmbeddingModel {
+    client: Client,
+    config: OpenAiCompatConfig,
+    dimensions: Option<usize>,
+}
+
+impl OpenAiCompatEmbeddingModel {
+    pub fn new(config: OpenAiCompatConfig) -> Result<Self, RagoError> {
+        let client = Client::builder()
+            .timeout(config.timeout)
+            .build()
+            .map_err(|_| {
+                RagoError::provider(
+                    ProviderErrorCode::UpstreamUnavailable,
+                    "failed to initialize embedding HTTP client",
+                )
+            })?;
+        Ok(Self {
+            client,
+            config,
+            dimensions: None,
+        })
+    }
+
+    pub fn with_dimensions(mut self, dims: usize) -> Self {
+        self.dimensions = Some(dims);
+        self
+    }
+
+    fn embeddings_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        if base.ends_with("/v1") {
+            format!("{base}/embeddings")
+        } else {
+            format!("{base}/v1/embeddings")
+        }
+    }
+}
+
+#[async_trait]
+impl EmbeddingModel for OpenAiCompatEmbeddingModel {
+    fn provider_id(&self) -> &str {
+        "openai-compat"
+    }
+
+    fn model_id(&self) -> &str {
+        &self.config.model_id
+    }
+
+    fn dimensions(&self) -> Option<usize> {
+        self.dimensions
+    }
+
+    #[tracing::instrument(skip_all, fields(provider = "openai-compat", batch = texts.len()))]
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, RagoError> {
+        if texts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let url = self.embeddings_url();
+        let mut payload = json!({
+            "model": self.config.model_id,
+            "input": texts,
+        });
+        if let Some(dims) = self.dimensions
+            && let Some(obj) = payload.as_object_mut()
+        {
+            obj.insert("dimensions".to_string(), json!(dims));
+        }
+
+        let cancel = CancellationToken::new();
+        let mut attempt = 0u32;
+        let resp = loop {
+            let mut builder = self.client.post(&url).json(&payload);
+            if let Some(key) = &self.config.api_key {
+                builder = builder.bearer_auth(key);
+            }
+            for (k, v) in &self.config.extra_headers {
+                builder = builder.header(k, v);
+            }
+            match builder.send().await {
+                Ok(resp) => {
+                    let status = resp.status().as_u16();
+                    if resp.status().is_success() {
+                        break resp;
+                    }
+                    if is_retryable_status(status) && attempt < self.config.retry.max_retries {
+                        if !self.config.retry.sleep_before_retry(attempt, &cancel).await {
+                            return Err(RagoError::Cancelled);
+                        }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(scrub_http_status(status));
+                }
+                Err(err) => {
+                    let retryable = err.is_timeout() || err.is_connect();
+                    if retryable && attempt < self.config.retry.max_retries {
+                        if !self.config.retry.sleep_before_retry(attempt, &cancel).await {
+                            return Err(RagoError::Cancelled);
+                        }
+                        attempt = attempt.saturating_add(1);
+                        continue;
+                    }
+                    return Err(scrub_transport_error(&err));
+                }
+            }
+        };
+
+        let body: Value = resp.json().await.map_err(|_| {
+            RagoError::provider(
+                ProviderErrorCode::InvalidResponse,
+                "failed to parse compatible embedding response",
+            )
+        })?;
+        let data = body.get("data").and_then(Value::as_array).ok_or_else(|| {
+            RagoError::provider(
+                ProviderErrorCode::InvalidResponse,
+                "missing data array in compatible embedding response",
+            )
+        })?;
+
+        let mut indexed: Vec<(usize, Vec<f32>)> = Vec::with_capacity(data.len());
+        for (fallback_idx, item) in data.iter().enumerate() {
+            let idx = item
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+                .unwrap_or(fallback_idx);
+            let vec_vals = item
+                .get("embedding")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    RagoError::provider(
+                        ProviderErrorCode::InvalidResponse,
+                        "missing embedding vector in compatible response",
+                    )
+                })?;
+            let mut out_vec = Vec::with_capacity(vec_vals.len());
+            for v in vec_vals {
+                let f = v.as_f64().ok_or_else(|| {
+                    RagoError::provider(
+                        ProviderErrorCode::InvalidResponse,
+                        "non-numeric embedding value in compatible response",
+                    )
+                })?;
+                out_vec.push(f as f32);
+            }
+            indexed.push((idx, out_vec));
+        }
+        indexed.sort_by_key(|(idx, _)| *idx);
+        Ok(indexed.into_iter().map(|(_, v)| v).collect())
     }
 }

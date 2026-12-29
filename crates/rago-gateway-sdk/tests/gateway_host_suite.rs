@@ -177,6 +177,7 @@ async fn gateway_host_runs_guardian_hitl_approve_and_blocks_cross_chat_spoofing(
     let writes = Arc::new(AtomicUsize::new(0));
     let model = Arc::new(MockModel::new("mock", "gw"));
     model.push_response(ModelResponse {
+        thinking: None,
         text: "Đang xử lý yêu cầu của [EMAIL_1]...".to_string(),
         tool_calls: vec![ToolCallRequest {
             call_id: "w1".to_string(),

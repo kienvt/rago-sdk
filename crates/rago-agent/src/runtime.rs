@@ -24,11 +24,17 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::compaction::{ContextCompactor, SlidingWindowCompactor, floor_char_boundary};
+use crate::compaction::{
+    AsyncContextCompactor, ContextCompactor, SlidingWindowCompactor, floor_char_boundary,
+};
 
 /// Default global UTF-8 byte cap applied to any tool result (including MCP/RAG/custom tools)
 /// before appending to conversation history, preventing runaway context token explosions.
 pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 16_384;
+
+/// Default maximum number of prior session messages auto-loaded from `Storage` when
+/// `RunInput.history` is empty. Set to `0` via `Agent::with_session_history_limit(0)` to disable.
+pub const DEFAULT_SESSION_HISTORY_LIMIT: usize = 40;
 
 /// Registry of tools available to an `Agent`.
 #[derive(Clone, Default)]
@@ -98,11 +104,13 @@ pub struct Agent {
     tools: ToolRegistry,
     hooks: HookRegistry,
     compactor: Arc<dyn ContextCompactor>,
+    async_compactor: Option<Arc<dyn AsyncContextCompactor>>,
     capabilities: Vec<ToolCapability>,
     guardian_config: Option<GuardianConfig>,
     security: Option<SecurityGuard>,
     storage: Option<Arc<dyn Storage>>,
     max_tool_output_bytes: usize,
+    session_history_limit: usize,
 }
 
 impl Agent {
@@ -125,11 +133,13 @@ impl Agent {
             tools,
             hooks,
             compactor: Arc::new(SlidingWindowCompactor::default()),
+            async_compactor: None,
             capabilities,
             guardian_config,
             security: None,
             storage: None,
             max_tool_output_bytes: DEFAULT_MAX_TOOL_OUTPUT_BYTES,
+            session_history_limit: DEFAULT_SESSION_HISTORY_LIMIT,
         }
     }
 
@@ -140,6 +150,13 @@ impl Agent {
         self
     }
 
+    /// Sets how many prior session messages are automatically loaded from `Storage` when
+    /// `RunInput.history` is empty. Set to `0` to disable automatic multi-turn recall.
+    pub fn with_session_history_limit(mut self, limit: usize) -> Self {
+        self.session_history_limit = limit;
+        self
+    }
+
     pub fn with_provider_registry(mut self, providers: ProviderRegistry) -> Self {
         self.providers = Some(providers);
         self
@@ -147,6 +164,11 @@ impl Agent {
 
     pub fn with_compactor(mut self, compactor: Arc<dyn ContextCompactor>) -> Self {
         self.compactor = compactor;
+        self
+    }
+
+    pub fn with_async_compactor(mut self, compactor: Arc<dyn AsyncContextCompactor>) -> Self {
+        self.async_compactor = Some(compactor);
         self
     }
 
@@ -507,8 +529,26 @@ async fn execute_fresh_loop(
         input.message
     };
 
-    let mut messages = input.history;
-    let user_msg = Message::user(user_text);
+    let mut messages = if input.history.is_empty() && agent.session_history_limit > 0 {
+        if let Some(store) = &agent.storage {
+            store
+                .list_messages(&ctx.session_id, agent.session_history_limit)
+                .await?
+        } else {
+            Vec::new()
+        }
+    } else {
+        input.history
+    };
+
+    let user_msg = if input.attachments.is_empty() {
+        Message::user(user_text)
+    } else {
+        let mut parts = Vec::with_capacity(input.attachments.len() + 1);
+        parts.push(ContentPart::Text { text: user_text });
+        parts.extend(input.attachments);
+        Message::user_with_parts(parts)
+    };
     if let Some(store) = &agent.storage {
         store.append_message(&ctx.session_id, &user_msg).await?;
     }
@@ -693,7 +733,11 @@ async fn run_turns(
         }
 
         let turn = budget.record_turn()?;
-        agent.compactor.compact(&mut messages);
+        if let Some(async_comp) = &agent.async_compactor {
+            async_comp.compact_async(&mut messages).await?;
+        } else {
+            agent.compactor.compact(&mut messages);
+        }
 
         let route = agent
             .hooks
@@ -716,7 +760,7 @@ async fn run_turns(
             None => agent.spec.instructions.clone(),
         };
 
-        let req = ModelRequest {
+        let mut req = ModelRequest {
             model_id: route.model_id,
             instructions: Some(effective_instructions),
             messages: messages.clone(),
@@ -727,10 +771,29 @@ async fn run_turns(
             prompt_cache_key: Some(prompt_cache_key.clone()),
         };
 
+        for mw in &agent.hooks.middlewares {
+            if let Err(err) = mw.before_model(ctx, &mut req).await {
+                for m in &agent.hooks.middlewares {
+                    m.on_error(ctx, &err).await;
+                }
+                return Err(err);
+            }
+        }
+
+        let model_started = Instant::now();
         let stream_cancel = ctx.cancel.child_token();
-        let raw_stream = active_model
+        let raw_stream = match active_model
             .generate_stream(req, stream_cancel.clone())
-            .await?;
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                for m in &agent.hooks.middlewares {
+                    m.on_error(ctx, &err).await;
+                }
+                return Err(err);
+            }
+        };
 
         let mut model_stream = match &guardian {
             Some(g) => g.guard_stream(raw_stream, stream_cancel.clone()),
@@ -738,15 +801,28 @@ async fn run_turns(
         };
 
         let mut turn_text = String::new();
+        let mut turn_thinking = String::new();
         let mut turn_tool_calls = Vec::new();
         let mut turn_usage = TokenUsage::default();
 
         while let Some(chunk_res) = model_stream.next().await {
-            let chunk = chunk_res?;
+            let chunk = match chunk_res {
+                Ok(c) => c,
+                Err(err) => {
+                    for m in &agent.hooks.middlewares {
+                        m.on_error(ctx, &err).await;
+                    }
+                    return Err(err);
+                }
+            };
             if ctx.cancel.is_cancelled() {
                 return Err(RagoError::Cancelled);
             }
             match chunk {
+                ModelStreamChunk::ThinkingDelta(delta) => {
+                    turn_thinking.push_str(&delta);
+                    let _ = tx.send(Ok(RunEvent::ThinkingDelta { text: delta })).await;
+                }
                 ModelStreamChunk::TextDelta(delta) => {
                     turn_text.push_str(&delta);
                     let _ = tx.send(Ok(RunEvent::TextDelta { text: delta })).await;
@@ -758,6 +834,25 @@ async fn run_turns(
                     turn_usage.add_assign(u);
                 }
                 ModelStreamChunk::Done => break,
+            }
+        }
+
+        if !agent.hooks.middlewares.is_empty() {
+            let model_duration_ms =
+                u64::try_from(model_started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let turn_resp = rago_core::ModelResponse {
+                text: turn_text.clone(),
+                thinking: (!turn_thinking.is_empty()).then_some(turn_thinking.clone()),
+                tool_calls: turn_tool_calls.clone(),
+                usage: turn_usage,
+            };
+            for mw in &agent.hooks.middlewares {
+                if let Err(err) = mw.after_model(ctx, &turn_resp, model_duration_ms).await {
+                    for m in &agent.hooks.middlewares {
+                        m.on_error(ctx, &err).await;
+                    }
+                    return Err(err);
+                }
             }
         }
 
@@ -1085,10 +1180,18 @@ async fn execute_approved_tool_batch(
     let ctx_snapshot = ctx.clone();
     let futs = batch.iter().map(|tc| {
         let tools = agent.tools.clone();
-        let call = tc.clone();
+        let middlewares = agent.hooks.middlewares.clone();
+        let mut call = tc.clone();
         let call_ctx = ctx_snapshot.clone();
         async move {
             let started = Instant::now();
+            for mw in &middlewares {
+                if let Err(err) = mw.before_tool(&call_ctx, &mut call).await {
+                    let duration_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    return (call, Err(err), duration_ms);
+                }
+            }
             let outcome = match tools.get(&call.name) {
                 Some(tool) => tool.execute(&call_ctx, call.arguments.clone()).await,
                 None => Err(RagoError::ToolNotFound {
@@ -1106,6 +1209,10 @@ async fn execute_approved_tool_batch(
             Ok(out) => out,
             Err(err) => ToolOutput::error(err.to_string()),
         };
+
+        for mw in &agent.hooks.middlewares {
+            let _ = mw.after_tool(ctx, &call, &tool_output, duration_ms).await;
+        }
 
         if let Some(sec) = &agent.security {
             sec.circuit_breaker.record_outcome(tool_output.is_error)?;

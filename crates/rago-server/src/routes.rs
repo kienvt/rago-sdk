@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -11,17 +12,21 @@ use axum::{Json, Router};
 use futures::stream::{BoxStream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
 use rago_core::{
-    AgentSpec, AuditExporter, Member, NoOpAuditExporter, RagoError, RunContext, RunEvent, RunInput,
-    Storage,
+    AgentSpec, AuditExporter, KnowledgeQuery, Member, Message, NoOpAuditExporter, RagoError,
+    RunContext, RunEvent, RunInput, Storage,
 };
 #[cfg(not(feature = "gov-vn"))]
 use rago_core::{AuditRecord, ErasureReport};
-use rago_knowledge::VectorStore;
+use rago_knowledge::{
+    Document, GraphQueryMode, GraphQueryRequest, KnowledgeBase, KnowledgeEngine, RetrievalMode,
+    VectorStore,
+};
 use rago_security::ApprovalDecision;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::Sha256;
 use tokio::sync::{RwLock, broadcast};
+use tokio_util::sync::CancellationToken;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
@@ -34,16 +39,25 @@ use crate::registry::AgentRegistry;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Default retention window for completed run handles in memory before eviction.
+pub const DEFAULT_RUN_TTL: Duration = Duration::from_secs(15 * 60);
+/// Default maximum number of completed run handles retained in memory.
+pub const DEFAULT_MAX_RETAINED_RUNS: usize = 1024;
+
 /// Shared state for the `rago-server` Axum control plane.
 #[derive(Clone)]
 pub struct AppState {
     pub registry: AgentRegistry,
     pub storage: Arc<dyn Storage>,
     pub vector_store: Option<Arc<dyn VectorStore>>,
+    pub knowledge_base: Option<Arc<KnowledgeBase>>,
+    pub knowledge_engine: Option<Arc<KnowledgeEngine>>,
     pub audit_exporter: Arc<dyn AuditExporter>,
     pub auth: ServerAuth,
     pub gateway_bridge: GatewayBridgeConfig,
     pub profile: String,
+    run_ttl: Duration,
+    max_retained_runs: usize,
     runs: Arc<RwLock<BTreeMap<String, ActiveRunHandle>>>,
 }
 
@@ -51,6 +65,9 @@ pub struct AppState {
 struct ActiveRunHandle {
     agent_id: String,
     tenant_id: String,
+    cancel: CancellationToken,
+    created_at: Instant,
+    completed_at: Arc<RwLock<Option<Instant>>>,
     history: Arc<RwLock<Vec<RunEvent>>>,
     tx: broadcast::Sender<RunEvent>,
 }
@@ -61,10 +78,14 @@ impl AppState {
             registry,
             storage,
             vector_store: None,
+            knowledge_base: None,
+            knowledge_engine: None,
             audit_exporter: Arc::new(NoOpAuditExporter),
             auth: ServerAuth::disabled(),
             gateway_bridge: GatewayBridgeConfig::default(),
             profile: "standard".to_string(),
+            run_ttl: DEFAULT_RUN_TTL,
+            max_retained_runs: DEFAULT_MAX_RETAINED_RUNS,
             runs: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
@@ -72,6 +93,83 @@ impl AppState {
     pub fn with_vector_store(mut self, store: Arc<dyn VectorStore>) -> Self {
         self.vector_store = Some(store);
         self
+    }
+
+    pub fn with_knowledge_base(mut self, kb: Arc<KnowledgeBase>) -> Self {
+        self.knowledge_base = Some(kb);
+        self
+    }
+
+    pub fn with_knowledge_engine(mut self, engine: Arc<KnowledgeEngine>) -> Self {
+        self.knowledge_engine = Some(engine);
+        self
+    }
+
+    pub fn with_run_ttl(mut self, ttl: Duration) -> Self {
+        self.run_ttl = ttl;
+        self
+    }
+
+    pub fn with_max_retained_runs(mut self, max_runs: usize) -> Self {
+        self.max_retained_runs = max_runs.max(1);
+        self
+    }
+
+    pub async fn active_runs_count(&self) -> usize {
+        self.runs.read().await.len()
+    }
+
+    /// Evicts completed run handles past `run_ttl` and enforces `max_retained_runs` cap.
+    pub async fn evict_expired_runs(&self) -> usize {
+        let now = Instant::now();
+        let snapshot: Vec<(String, Instant, Option<Instant>)> = {
+            let guard = self.runs.read().await;
+            let mut entries = Vec::with_capacity(guard.len());
+            for (id, handle) in guard.iter() {
+                let done_at = *handle.completed_at.read().await;
+                entries.push((id.clone(), handle.created_at, done_at));
+            }
+            entries
+        };
+
+        let mut to_remove: Vec<String> = snapshot
+            .iter()
+            .filter_map(|(id, _, done_at)| {
+                done_at.and_then(|ts| {
+                    if now.saturating_duration_since(ts) >= self.run_ttl {
+                        Some(id.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+
+        let remaining = snapshot.len().saturating_sub(to_remove.len());
+        if remaining > self.max_retained_runs {
+            let excess = remaining - self.max_retained_runs;
+            let mut completed: Vec<(String, Instant)> = snapshot
+                .into_iter()
+                .filter(|(id, _, done_at)| done_at.is_some() && !to_remove.contains(id))
+                .map(|(id, created_at, done_at)| (id, done_at.unwrap_or(created_at)))
+                .collect();
+            completed.sort_by_key(|(_, ts)| *ts);
+            for (id, _) in completed.into_iter().take(excess) {
+                to_remove.push(id);
+            }
+        }
+
+        if to_remove.is_empty() {
+            return 0;
+        }
+        let mut guard = self.runs.write().await;
+        let mut removed = 0usize;
+        for id in to_remove {
+            if guard.remove(&id).is_some() {
+                removed += 1;
+            }
+        }
+        removed
     }
 
     pub fn with_audit_exporter(mut self, exporter: Arc<dyn AuditExporter>) -> Self {
@@ -243,8 +341,116 @@ pub struct GatewayApprovalRequest {
     pub feedback: Option<String>,
 }
 
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct CancelRunResponse {
+    pub run_id: String,
+    pub status: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListMessagesQuery {
+    #[serde(default = "default_messages_limit")]
+    pub limit: usize,
+}
+
+fn default_messages_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SessionMessagesResponse {
+    pub session_id: String,
+    pub count: usize,
+    pub messages: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct IngestDocumentRequest {
+    pub doc_id: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default)]
+    pub metadata: BTreeMap<String, serde_json::Value>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct IngestDocumentResponse {
+    pub doc_id: String,
+    pub chunks_indexed: usize,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KnowledgeTocResponse {
+    pub doc_id: String,
+    pub doc_title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canonical_code: Option<String>,
+    pub compact_toc: String,
+    pub outline: serde_json::Value,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KnowledgeSearchRequest {
+    pub query: String,
+    #[serde(default = "default_search_top_k")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+fn default_search_top_k() -> usize {
+    5
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KnowledgeSearchResponse {
+    pub count: usize,
+    pub hits: Vec<serde_json::Value>,
+    pub citations: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub graph_context: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_classification: Option<u8>,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KnowledgeGraphQueryRequest {
+    /// "impact" | "local_k_hop" | "shortest_path" | "global_community"
+    pub mode: String,
+    pub query: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default = "default_graph_hops")]
+    pub max_hops: usize,
+    #[serde(default = "default_graph_limit")]
+    pub limit: usize,
+}
+
+fn default_graph_hops() -> usize {
+    2
+}
+
+fn default_graph_limit() -> usize {
+    25
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct KnowledgeGraphQueryResponse {
+    pub mode: String,
+    pub summary_text: String,
+    pub seed_nodes: Vec<serde_json::Value>,
+    pub nodes: Vec<serde_json::Value>,
+    pub edges: Vec<serde_json::Value>,
+    pub evidence_chunk_ids: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shortest_path: Option<serde_json::Value>,
+}
+
 /// Constructs the complete `rago-server` Axum `Router` with REST, SSE, OpenAPI,
-/// Right-to-Erasure, and Polyglot External Gateway Webhook Bridge endpoints.
+/// Session History, Knowledge Ingestion, Run Cancellation, Right-to-Erasure,
+/// and Polyglot External Gateway Webhook Bridge endpoints.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -254,6 +460,12 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/runs", post(create_run))
         .route("/v1/runs/{id}/stream", get(stream_run))
         .route("/v1/runs/{id}/approve", post(approve_run))
+        .route("/v1/runs/{id}/cancel", post(cancel_run))
+        .route("/v1/sessions/{id}/messages", get(list_session_messages))
+        .route("/v1/knowledge/ingest", post(ingest_knowledge))
+        .route("/v1/knowledge/docs/{id}/toc", get(get_knowledge_toc))
+        .route("/v1/knowledge/search", post(search_knowledge_api))
+        .route("/v1/knowledge/graph/query", post(query_knowledge_graph_api))
         .route("/v1/subjects/{id}", delete(erase_subject))
         .route(
             "/v1/gateways/{channel_id}/webhook",
@@ -373,20 +585,28 @@ pub(crate) async fn create_run(
         )
     })?;
 
+    let _ = state.evict_expired_runs().await;
+
     let session_id = req
         .session_id
         .unwrap_or_else(|| format!("sess_{}", Uuid::new_v4()));
+    let run_cancel = CancellationToken::new();
     let mut ctx = RunContext::new()
         .with_session_id(&session_id)
-        .with_tenant_id(&principal.tenant_id);
+        .with_tenant_id(&principal.tenant_id)
+        .with_cancel(run_cancel.clone());
     ctx.principal = Some(principal.clone());
     let run_id = ctx.run_id.clone();
 
     let (tx, _) = broadcast::channel::<RunEvent>(128);
     let history = Arc::new(RwLock::new(Vec::new()));
+    let completed_at = Arc::new(RwLock::new(None));
     let handle = ActiveRunHandle {
         agent_id: req.agent_id.clone(),
         tenant_id: principal.tenant_id.clone(),
+        cancel: run_cancel,
+        created_at: Instant::now(),
+        completed_at: Arc::clone(&completed_at),
         history: Arc::clone(&history),
         tx: tx.clone(),
     };
@@ -397,7 +617,11 @@ pub(crate) async fn create_run(
 
     if req.stream {
         let stream = agent.run_stream(ctx, input).await?;
-        tokio::spawn(pump_run_stream(stream, history, tx));
+        let state_bg = state.clone();
+        tokio::spawn(async move {
+            pump_run_stream(stream, history, tx, completed_at).await;
+            let _ = state_bg.evict_expired_runs().await;
+        });
         return Ok(Json(CreateRunResponse {
             stream_url: Some(format!("/v1/runs/{run_id}/stream")),
             run_id,
@@ -414,6 +638,7 @@ pub(crate) async fn create_run(
                 output: output.clone(),
             };
             history.write().await.push(evt.clone());
+            *completed_at.write().await = Some(Instant::now());
             let _ = tx.send(evt);
             Ok(Json(CreateRunResponse {
                 run_id,
@@ -440,7 +665,10 @@ pub(crate) async fn create_run(
                 stream_url: Some(stream_url),
             }))
         }
-        Err(err) => Err(ApiError::from(err)),
+        Err(err) => {
+            *completed_at.write().await = Some(Instant::now());
+            Err(ApiError::from(err))
+        }
     }
 }
 
@@ -570,14 +798,17 @@ pub(crate) async fn approve_run(
         .resume_with_feedback(ctx, &req.checkpoint_id, req.decision.into(), req.feedback)
         .await
     {
-        Ok(output) => Ok(Json(CreateRunResponse {
-            run_id: output.run_id,
-            session_id: String::new(),
-            status: "completed".to_string(),
-            text: Some(output.text),
-            checkpoint_id: None,
-            stream_url: None,
-        })),
+        Ok(output) => {
+            *handle.completed_at.write().await = Some(Instant::now());
+            Ok(Json(CreateRunResponse {
+                run_id: output.run_id,
+                session_id: String::new(),
+                status: "completed".to_string(),
+                text: Some(output.text),
+                checkpoint_id: None,
+                stream_url: None,
+            }))
+        }
         Err(RagoError::ApprovalRequired { checkpoint_id }) => Ok(Json(CreateRunResponse {
             run_id,
             session_id: String::new(),
@@ -586,8 +817,349 @@ pub(crate) async fn approve_run(
             checkpoint_id: Some(checkpoint_id),
             stream_url: None,
         })),
-        Err(err) => Err(ApiError::from(err)),
+        Err(err) => {
+            *handle.completed_at.write().await = Some(Instant::now());
+            Err(ApiError::from(err))
+        }
     }
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/runs/{id}/cancel",
+    params(("id" = String, Path, description = "Run identifier to cancel")),
+    responses(
+        (status = 200, description = "Cancellation triggered for run", body = CancelRunResponse),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
+pub(crate) async fn cancel_run(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<CancelRunResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let handle = state
+        .runs
+        .read()
+        .await
+        .get(&run_id)
+        .cloned()
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "RUN_NOT_FOUND",
+                format!("run '{run_id}' not found"),
+            )
+        })?;
+    if state.auth.require_auth && handle.tenant_id != principal.tenant_id {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "TENANT_MISMATCH",
+            "cannot cancel run belonging to another tenant",
+        ));
+    }
+
+    handle.cancel.cancel();
+    *handle.completed_at.write().await = Some(Instant::now());
+    let fail = RunEvent::RunFailed {
+        error_code: "CANCELLED".to_string(),
+        safe_message: "run cancelled by operator".to_string(),
+    };
+    handle.history.write().await.push(fail.clone());
+    let _ = handle.tx.send(fail);
+
+    Ok(Json(CancelRunResponse {
+        run_id,
+        status: "cancelled".to_string(),
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/sessions/{id}/messages",
+    params(("id" = String, Path, description = "Session identifier")),
+    responses((status = 200, description = "Persisted conversation history for session", body = SessionMessagesResponse))
+)]
+pub(crate) async fn list_session_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<ListMessagesQuery>,
+) -> Result<Json<SessionMessagesResponse>, ApiError> {
+    let _principal = authenticate_or_401(&state.auth, &headers)?;
+    let limit = query.limit.clamp(1, 500);
+    let msgs: Vec<Message> = state.storage.list_messages(&session_id, limit).await?;
+    let serialized: Vec<serde_json::Value> = msgs
+        .iter()
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect();
+    Ok(Json(SessionMessagesResponse {
+        session_id,
+        count: serialized.len(),
+        messages: serialized,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/knowledge/ingest",
+    request_body = IngestDocumentRequest,
+    responses(
+        (status = 200, description = "Document chunked, embedded, and indexed into KnowledgeBase", body = IngestDocumentResponse),
+        (status = 503, description = "KnowledgeBase is not configured on this server", body = ErrorBody)
+    )
+)]
+pub(crate) async fn ingest_knowledge(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<IngestDocumentRequest>,
+) -> Result<Json<IngestDocumentResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    if state.knowledge_base.is_none() && state.knowledge_engine.is_none() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "KNOWLEDGE_NOT_CONFIGURED",
+            "knowledge base is not configured on this server instance",
+        ));
+    }
+    if req.doc_id.trim().is_empty() || req.content.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_DOCUMENT",
+            "doc_id and content must not be empty",
+        ));
+    }
+
+    let mut doc = Document::new(&req.doc_id, &req.title, &req.content);
+    for (k, v) in req.metadata {
+        doc.metadata.insert(k, v);
+    }
+    doc.metadata
+        .entry("tenant_id".to_string())
+        .or_insert_with(|| json!(principal.tenant_id));
+
+    let mut chunks_indexed = 0usize;
+    if let Some(engine) = &state.knowledge_engine {
+        let report = engine.ingest_document(&doc).await?;
+        chunks_indexed = report.total_chunks;
+    }
+    if let Some(kb) = &state.knowledge_base {
+        let kb_chunks = kb.ingest_document(&doc).await?;
+        if chunks_indexed == 0 {
+            chunks_indexed = kb_chunks;
+        }
+    }
+    Ok(Json(IngestDocumentResponse {
+        doc_id: req.doc_id,
+        chunks_indexed,
+    }))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v1/knowledge/docs/{id}/toc",
+    params(("id" = String, Path, description = "Document ID or canonical document code")),
+    responses(
+        (status = 200, description = "Hierarchical document Table of Contents", body = KnowledgeTocResponse),
+        (status = 404, description = "Document not found or not authorized", body = ErrorBody),
+        (status = 503, description = "KnowledgeEngine is not configured", body = ErrorBody)
+    )
+)]
+pub(crate) async fn get_knowledge_toc(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(doc_id): Path<String>,
+) -> Result<Json<KnowledgeTocResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let Some(engine) = &state.knowledge_engine else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "KNOWLEDGE_ENGINE_NOT_CONFIGURED",
+            "knowledge engine is not configured on this server instance",
+        ));
+    };
+
+    let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
+    ctx.principal = Some(principal);
+
+    let Some(outline) = engine.get_authorized_outline(&ctx, &doc_id).await? else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "DOCUMENT_NOT_FOUND",
+            format!("document '{doc_id}' not found or not authorized"),
+        ));
+    };
+
+    let compact_toc = outline.render_compact_toc();
+    let outline_val = serde_json::to_value(&outline).map_err(RagoError::from)?;
+    Ok(Json(KnowledgeTocResponse {
+        doc_id: outline.doc_id,
+        doc_title: outline.doc_title,
+        canonical_code: outline.canonical_code,
+        compact_toc,
+        outline: outline_val,
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/knowledge/search",
+    request_body = KnowledgeSearchRequest,
+    responses(
+        (status = 200, description = "Pre-filtered Hybrid + Graph RAG search results", body = KnowledgeSearchResponse),
+        (status = 503, description = "KnowledgeEngine is not configured", body = ErrorBody)
+    )
+)]
+pub(crate) async fn search_knowledge_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<KnowledgeSearchRequest>,
+) -> Result<Json<KnowledgeSearchResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let Some(engine) = &state.knowledge_engine else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "KNOWLEDGE_ENGINE_NOT_CONFIGURED",
+            "knowledge engine is not configured on this server instance",
+        ));
+    };
+    if req.query.trim().is_empty() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "INVALID_QUERY",
+            "query must not be empty",
+        ));
+    }
+
+    let mode_override = match req.mode.as_deref() {
+        None => None,
+        Some("lexical_only") => Some(RetrievalMode::LexicalOnly),
+        Some("vector_only") => Some(RetrievalMode::VectorOnly),
+        Some("hybrid") => Some(RetrievalMode::Hybrid),
+        Some("hybrid_graph") => Some(RetrievalMode::HybridGraph),
+        Some(other) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_MODE",
+                format!("unsupported retrieval mode '{other}'"),
+            ));
+        }
+    };
+
+    let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
+    ctx.principal = Some(principal);
+
+    let res = engine
+        .search_hybrid(
+            &ctx,
+            &KnowledgeQuery {
+                text: req.query,
+                top_k: req.top_k.clamp(1, 50),
+                namespace: req.namespace,
+            },
+            mode_override,
+        )
+        .await?;
+
+    let hits: Vec<serde_json::Value> = res
+        .hits
+        .iter()
+        .filter_map(|h| serde_json::to_value(h).ok())
+        .collect();
+    let graph_context = res
+        .graph_context
+        .as_ref()
+        .and_then(|g| serde_json::to_value(g).ok());
+
+    Ok(Json(KnowledgeSearchResponse {
+        count: hits.len(),
+        hits,
+        citations: res.citations,
+        graph_context,
+        max_classification: res.max_classification.map(u8::from),
+    }))
+}
+
+#[utoipa::path(
+    post,
+    path = "/v1/knowledge/graph/query",
+    request_body = KnowledgeGraphQueryRequest,
+    responses(
+        (status = 200, description = "ACL-aware Knowledge Graph query result", body = KnowledgeGraphQueryResponse),
+        (status = 503, description = "KnowledgeEngine is not configured", body = ErrorBody)
+    )
+)]
+pub(crate) async fn query_knowledge_graph_api(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<KnowledgeGraphQueryRequest>,
+) -> Result<Json<KnowledgeGraphQueryResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let Some(engine) = &state.knowledge_engine else {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "KNOWLEDGE_ENGINE_NOT_CONFIGURED",
+            "knowledge engine is not configured on this server instance",
+        ));
+    };
+
+    let mode = match req.mode.as_str() {
+        "impact" => GraphQueryMode::Impact,
+        "local_k_hop" | "local_khop" => GraphQueryMode::LocalKHop,
+        "shortest_path" => GraphQueryMode::ShortestPath,
+        "global_community" | "global" => GraphQueryMode::GlobalCommunity,
+        other => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "INVALID_GRAPH_MODE",
+                format!("unsupported graph query mode '{other}'"),
+            ));
+        }
+    };
+
+    let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
+    ctx.principal = Some(principal);
+
+    let res = engine
+        .query_graph(
+            &ctx,
+            &GraphQueryRequest {
+                mode,
+                query: req.query,
+                target: req.target,
+                max_hops: req.max_hops.clamp(1, 4),
+                limit: req.limit.clamp(1, 100),
+            },
+        )
+        .await?;
+
+    Ok(Json(KnowledgeGraphQueryResponse {
+        mode: res.mode,
+        summary_text: res.summary_text,
+        seed_nodes: res
+            .seed_nodes
+            .iter()
+            .filter_map(|n| serde_json::to_value(n).ok())
+            .collect(),
+        nodes: res
+            .subgraph
+            .nodes
+            .iter()
+            .filter_map(|n| serde_json::to_value(n).ok())
+            .collect(),
+        edges: res
+            .subgraph
+            .edges
+            .iter()
+            .filter_map(|e| serde_json::to_value(e).ok())
+            .collect(),
+        evidence_chunk_ids: res.evidence_chunk_ids,
+        shortest_path: res
+            .shortest_path
+            .as_ref()
+            .and_then(|p| serde_json::to_value(p).ok()),
+    }))
 }
 
 #[utoipa::path(
@@ -611,7 +1183,10 @@ pub(crate) async fn erase_subject(
             state.vector_store.clone(),
             Arc::clone(&state.audit_exporter),
         );
-        let (report, cert) = svc.erase_subject(&tenant_id, &subject_id).await?;
+        let (mut report, cert) = svc.erase_subject(&tenant_id, &subject_id).await?;
+        if let Some(engine) = &state.knowledge_engine {
+            report.vectors_deleted += engine.erase_subject(&tenant_id, &subject_id).await?;
+        }
         Ok(Json(ErasureResponse {
             tenant_id,
             subject_hash: cert.subject_hash,
@@ -627,7 +1202,10 @@ pub(crate) async fn erase_subject(
         let mut report: ErasureReport =
             state.storage.erase_subject(&tenant_id, &subject_id).await?;
         if let Some(vs) = &state.vector_store {
-            report.vectors_deleted = vs.delete_by_subject(&tenant_id, &subject_id).await?;
+            report.vectors_deleted += vs.delete_by_subject(&tenant_id, &subject_id).await?;
+        }
+        if let Some(engine) = &state.knowledge_engine {
+            report.vectors_deleted += engine.erase_subject(&tenant_id, &subject_id).await?;
         }
 
         let subject_hash = blake3::hash(format!("{tenant_id}:{subject_id}").as_bytes())
@@ -846,12 +1424,17 @@ async fn pump_run_stream(
     mut stream: BoxStream<'static, Result<RunEvent, RagoError>>,
     history: Arc<RwLock<Vec<RunEvent>>>,
     tx: broadcast::Sender<RunEvent>,
+    completed_at: Arc<RwLock<Option<Instant>>>,
 ) {
     while let Some(item) = stream.next().await {
         match item {
             Ok(evt) => {
+                let terminal = is_terminal_event(&evt);
                 history.write().await.push(evt.clone());
                 let _ = tx.send(evt);
+                if terminal {
+                    break;
+                }
             }
             Err(err) => {
                 let fail = RunEvent::RunFailed {
@@ -864,4 +1447,5 @@ async fn pump_run_stream(
             }
         }
     }
+    *completed_at.write().await = Some(Instant::now());
 }

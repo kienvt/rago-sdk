@@ -12,6 +12,9 @@ pub enum RunEvent {
         session_id: String,
         agent_id: String,
     },
+    ThinkingDelta {
+        text: String,
+    },
     TextDelta {
         text: String,
     },
@@ -19,6 +22,13 @@ pub enum RunEvent {
         call_id: String,
         tool_name: String,
         args_redacted: serde_json::Value,
+    },
+    ToolProgress {
+        call_id: String,
+        tool_name: String,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        progress: Option<f32>,
     },
     ToolCallCompleted {
         call_id: String,

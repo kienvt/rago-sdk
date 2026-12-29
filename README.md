@@ -108,6 +108,8 @@ cargo run -p rago-examples --bin m4_autonomy_demo
 cargo run -p rago-examples --bin m4_rag_knowledge_demo
 cargo run -p rago-examples --bin m5_gateway_host_demo
 cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
+cargo run -p rago-examples --bin p1_sdk_upgrade_demo
+cargo run -p rago-examples --bin p2_hybrid_graph_rag_demo
 ```
 
 ### 4. Kiểm định Toàn bộ Workspace (224 tests + 3 Profiles)
@@ -122,23 +124,23 @@ cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
 | Đường dẫn | Mô tả |
 | --- | --- |
 | `crates/rago` | Facade crate thống nhất với 3 profile `standard` / `enterprise` / `gov-vn` |
-| `crates/rago-core` | Microkernel traits, `RunEvent`, `AgentSpec`, 5 `NoOp` Extension Hooks |
+| `crates/rago-core` | Microkernel traits, Multimodal `ContentPart`, `RunEvent` (`ThinkingDelta`/`ToolProgress`), `MemoryRecord`, `AgentMiddleware` & 5 `NoOp` Extension Hooks |
 | `crates/rago-macros` | Proc-macro `#[tool]` tự sinh `Tool` + strict JSON Schema (`schemars`) |
-| `crates/rago-provider` | Driver `openai` (`/v1/responses`) & `openai-compat`, strict schema, retry & error scrubber |
+| `crates/rago-provider` | Driver `openai` (`/v1/responses`), `openai-compat` (+ `OpenAiCompatEmbeddingModel`), `FallbackModel`, multimodal/reasoning, retry & error scrubber |
 | `crates/rago-guardian` | Ingress/Egress defense, `MaskVault` (`zeroize`), `GuardedStream` SSE, `MlInjectionGuard` (`ort`) |
 | `crates/rago-security` | `PolicyGate` TOML, `TaintTracker`, `BudgetTracker`, `CircuitBreaker`, `AuditSink` |
 | `crates/rago-storage` | `InMemoryStore`, `SqliteStore` (WAL), `PostgresStore` + auto migrations |
 | `crates/rago-harness` | 8 workspace tools, `WorkspaceJail`, `tree-sitter-bash`, `Seatbelt`/`Bubblewrap`/`Docker` |
-| `crates/rago-mcp` | Official `rmcp` client (`stdio` auto-restart + Streamable HTTP + OAuth 2.0) |
+| `crates/rago-mcp` | Official `rmcp` client (`stdio` auto-restart + Streamable HTTP + OAuth 2.0) & `KbMcpServer` JSON-RPC bridge (+ outbound PII masking) |
 | `crates/rago-skills` | `SKILL.md` Progressive Disclosure + `blake3` hash audit + namespace isolation |
-| `crates/rago-agent` | Runtime loop, parallel tools, HITL pause/resume, token compaction & prompt caching |
+| `crates/rago-agent` | Runtime loop, auto multi-turn session recall, `AgentMiddleware`, `LlmSummarizationCompactor`, `SaveMemoryTool`/`RecallMemoryTool`, parallel tools, HITL pause/resume |
 | `crates/rago-team` | `Team` (4 modes + Nested Team), Dynamic Autonomy (Supervisor, Swarm Handoff, SharedTaskBoard) |
 | `crates/rago-workflow` | `Workflow` DAG + Cyclic `StateGraph<S>` có durable checkpoint & time-travel forking |
-| `crates/rago-knowledge` | Structural chunker (Markdown + `Chương`/`Điều`), `InMemory`/`PgVector`/`Qdrant` gRPC, Pre-Filtered RAG |
+| `crates/rago-knowledge` | Model-agnostic Hybrid RAG (`SqliteHybridStore` FTS5+Vec+RRF, `InMemory`/`PgVector`/`Qdrant`), TOC Extractor (0 LLM), 6 Chunkers, Dual-Layer Graph KB (ACL-aware CTE), 4 Agentic Tools |
 | `crates/rago-gateway-sdk` | `GatewayPlugin`, `GatewayHost`, UTF-8 fence-aware chunker, coalescer, rate limit & anti-spoofing |
 | `crates/rago-enterprise` | `enterprise-routing`, `enterprise-iam`, `enterprise-audit` (Dual Toggle) |
 | `crates/rago-gov-vn` | `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs` (Dual Toggle) |
-| `crates/rago-server` | `axum 0.8` REST/SSE Control Plane, `utoipa` OpenAPI, `ArcSwap` hot-reload, OTLP, Webhook Bridge |
+| `crates/rago-server` | `axum 0.8` REST/SSE Control Plane (`/cancel`, `/sessions/{id}/messages`, `/knowledge/{ingest,docs/{id}/toc,search,graph/query}`, TTL eviction), `utoipa` OpenAPI, `ArcSwap` hot-reload, OTLP, Webhook Bridge |
 | `apps/rago-cli` | Standalone Coding-Agent CLI & TUI Harness (`rago`) tách rời hoàn toàn khỏi SDK lõi |
 | `plugins-examples/` | External Gateway Plugins mẫu độc lập (`rago-gateway-telegram`, `rago-gateway-zalo`) |
 | `configs/` | Cấu hình mẫu: `agent.example.yaml`, `policy.example.toml`, `platform.enterprise.toml`, `platform.gov-vn.toml` |
@@ -148,6 +150,7 @@ cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
 ## Tài liệu Chuyên sâu
 
 - **[Hướng dẫn Coding-Agent CLI & TUI (Setup Wizard, Trust Gate, Project Init, 50 Commands)](docs/CLI_GUIDE.md)**
+- **[Hướng dẫn Hybrid RAG, Document TOC & Dual-Layer Graph KB](docs/KNOWLEDGE_AND_GRAPH_GUIDE.md)**
 - **[Hướng dẫn Sử dụng SDK, Multi-Agent, RAG, Enterprise & Gov-VN](docs/USAGE_GUIDE.md)**
 - **[Hướng dẫn Triển khai Production & Air-Gapped (Deployment Guide)](docs/DEPLOYMENT_GUIDE.md)**
 - **[Tài liệu Ví dụ Chạy thử](examples/README.md)**

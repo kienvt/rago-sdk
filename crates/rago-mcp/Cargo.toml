@@ -9,6 +9,7 @@ workspace = true
 
 [dependencies]
 rago-core.workspace = true
+rago-knowledge.workspace = true
 async-trait.workspace = true
 rmcp.workspace = true
 serde.workspace = true
@@ -18,6 +19,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 rago-agent.workspace = true
+rago-guardian.workspace = true
 rago-macros.workspace = true
 rago-provider.workspace = true
 rago-security.workspace = true

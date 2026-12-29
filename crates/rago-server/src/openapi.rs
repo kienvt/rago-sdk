@@ -1,8 +1,11 @@
 use utoipa::OpenApi;
 
 use crate::routes::{
-    AgentSummary, ApproveDecisionDto, ApproveRunRequest, CreateRunRequest, CreateRunResponse,
-    ErasureResponse, ErrorBody, GatewayApprovalRequest, GatewayWebhookRequest, HealthResponse,
+    AgentSummary, ApproveDecisionDto, ApproveRunRequest, CancelRunResponse, CreateRunRequest,
+    CreateRunResponse, ErasureResponse, ErrorBody, GatewayApprovalRequest, GatewayWebhookRequest,
+    HealthResponse, IngestDocumentRequest, IngestDocumentResponse, KnowledgeGraphQueryRequest,
+    KnowledgeGraphQueryResponse, KnowledgeSearchRequest, KnowledgeSearchResponse,
+    KnowledgeTocResponse, SessionMessagesResponse,
 };
 
 #[derive(OpenApi)]
@@ -10,7 +13,7 @@ use crate::routes::{
     info(
         title = "Rago SDK AI Platform Server API",
         version = "0.1.0",
-        description = "Control plane REST/SSE API for multi-tenant Rago Agents, HITL approvals, Right-to-Erasure, and Polyglot External Gateway Webhooks."
+        description = "Control plane REST/SSE API for multi-tenant Rago Agents, HITL approvals, run cancellation, session history, hybrid/graph knowledge base, Right-to-Erasure, and Polyglot External Gateway Webhooks."
     ),
     paths(
         crate::routes::healthz,
@@ -20,6 +23,12 @@ use crate::routes::{
         crate::routes::create_run,
         crate::routes::stream_run,
         crate::routes::approve_run,
+        crate::routes::cancel_run,
+        crate::routes::list_session_messages,
+        crate::routes::ingest_knowledge,
+        crate::routes::get_knowledge_toc,
+        crate::routes::search_knowledge_api,
+        crate::routes::query_knowledge_graph_api,
         crate::routes::erase_subject,
         crate::routes::gateway_webhook_bridge,
         crate::routes::gateway_approval_bridge
@@ -32,6 +41,15 @@ use crate::routes::{
         CreateRunResponse,
         ApproveDecisionDto,
         ApproveRunRequest,
+        CancelRunResponse,
+        SessionMessagesResponse,
+        IngestDocumentRequest,
+        IngestDocumentResponse,
+        KnowledgeTocResponse,
+        KnowledgeSearchRequest,
+        KnowledgeSearchResponse,
+        KnowledgeGraphQueryRequest,
+        KnowledgeGraphQueryResponse,
         ErasureResponse,
         GatewayWebhookRequest,
         GatewayApprovalRequest

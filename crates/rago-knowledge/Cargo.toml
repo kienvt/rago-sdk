@@ -9,23 +9,30 @@ workspace = true
 
 [features]
 default = []
-pgvector = ["dep:sqlx"]
+sqlite = ["dep:sqlx", "sqlx/sqlite"]
+pgvector = ["dep:sqlx", "sqlx/postgres"]
 qdrant = ["dep:qdrant-client"]
 
 [dependencies]
 rago-core.workspace = true
 ahash.workspace = true
 async-trait.workspace = true
+blake3.workspace = true
+chrono.workspace = true
 qdrant-client = { workspace = true, optional = true }
 regex.workspace = true
+reqwest.workspace = true
 schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "json"], optional = true }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "json"], optional = true }
 tokio.workspace = true
+tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 rago-agent.workspace = true
 rago-provider.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true
