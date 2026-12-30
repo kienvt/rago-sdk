@@ -93,6 +93,7 @@ model:
             value: "Tra cứu Luật AI 134/2025/QH15".to_string(),
         }],
         forwarded_props: json!({}),
+        resume: None,
     };
 
     println!("[1. Open AG-UI 1.0 SSE Stream (CopilotKit Compatible)]");

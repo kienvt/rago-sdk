@@ -1697,6 +1697,7 @@ dependencies = [
  "ahash",
  "aho-corasick",
  "base64 0.22.1",
+ "blake3",
  "futures",
  "hex",
  "rago-core",
@@ -1774,6 +1775,7 @@ dependencies = [
  "async-trait",
  "rago-core",
  "rago-knowledge",
+ "reqwest 0.12.28",
  "rmcp",
  "serde",
  "serde_json",
@@ -1786,7 +1788,9 @@ name = "rago-provider"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
+ "chrono",
  "eventsource-stream",
  "futures",
  "rago-core",
@@ -1797,6 +1801,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
  "zeroize",
 ]
 
