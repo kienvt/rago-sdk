@@ -55,6 +55,9 @@ pub struct WorkflowState<S> {
     /// Populated when a child Agent/Team step pauses for HITL approval (#31).
     #[serde(default)]
     pub paused_step: Option<PausedWorkflowStep>,
+    /// Additional parallel sibling branches that paused concurrently for HITL approval (#60).
+    #[serde(default)]
+    pub pending_paused_steps: Vec<PausedWorkflowStep>,
 }
 
 impl<S> WorkflowState<S> {
@@ -67,6 +70,7 @@ impl<S> WorkflowState<S> {
             taint: TaintLevel::Trusted,
             data_classification: DataClassification::Level1Public,
             paused_step: None,
+            pending_paused_steps: Vec::new(),
         }
     }
 }
@@ -481,6 +485,14 @@ where
         match outcome {
             MemberStepOutcome::Completed(out) => {
                 apply_member_output(&mut state, &paused.step_id, &paused.qualified_id, out);
+                // #60b: If another parallel sibling branch ALREADY paused for HITL approval,
+                // promote its existing child checkpoint to `paused_step` and return WITHOUT
+                // re-executing `Step::Parallel` (so already-run tools in branch B never run twice!).
+                if !state.pending_paused_steps.is_empty() {
+                    state.paused_step = Some(state.pending_paused_steps.remove(0));
+                    self.persist_checkpoint(ctx, &state).await?;
+                    return Ok(state);
+                }
                 self.persist_checkpoint(ctx, &state).await?;
                 self.execute_step(&self.root, ctx, state, "", None, None)
                     .await
@@ -538,8 +550,11 @@ where
             }
             shared.taint = shared.taint.max(state.taint);
             shared.data_classification = shared.data_classification.max(state.data_classification);
-            if shared.paused_step.is_none() && state.paused_step.is_some() {
-                shared.paused_step = state.paused_step.clone();
+            if let Some(ref ps) = state.paused_step {
+                enqueue_paused_step(&mut shared, ps.clone());
+            }
+            for extra in &state.pending_paused_steps {
+                enqueue_paused_step(&mut shared, extra.clone());
             }
             self.persist_checkpoint(ctx, &shared).await
         } else {
@@ -707,8 +722,11 @@ where
                                     base_usage,
                                     b.total_usage,
                                 );
-                                if merged.paused_step.is_none() && b.paused_step.is_some() {
-                                    merged.paused_step = b.paused_step;
+                                if let Some(ps) = b.paused_step {
+                                    enqueue_paused_step(&mut merged, ps);
+                                }
+                                for extra in b.pending_paused_steps {
+                                    enqueue_paused_step(&mut merged, extra);
                                 }
                             }
                             Err(err) => {
@@ -776,8 +794,11 @@ where
                                     base_usage,
                                     b.total_usage,
                                 );
-                                if merged.paused_step.is_none() && b.paused_step.is_some() {
-                                    merged.paused_step = b.paused_step;
+                                if let Some(ps) = b.paused_step {
+                                    enqueue_paused_step(&mut merged, ps);
+                                }
+                                for extra in b.pending_paused_steps {
+                                    enqueue_paused_step(&mut merged, extra);
                                 }
                             }
                             Err(err) => {
@@ -997,6 +1018,25 @@ async fn run_member_step_with_policy(
                 }
             }
         }
+    }
+}
+
+fn enqueue_paused_step<S>(state: &mut WorkflowState<S>, paused: PausedWorkflowStep) {
+    if state
+        .paused_step
+        .as_ref()
+        .is_some_and(|p| p.qualified_id == paused.qualified_id)
+        || state
+            .pending_paused_steps
+            .iter()
+            .any(|p| p.qualified_id == paused.qualified_id)
+    {
+        return;
+    }
+    if state.paused_step.is_none() {
+        state.paused_step = Some(paused);
+    } else {
+        state.pending_paused_steps.push(paused);
     }
 }
 

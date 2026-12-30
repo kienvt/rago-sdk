@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::autonomy::{
     ChildMemberOutcome, DelegateToMemberTool, DelegationPolicy, PausedChildInfo,
-    collect_forwarded_stream,
+    collect_forwarded_stream, extract_output_cost,
 };
 use crate::context::{
     ContextMode, DEFAULT_MAX_NESTING_DEPTH, build_child_input, derive_child_context_with_options,
@@ -113,6 +113,9 @@ struct TeamCheckpointState {
     original_input: RunInput,
     paused_member_id: String,
     child_checkpoint_id: String,
+    /// Additional concurrent paused members (e.g., `Broadcast` with multiple HITL members — #60).
+    #[serde(default)]
+    pending_pauses: Vec<(String, PausedChildInfo)>,
     completed_reports: Vec<(String, String)>,
     remaining_assignments: Vec<PlannedAssignment>,
     total_usage: TokenUsage,
@@ -341,7 +344,7 @@ impl Team {
             1,
         )?;
         let out = target.run(child_ctx, input).await?;
-        budget.record_usage(out.usage, 0.0)?;
+        budget.record_usage(out.usage, extract_output_cost(&out))?;
         Ok(out)
     }
 
@@ -664,6 +667,23 @@ async fn execute_resumed_team(
         .completed_reports
         .push((saved.paused_member_id.clone(), resumed_out.text));
 
+    // #60a: If additional members paused concurrently (e.g. Broadcast with multiple HITL agents),
+    // promote the next paused member instead of dropping its pending approval and output!
+    if !saved.pending_pauses.is_empty() {
+        let (next_member_id, next_paused) = saved.pending_pauses.remove(0);
+        saved.paused_member_id = next_member_id;
+        saved.child_checkpoint_id = next_paused.checkpoint_id.clone();
+        let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &saved).await?;
+        return emit_team_exec_result(
+            TeamExecResult::Paused {
+                checkpoint_id: team_cp_id,
+                paused: next_paused,
+            },
+            tx,
+        )
+        .await;
+    }
+
     // Continue executing any remaining assignments sequentially (Coordinate / Broadcast tail).
     let remaining = std::mem::take(&mut saved.remaining_assignments);
     for (idx, assign) in remaining.iter().enumerate() {
@@ -713,6 +733,7 @@ async fn execute_resumed_team(
                     original_input: saved.original_input.clone(),
                     paused_member_id: assign.member_id.clone(),
                     child_checkpoint_id: paused.checkpoint_id.clone(),
+                    pending_pauses: Vec::new(),
                     completed_reports: saved.completed_reports.clone(),
                     remaining_assignments: remaining[idx + 1..].to_vec(),
                     total_usage: saved.total_usage,
@@ -779,6 +800,7 @@ async fn execute_resumed_team(
                     original_input: saved.original_input.clone(),
                     paused_member_id: leader.id().to_string(),
                     child_checkpoint_id: paused.checkpoint_id.clone(),
+                    pending_pauses: Vec::new(),
                     completed_reports: saved.completed_reports,
                     remaining_assignments: Vec::new(),
                     total_usage: saved.total_usage,
@@ -802,6 +824,10 @@ async fn execute_resumed_team(
 
     let mut metadata = BTreeMap::new();
     metadata.insert("rago.taint".to_string(), json!(saved.effective_taint));
+    metadata.insert(
+        "rago.cost_usd".to_string(),
+        json!(team_budget.snapshot().cost_usd_used),
+    );
     let _ = tx
         .send(Ok(RunEvent::TextDelta {
             text: final_text.clone(),
@@ -877,7 +903,7 @@ fn charge_child_output(budget: &BudgetTracker, out: &RunOutput) -> Result<(), Ra
     for _ in 0..out.turns.max(1) {
         budget.record_turn()?;
     }
-    budget.record_usage(out.usage, 0.0)?;
+    budget.record_usage(out.usage, extract_output_cost(out))?;
     Ok(())
 }
 
@@ -920,7 +946,7 @@ async fn run_broadcast(
     let mut completed_reports = Vec::new();
     let mut partial_errors: BTreeMap<String, String> = BTreeMap::new();
     let mut effective_taint = parent_ctx.taint;
-    let mut first_paused: Option<(String, PausedChildInfo)> = None;
+    let mut paused_members: Vec<(String, PausedChildInfo)> = Vec::new();
 
     let allow_partial = matches!(
         team.failure_policy,
@@ -942,9 +968,8 @@ async fn run_broadcast(
                 sections.push(format!("[{member_id}]: {}", out.text));
             }
             Ok(ChildMemberOutcome::Paused(paused)) => {
-                if first_paused.is_none() {
-                    first_paused = Some((member_id, paused));
-                }
+                // #60a: Preserve EVERY concurrently paused member so none are lost on resume!
+                paused_members.push((member_id, paused));
             }
             Err(err) => {
                 if allow_partial {
@@ -957,12 +982,14 @@ async fn run_broadcast(
         }
     }
 
-    if let Some((paused_member_id, paused)) = first_paused {
+    if !paused_members.is_empty() {
+        let (paused_member_id, paused) = paused_members.remove(0);
         let state = TeamCheckpointState {
             mode: "broadcast".to_string(),
             original_input: input.clone(),
             paused_member_id,
             child_checkpoint_id: paused.checkpoint_id.clone(),
+            pending_pauses: paused_members,
             completed_reports,
             remaining_assignments: Vec::new(),
             total_usage,
@@ -1198,6 +1225,7 @@ async fn run_route(
                 original_input: input.clone(),
                 paused_member_id: target.id().to_string(),
                 child_checkpoint_id: paused.checkpoint_id.clone(),
+                pending_pauses: Vec::new(),
                 completed_reports: Vec::new(),
                 remaining_assignments: Vec::new(),
                 total_usage: TokenUsage::default(),
@@ -1324,6 +1352,7 @@ async fn run_coordinate(
                     original_input: input.clone(),
                     paused_member_id: member.id().to_string(),
                     child_checkpoint_id: paused.checkpoint_id.clone(),
+                    pending_pauses: Vec::new(),
                     completed_reports,
                     remaining_assignments: assignments[idx + 1..].to_vec(),
                     total_usage,
@@ -1391,6 +1420,7 @@ async fn run_coordinate(
                     original_input: input.clone(),
                     paused_member_id: leader.id().to_string(),
                     child_checkpoint_id: paused.checkpoint_id.clone(),
+                    pending_pauses: Vec::new(),
                     completed_reports,
                     remaining_assignments: Vec::new(),
                     total_usage,
@@ -1562,6 +1592,7 @@ async fn run_tasks(
                         original_input: input.clone(),
                         paused_member_id: member_id,
                         child_checkpoint_id: paused.checkpoint_id.clone(),
+                        pending_pauses: Vec::new(),
                         completed_reports,
                         remaining_assignments: Vec::new(),
                         total_usage,

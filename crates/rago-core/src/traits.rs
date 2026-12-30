@@ -51,6 +51,22 @@ pub trait Tool: Send + Sync {
         ctx: &RunContext,
         args: serde_json::Value,
     ) -> Result<ToolOutput, RagoError>;
+
+    /// Optional HITL continuation hook for delegating tools (such as `DelegateToMemberTool`)
+    /// whose `execute` returned `Err(RagoError::ApprovalRequired { checkpoint_id })` (#59).
+    async fn resume_approval(
+        &self,
+        _ctx: &RunContext,
+        _args: serde_json::Value,
+        _child_checkpoint_id: &str,
+        _decision: &str,
+        _feedback: Option<String>,
+    ) -> Result<ToolOutput, RagoError> {
+        Err(RagoError::InvalidSpec(format!(
+            "tool '{}' does not support delegated HITL approval resume",
+            self.definition().name
+        )))
+    }
 }
 
 /// Unified member contract implemented by both Single `Agent` and Nested `Team`.

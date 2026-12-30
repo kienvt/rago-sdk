@@ -127,6 +127,14 @@ impl ToolRegistry {
     }
 }
 
+/// Persisted metadata when a delegating tool (e.g., `DelegateToMemberTool`) paused a child
+/// `Member` for HITL approval and bubbled `RagoError::ApprovalRequired` up to the parent `Agent` (#59).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DelegatedPauseState {
+    call: ToolCallRequest,
+    child_checkpoint_id: String,
+}
+
 /// Serialized checkpoint payload stored in `Storage` when an `Agent` pauses for HITL approval.
 /// Plaintext PII/secrets are NEVER persisted here — messages contain only masked placeholders.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +152,9 @@ struct AgentCheckpointState {
     /// Deferred frontend tool calls from the same assistant turn when backend tools also paused (#58).
     #[serde(default)]
     pending_frontend_calls: Vec<ToolCallRequest>,
+    /// Present when this pause originated from a delegated child member returning `ApprovalRequired` (#59).
+    #[serde(default)]
+    delegated_pause: Option<DelegatedPauseState>,
     approval_target_tool: String,
     approval_cache_key: String,
     /// Frozen least-privilege capabilities captured at pause time (S9).
@@ -1001,61 +1012,84 @@ async fn execute_resumed_loop(
         .collect();
 
     // Handle pending tool calls according to human ApprovalDecision.
-    // S7: ONLY the single approved target tool (`pending[0]`) is pre-approved; every remaining
-    // tool call in `pending[1..]` MUST be re-evaluated through PolicyGate, least-privilege caps,
-    // taint escalation, compliance HITL, and the per-run CircuitBreaker.
     let pending = std::mem::take(&mut state.pending_tool_calls);
-    match decision {
-        ApprovalDecision::Deny => {
-            for call in pending {
-                let denied_msg = match feedback.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
-                    Some(fb) => format!(
-                        "Human operator denied execution of tool '{}' with guidance: {fb}",
-                        call.name
-                    ),
-                    None => format!("Human operator denied execution of tool '{}'.", call.name),
-                };
-                let _ = tx
-                    .send(Ok(RunEvent::ToolCallCompleted {
-                        call_id: call.call_id.clone(),
-                        tool_name: call.name.clone(),
-                        is_error: true,
-                        duration_ms: 0,
-                        output: if agent.hide_tool_event_output {
-                            None
-                        } else {
-                            Some(denied_msg.clone())
-                        },
-                    }))
-                    .await;
-                let msg = Message::tool_result(call.call_id, denied_msg, true);
-                if let Some(store) = &agent.storage {
-                    append_scoped_message(store.as_ref(), ctx, &msg).await?;
-                }
-                state.messages.push(msg);
+
+    // #59: If this checkpoint paused because a delegated child member required HITL approval,
+    // forward `decision`/`feedback` directly into that tool's `resume_approval` hook!
+    if let Some(dp) = state.delegated_pause.take() {
+        let decision_str = match decision {
+            ApprovalDecision::ApproveOnce => "approve_once",
+            ApprovalDecision::ApproveSession => "approve_session",
+            ApprovalDecision::Deny => "deny",
+        };
+        let started = Instant::now();
+        let resumed_outcome = match agent.tools.get(&dp.call.name) {
+            Some(tool) => {
+                tool.resume_approval(
+                    ctx,
+                    dp.call.arguments.clone(),
+                    &dp.child_checkpoint_id,
+                    decision_str,
+                    feedback.clone(),
+                )
+                .await
             }
-        }
-        ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
-            if let Some((approved_call, remaining_calls)) = pending.split_first() {
-                // Execute ONLY the approved tool first.
-                execute_approved_tool_batch(
+            None => Err(RagoError::ToolNotFound {
+                tool: dp.call.name.clone(),
+            }),
+        };
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        match resumed_outcome {
+            Err(RagoError::ApprovalRequired {
+                checkpoint_id: next_child_cp,
+            }) => {
+                save_delegated_pause_checkpoint(
                     agent,
                     ctx,
                     guardian.as_ref(),
-                    std::slice::from_ref(approved_call),
+                    dp.call,
+                    next_child_cp,
+                    pending,
+                    &state.messages,
+                    &budget,
+                    state.total_usage,
+                    &state.structured_output,
+                    &state.response_format,
+                    &state.frontend_tools,
+                    &state.pending_frontend_calls,
+                    &audit_sink,
+                    loop_started,
+                    run_created_utc,
+                    &tools_used,
+                    &agent.spec.model.model_id,
+                    None,
+                    tx,
+                )
+                .await?;
+                return Ok(());
+            }
+            other => {
+                let tool_output = match other {
+                    Ok(out) => out,
+                    Err(err) => ToolOutput::error(err.to_string()),
+                };
+                record_tool_output_into_messages(
+                    agent,
+                    ctx,
+                    guardian.as_ref(),
+                    dp.call,
+                    tool_output,
+                    duration_ms,
                     &mut state.messages,
                     tx,
                 )
                 .await?;
-
-                // S7: Re-evaluate all remaining tool calls through the full security gate!
-                if !remaining_calls.is_empty() {
+                if !pending.is_empty() {
                     let paused = evaluate_and_dispatch_tool_calls(
                         agent,
                         ctx,
                         guardian.as_ref(),
-                        remaining_calls,
+                        &pending,
                         &mut state.messages,
                         &budget,
                         state.total_usage,
@@ -1075,6 +1109,113 @@ async fn execute_resumed_loop(
                     .await?;
                     if paused {
                         return Ok(());
+                    }
+                }
+            }
+        }
+    } else {
+        // S7: ONLY the single approved target tool (`pending[0]`) is pre-approved; every remaining
+        // tool call in `pending[1..]` MUST be re-evaluated through PolicyGate, least-privilege caps,
+        // taint escalation, compliance HITL, and the per-run CircuitBreaker.
+        match decision {
+            ApprovalDecision::Deny => {
+                for call in pending {
+                    let denied_msg =
+                        match feedback.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                            Some(fb) => format!(
+                                "Human operator denied execution of tool '{}' with guidance: {fb}",
+                                call.name
+                            ),
+                            None => {
+                                format!("Human operator denied execution of tool '{}'.", call.name)
+                            }
+                        };
+                    let _ = tx
+                        .send(Ok(RunEvent::ToolCallCompleted {
+                            call_id: call.call_id.clone(),
+                            tool_name: call.name.clone(),
+                            is_error: true,
+                            duration_ms: 0,
+                            output: if agent.hide_tool_event_output {
+                                None
+                            } else {
+                                Some(denied_msg.clone())
+                            },
+                        }))
+                        .await;
+                    let msg = Message::tool_result(call.call_id, denied_msg, true);
+                    if let Some(store) = &agent.storage {
+                        append_scoped_message(store.as_ref(), ctx, &msg).await?;
+                    }
+                    state.messages.push(msg);
+                }
+            }
+            ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
+                if let Some((approved_call, remaining_calls)) = pending.split_first() {
+                    // Execute ONLY the approved tool first.
+                    let delegated_pause = execute_approved_tool_batch(
+                        agent,
+                        ctx,
+                        guardian.as_ref(),
+                        std::slice::from_ref(approved_call),
+                        &mut state.messages,
+                        tx,
+                    )
+                    .await?;
+                    if let Some((paused_call, child_cp_id)) = delegated_pause {
+                        save_delegated_pause_checkpoint(
+                            agent,
+                            ctx,
+                            guardian.as_ref(),
+                            paused_call,
+                            child_cp_id,
+                            remaining_calls.to_vec(),
+                            &state.messages,
+                            &budget,
+                            state.total_usage,
+                            &state.structured_output,
+                            &state.response_format,
+                            &state.frontend_tools,
+                            &state.pending_frontend_calls,
+                            &audit_sink,
+                            loop_started,
+                            run_created_utc,
+                            &tools_used,
+                            &agent.spec.model.model_id,
+                            None,
+                            tx,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+
+                    // S7: Re-evaluate all remaining tool calls through the full security gate!
+                    if !remaining_calls.is_empty() {
+                        let paused = evaluate_and_dispatch_tool_calls(
+                            agent,
+                            ctx,
+                            guardian.as_ref(),
+                            remaining_calls,
+                            &mut state.messages,
+                            &budget,
+                            state.total_usage,
+                            &state.structured_output,
+                            &state.response_format,
+                            &state.frontend_tools,
+                            &state.pending_frontend_calls,
+                            max_parallel,
+                            &audit_sink,
+                            loop_started,
+                            run_created_utc,
+                            &tools_used,
+                            &agent.spec.model.model_id,
+                            None,
+                            tx,
+                        )
+                        .await?;
+                        if paused {
+                            return Ok(());
+                        }
                     }
                 }
             }
@@ -1114,8 +1255,12 @@ async fn execute_resumed_loop(
                 })
                 .await;
         }
-        let output_metadata =
-            collect_output_metadata(ctx, Some("tool_calls"), Some(&state.pending_frontend_calls));
+        let output_metadata = collect_output_metadata(
+            ctx,
+            Some("tool_calls"),
+            Some(&state.pending_frontend_calls),
+            budget.snapshot().cost_usd_used,
+        );
         let output = RunOutput {
             run_id: ctx.run_id.clone(),
             text: String::new(),
@@ -1418,7 +1563,12 @@ async fn run_turns(
             }
             messages.push(Message::assistant(turn_text.clone()));
 
-            let output_metadata = collect_output_metadata(ctx, turn_finish_reason.as_deref(), None);
+            let output_metadata = collect_output_metadata(
+                ctx,
+                turn_finish_reason.as_deref(),
+                None,
+                budget.snapshot().cost_usd_used,
+            );
 
             let raw_output = RunOutput {
                 run_id: ctx.run_id.clone(),
@@ -1601,6 +1751,7 @@ async fn run_turns(
                 ctx,
                 turn_finish_reason.as_deref().or(Some("tool_calls")),
                 Some(&pending_frontend_calls),
+                budget.snapshot().cost_usd_used,
             );
             let output = RunOutput {
                 run_id: ctx.run_id.clone(),
@@ -1782,8 +1933,15 @@ async fn evaluate_and_dispatch_tool_calls(
 
         if !allowed_calls.is_empty() {
             let mut temp_msgs = Vec::new();
-            execute_approved_tool_batch(agent, ctx, guardian, &allowed_calls, &mut temp_msgs, tx)
-                .await?;
+            let delegated_pause = execute_approved_tool_batch(
+                agent,
+                ctx,
+                guardian,
+                &allowed_calls,
+                &mut temp_msgs,
+                tx,
+            )
+            .await?;
             for m in temp_msgs {
                 for part in m.content {
                     if let ContentPart::ToolResult {
@@ -1804,6 +1962,39 @@ async fn evaluate_and_dispatch_tool_calls(
                     }
                 }
             }
+            if let Some((paused_call, child_cp_id)) = delegated_pause {
+                for (cid, out) in prefix_results {
+                    let msg = Message::tool_result(cid, out.content, out.is_error);
+                    if let Some(store) = &agent.storage {
+                        append_scoped_message(store.as_ref(), ctx, &msg).await?;
+                    }
+                    messages.push(msg);
+                }
+                save_delegated_pause_checkpoint(
+                    agent,
+                    ctx,
+                    guardian,
+                    paused_call,
+                    child_cp_id,
+                    tool_calls[ask_idx..].to_vec(),
+                    messages,
+                    budget,
+                    total_usage,
+                    structured_output,
+                    response_format,
+                    frontend_tools,
+                    pending_frontend_calls,
+                    audit_sink,
+                    loop_started,
+                    run_created_utc,
+                    tools_used,
+                    last_model_id,
+                    turn_finish_reason,
+                    tx,
+                )
+                .await?;
+                return Ok(true);
+            }
         }
 
         let pending_calls = tool_calls[ask_idx..].to_vec();
@@ -1823,6 +2014,7 @@ async fn evaluate_and_dispatch_tool_calls(
             response_format: response_format.clone(),
             frontend_tools: frontend_tools.to_vec(),
             pending_frontend_calls: pending_frontend_calls.to_vec(),
+            delegated_pause: None,
             approval_target_tool: target_tool.clone(),
             approval_cache_key: cache_key,
             allowed_capabilities: ctx.allowed_capabilities.clone(),
@@ -1937,17 +2129,190 @@ async fn evaluate_and_dispatch_tool_calls(
     }
 
     // Execute all allowed tool calls in parallel batches.
-    for batch in allowed_calls.chunks(max_parallel) {
-        execute_approved_tool_batch(agent, ctx, guardian, batch, messages, tx).await?;
+    let mut chunk_start = 0usize;
+    while chunk_start < allowed_calls.len() {
+        let chunk_end = (chunk_start + max_parallel).min(allowed_calls.len());
+        let batch = &allowed_calls[chunk_start..chunk_end];
+        if let Some((paused_call, child_cp_id)) =
+            execute_approved_tool_batch(agent, ctx, guardian, batch, messages, tx).await?
+        {
+            let remaining = allowed_calls[chunk_end..].to_vec();
+            save_delegated_pause_checkpoint(
+                agent,
+                ctx,
+                guardian,
+                paused_call,
+                child_cp_id,
+                remaining,
+                messages,
+                budget,
+                total_usage,
+                structured_output,
+                response_format,
+                frontend_tools,
+                pending_frontend_calls,
+                audit_sink,
+                loop_started,
+                run_created_utc,
+                tools_used,
+                last_model_id,
+                turn_finish_reason,
+                tx,
+            )
+            .await?;
+            return Ok(true);
+        }
+        chunk_start = chunk_end;
     }
 
     Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn save_delegated_pause_checkpoint(
+    agent: &Agent,
+    ctx: &RunContext,
+    guardian: Option<&GuardedSession>,
+    paused_call: ToolCallRequest,
+    child_checkpoint_id: String,
+    remaining_calls: Vec<ToolCallRequest>,
+    messages: &[Message],
+    budget: &BudgetTracker,
+    total_usage: TokenUsage,
+    structured_output: &Option<StructuredOutputSpec>,
+    response_format: &Option<ResponseFormat>,
+    frontend_tools: &[ToolDefinition],
+    pending_frontend_calls: &[ToolCallRequest],
+    audit_sink: &AuditSink,
+    loop_started: Instant,
+    run_created_utc: chrono::DateTime<Utc>,
+    tools_used: &[String],
+    last_model_id: &str,
+    turn_finish_reason: Option<&str>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    let target_tool = paused_call.name.clone();
+    let primary_cap = agent
+        .tools
+        .get(&target_tool)
+        .and_then(|t| t.definition().capabilities.into_iter().next())
+        .unwrap_or(ToolCapability::ExternalWrite);
+    let compliance_force_hitl = ctx
+        .metadata
+        .get("rago.compliance.force_hitl")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let checkpoint_id = format!("cp_{}", Uuid::new_v4());
+    let cp_state = AgentCheckpointState {
+        messages: messages.to_vec(),
+        pending_tool_calls: remaining_calls,
+        approved_prefix_results: Vec::new(),
+        budget_snapshot: budget.snapshot(),
+        total_usage,
+        structured_output: structured_output.clone(),
+        response_format: response_format.clone(),
+        frontend_tools: frontend_tools.to_vec(),
+        pending_frontend_calls: pending_frontend_calls.to_vec(),
+        delegated_pause: Some(DelegatedPauseState {
+            call: paused_call,
+            child_checkpoint_id: child_checkpoint_id.clone(),
+        }),
+        approval_target_tool: target_tool.clone(),
+        approval_cache_key: format!("delegated:{target_tool}:{child_checkpoint_id}"),
+        allowed_capabilities: ctx.allowed_capabilities.clone(),
+        principal: ctx.principal.clone(),
+        compliance_force_hitl,
+        taint: ctx.taint,
+        data_classification: ctx.data_classification,
+    };
+
+    let checkpoint = RunCheckpoint {
+        checkpoint_id: checkpoint_id.clone(),
+        run_id: ctx.run_id.clone(),
+        session_id: ctx.session_id.clone(),
+        tenant_id: ctx.tenant_id.clone(),
+        subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+        agent_id: agent.spec.id.clone(),
+        state_json: serde_json::to_value(&cp_state)?,
+        taint: ctx.taint,
+        data_classification: ctx.data_classification,
+        created_at: Utc::now(),
+    };
+
+    if let Some(store) = &agent.storage {
+        store.save_checkpoint(&checkpoint).await?;
+    } else {
+        return Err(RagoError::Storage(
+            "Delegated tool required human approval, but parent Agent has no Storage configured for HITL checkpoint"
+                .to_string(),
+        ));
+    }
+
+    if let Some(g) = guardian {
+        let snap = g.export_vault_snapshot().await;
+        if let Ok(mut stash) = agent.vault_stash.lock() {
+            stash.insert(checkpoint_id.clone(), snap);
+        }
+    }
+
+    let audit = AuditRecord::new(
+        &ctx.tenant_id,
+        &ctx.run_id,
+        &agent.spec.id,
+        format!("hitl_delegated_pause:{target_tool}"),
+        "paused",
+    );
+    audit_sink.emit(&audit).await?;
+
+    if let Some(store) = &agent.storage {
+        let now = Utc::now();
+        let created_at = store
+            .get_run(&ctx.run_id)
+            .await
+            .ok()
+            .flatten()
+            .map_or(run_created_utc, |r| r.created_at);
+        let _ = store
+            .upsert_run(&RunRecord {
+                run_id: ctx.run_id.clone(),
+                session_id: ctx.session_id.clone(),
+                tenant_id: ctx.tenant_id.clone(),
+                subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                agent_id: agent.spec.id.clone(),
+                model_id: last_model_id.to_string(),
+                status: "paused".to_string(),
+                usage: total_usage,
+                cost_usd: budget.snapshot().cost_usd_used,
+                duration_ms: u64::try_from(loop_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                tools_used: tools_used.to_vec(),
+                finish_reason: turn_finish_reason.map(str::to_string),
+                error_message: None,
+                created_at,
+                updated_at: now,
+            })
+            .await;
+    }
+
+    let _ = tx
+        .send(Ok(RunEvent::ApprovalRequired {
+            checkpoint_id: checkpoint_id.clone(),
+            tool_name: target_tool.clone(),
+            capability: primary_cap,
+            summary: format!(
+                "Delegated tool '{target_tool}' requires human approval (child checkpoint '{child_checkpoint_id}')"
+            ),
+            diff_preview: None,
+        }))
+        .await;
+    let _ = tx.send(Ok(RunEvent::RunPaused { checkpoint_id })).await;
+    Ok(())
 }
 
 fn collect_output_metadata(
     ctx: &RunContext,
     finish_reason: Option<&str>,
     pending_frontend_calls: Option<&[ToolCallRequest]>,
+    cost_usd: f64,
 ) -> BTreeMap<String, serde_json::Value> {
     let mut meta = BTreeMap::new();
     for key in [
@@ -1964,6 +2329,7 @@ fn collect_output_metadata(
         serde_json::json!(u8::from(ctx.data_classification)),
     );
     meta.insert("rago.taint".to_string(), serde_json::json!(ctx.taint));
+    meta.insert("rago.cost_usd".to_string(), serde_json::json!(cost_usd));
     if let Some(fr) = finish_reason
         && !fr.is_empty()
     {
@@ -1985,7 +2351,7 @@ async fn execute_approved_tool_batch(
     batch: &[ToolCallRequest],
     messages: &mut Vec<Message>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<(), RagoError> {
+) -> Result<Option<(ToolCallRequest, String)>, RagoError> {
     let mut ctx_snapshot = ctx.clone();
     // #35 & #61: Provide sanitized, tool-pair-valid conversation history so `DelegateToMemberTool`
     // in `ContextMode::Shared` never sends an in-flight Assistant `ToolCall` lacking its `ToolResult`.
@@ -2064,84 +2430,117 @@ async fn execute_approved_tool_batch(
     });
 
     let results = join_all(futs).await;
+    let mut first_delegated_pause: Option<(ToolCallRequest, String)> = None;
     for (call, outcome, duration_ms) in results {
         let tool_output = match outcome {
             Ok(out) => out,
+            Err(RagoError::ApprovalRequired { checkpoint_id })
+                if first_delegated_pause.is_none() =>
+            {
+                // #59: Bubble child member HITL pause up to the parent Agent instead of
+                // converting it into a tool error string!
+                first_delegated_pause = Some((call, checkpoint_id));
+                continue;
+            }
             Err(err) => ToolOutput::error(err.to_string()),
         };
 
-        for mw in &agent.hooks.middlewares {
-            let _ = mw.after_tool(ctx, &call, &tool_output, duration_ms).await;
-        }
-
-        if let Some(sec) = &agent.security {
-            sec.circuit_breaker
-                .record_outcome_for_run(&ctx.run_id, tool_output.is_error)?;
-        }
-
-        ctx.elevate_taint(tool_output.taint);
-
-        // Dynamic High-Water Mark propagation from tool outputs (e.g., RAG retrieved docs).
-        if let Some(raw_level) = tool_output
-            .metadata
-            .get("max_data_classification")
-            .or_else(|| tool_output.metadata.get("data_classification"))
-            .and_then(serde_json::Value::as_u64)
-            .and_then(|n| u8::try_from(n).ok())
-            .and_then(|n| DataClassification::try_from(n).ok())
-        {
-            ctx.elevate_data_classification(raw_level);
-        }
-
-        // Accumulate retrieved citation anchors for Strict Grounded Citation verification.
-        if let Some(serde_json::Value::Array(new_citations)) =
-            tool_output.metadata.get("retrieved_citations")
-        {
-            let entry = ctx
-                .metadata
-                .entry("rago.retrieved_citations".to_string())
-                .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-            if let serde_json::Value::Array(existing) = entry {
-                existing.extend(new_citations.iter().cloned());
-            }
-        }
-
-        let event_output = if agent.hide_tool_event_output {
-            None
-        } else {
-            Some(truncate_tool_output_utf8(
-                tool_output.content.clone(),
-                agent.tool_event_output_max_bytes,
-            ))
-        };
-
-        if tx
-            .send(Ok(RunEvent::ToolCallCompleted {
-                call_id: call.call_id.clone(),
-                tool_name: call.name.clone(),
-                is_error: tool_output.is_error,
-                duration_ms,
-                output: event_output,
-            }))
-            .await
-            .is_err()
-        {
-            ctx.cancel.cancel();
-            return Err(RagoError::Cancelled);
-        }
-
-        let mut content =
-            truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
-        if let Some(g) = guardian {
-            content = g.mask_text(&content).await;
-        }
-        let msg = Message::tool_result(call.call_id, content, tool_output.is_error);
-        if let Some(store) = &agent.storage {
-            append_scoped_message(store.as_ref(), ctx, &msg).await?;
-        }
-        messages.push(msg);
+        record_tool_output_into_messages(
+            agent,
+            ctx,
+            guardian,
+            call,
+            tool_output,
+            duration_ms,
+            messages,
+            tx,
+        )
+        .await?;
     }
 
+    Ok(first_delegated_pause)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_tool_output_into_messages(
+    agent: &Agent,
+    ctx: &mut RunContext,
+    guardian: Option<&GuardedSession>,
+    call: ToolCallRequest,
+    tool_output: ToolOutput,
+    duration_ms: u64,
+    messages: &mut Vec<Message>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    for mw in &agent.hooks.middlewares {
+        let _ = mw.after_tool(ctx, &call, &tool_output, duration_ms).await;
+    }
+
+    if let Some(sec) = &agent.security {
+        sec.circuit_breaker
+            .record_outcome_for_run(&ctx.run_id, tool_output.is_error)?;
+    }
+
+    ctx.elevate_taint(tool_output.taint);
+
+    // Dynamic High-Water Mark propagation from tool outputs (e.g., RAG retrieved docs).
+    if let Some(raw_level) = tool_output
+        .metadata
+        .get("max_data_classification")
+        .or_else(|| tool_output.metadata.get("data_classification"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u8::try_from(n).ok())
+        .and_then(|n| DataClassification::try_from(n).ok())
+    {
+        ctx.elevate_data_classification(raw_level);
+    }
+
+    // Accumulate retrieved citation anchors for Strict Grounded Citation verification.
+    if let Some(serde_json::Value::Array(new_citations)) =
+        tool_output.metadata.get("retrieved_citations")
+    {
+        let entry = ctx
+            .metadata
+            .entry("rago.retrieved_citations".to_string())
+            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+        if let serde_json::Value::Array(existing) = entry {
+            existing.extend(new_citations.iter().cloned());
+        }
+    }
+
+    let event_output = if agent.hide_tool_event_output {
+        None
+    } else {
+        Some(truncate_tool_output_utf8(
+            tool_output.content.clone(),
+            agent.tool_event_output_max_bytes,
+        ))
+    };
+
+    if tx
+        .send(Ok(RunEvent::ToolCallCompleted {
+            call_id: call.call_id.clone(),
+            tool_name: call.name.clone(),
+            is_error: tool_output.is_error,
+            duration_ms,
+            output: event_output,
+        }))
+        .await
+        .is_err()
+    {
+        ctx.cancel.cancel();
+        return Err(RagoError::Cancelled);
+    }
+
+    let mut content = truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
+    if let Some(g) = guardian {
+        content = g.mask_text(&content).await;
+    }
+    let msg = Message::tool_result(call.call_id, content, tool_output.is_error);
+    if let Some(store) = &agent.storage {
+        append_scoped_message(store.as_ref(), ctx, &msg).await?;
+    }
+    messages.push(msg);
     Ok(())
 }
 

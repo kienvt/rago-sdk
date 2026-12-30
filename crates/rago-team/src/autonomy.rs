@@ -276,9 +276,104 @@ impl Tool for DelegateToMemberTool {
                 let _ = obs.record_turn();
             }
         }
-        run_budget.record_usage(out.usage, 0.0)?;
+        let child_cost = extract_output_cost(&out);
+        run_budget.record_usage(out.usage, child_cost)?;
         if let Some(obs) = &self.observer_budget {
-            let _ = obs.record_usage(out.usage, 0.0);
+            let _ = obs.record_usage(out.usage, child_cost);
+        }
+
+        self.trace.write().await.push(DelegationRecord {
+            member_id: member_id.to_string(),
+            task_brief: task_brief.to_string(),
+            output_text: out.text.clone(),
+            usage: out.usage,
+            turns: out.turns,
+        });
+
+        let child_taint = out
+            .metadata
+            .get("rago.taint")
+            .and_then(|v| serde_json::from_value::<TaintLevel>(v.clone()).ok())
+            .unwrap_or(TaintLevel::Trusted);
+        let mut tool_out = ToolOutput::ok(out.text);
+        tool_out.taint = ctx.taint.max(child_taint);
+        if let Some(dc) = out.metadata.get("rago.data_classification") {
+            tool_out
+                .metadata
+                .insert("max_data_classification".to_string(), dc.clone());
+        }
+        Ok(tool_out)
+    }
+
+    async fn resume_approval(
+        &self,
+        ctx: &RunContext,
+        args: serde_json::Value,
+        child_checkpoint_id: &str,
+        decision: &str,
+        feedback: Option<String>,
+    ) -> Result<ToolOutput, RagoError> {
+        let member_id = args
+            .get("member_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| RagoError::ToolExecution {
+                tool: self.tool_name.clone(),
+                reason: "missing string field 'member_id' on resume_approval".to_string(),
+            })?;
+        let task_brief = args
+            .get("task_brief")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+
+        let member = self
+            .members
+            .get(member_id)
+            .ok_or_else(|| RagoError::ToolExecution {
+                tool: self.tool_name.clone(),
+                reason: format!("unknown delegation target member '{member_id}'"),
+            })?;
+
+        let run_budget = self.budget_for_run(&ctx.run_id).await;
+        let child_ctx = derive_child_context_with_options(
+            ctx,
+            self.policy.allowed_capabilities.as_ref(),
+            member.capabilities(),
+            &run_budget,
+            self.policy.max_nesting_depth,
+            self.policy.context_mode,
+            1,
+        )?;
+
+        let stream = member
+            .resume_approval_stream(child_ctx, child_checkpoint_id, decision, feedback)
+            .await?;
+
+        let outcome = if let Some(tx) = &self.event_tx {
+            collect_forwarded_stream(&ctx.run_id, member_id, stream, tx).await?
+        } else {
+            let (dummy_tx, _dummy_rx) = mpsc::channel(64);
+            collect_forwarded_stream(&ctx.run_id, member_id, stream, &dummy_tx).await?
+        };
+
+        let out = match outcome {
+            ChildMemberOutcome::Completed(o) => o,
+            ChildMemberOutcome::Paused(p) => {
+                return Err(RagoError::ApprovalRequired {
+                    checkpoint_id: p.checkpoint_id,
+                });
+            }
+        };
+
+        for _ in 0..out.turns.max(1) {
+            run_budget.record_turn()?;
+            if let Some(obs) = &self.observer_budget {
+                let _ = obs.record_turn();
+            }
+        }
+        let child_cost = extract_output_cost(&out);
+        run_budget.record_usage(out.usage, child_cost)?;
+        if let Some(obs) = &self.observer_budget {
+            let _ = obs.record_usage(out.usage, child_cost);
         }
 
         self.trace.write().await.push(DelegationRecord {
@@ -588,7 +683,8 @@ impl Tool for HandoffTool {
                 for _ in 0..out.turns.max(1) {
                     self.budget.record_turn()?;
                 }
-                self.budget.record_usage(out.usage, 0.0)?;
+                self.budget
+                    .record_usage(out.usage, extract_output_cost(&out))?;
                 let child_taint = out
                     .metadata
                     .get("rago.taint")
@@ -1033,7 +1129,7 @@ async fn execute_swarm_loop(
         for _ in 0..out.turns.max(1) {
             swarm_budget.record_turn()?;
         }
-        swarm_budget.record_usage(out.usage, 0.0)?;
+        swarm_budget.record_usage(out.usage, extract_output_cost(&out))?;
         total_usage.add_assign(out.usage);
         total_turns = total_turns.saturating_add(out.turns);
 
@@ -1073,6 +1169,10 @@ async fn execute_swarm_loop(
             metadata.insert("rago.swarm.trace".to_string(), json!(local_trace));
             metadata.insert("rago.swarm.final_member".to_string(), json!(current_id));
             metadata.insert("rago.taint".to_string(), json!(effective_taint));
+            metadata.insert(
+                "rago.cost_usd".to_string(),
+                json!(swarm_budget.snapshot().cost_usd_used),
+            );
 
             let _ = tx
                 .send(Ok(RunEvent::TextDelta {
@@ -1101,6 +1201,15 @@ async fn execute_swarm_loop(
     )))
 }
 
+/// Extracts estimated USD cost reported by a child `Member` in `RunOutput.metadata` (#68).
+pub(crate) fn extract_output_cost(out: &RunOutput) -> f64 {
+    out.metadata
+        .get("rago.cost_usd")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PausedChildInfo {
     pub checkpoint_id: String,
     pub tool_name: String,
