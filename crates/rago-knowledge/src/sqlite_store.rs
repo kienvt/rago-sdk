@@ -167,18 +167,30 @@ impl SqliteHybridStore {
             "CREATE TABLE IF NOT EXISTS kb_sync_ledger (
                 doc_id TEXT PRIMARY KEY,
                 content_hash TEXT NOT NULL,
+                metadata_hash TEXT NOT NULL DEFAULT '',
+                tenant_id TEXT,
+                subject_id TEXT,
                 chunk_hashes_json TEXT NOT NULL DEFAULT '{}',
                 status TEXT NOT NULL DEFAULT 'active',
                 effective_from TEXT,
                 effective_to TEXT,
                 updated_at TEXT NOT NULL
             )",
+            "CREATE INDEX IF NOT EXISTS idx_kb_sync_subject ON kb_sync_ledger(tenant_id, subject_id)",
         ];
 
         for stmt in statements {
             sqlx::query(stmt).execute(&self.pool).await.map_err(|e| {
                 RagoError::Storage(format!("sqlite hybrid schema init failed: {e}"))
             })?;
+        }
+        // Idempotent schema upgrades for existing SQLite databases (S15, S16).
+        for alter in [
+            "ALTER TABLE kb_sync_ledger ADD COLUMN metadata_hash TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE kb_sync_ledger ADD COLUMN tenant_id TEXT",
+            "ALTER TABLE kb_sync_ledger ADD COLUMN subject_id TEXT",
+        ] {
+            let _ = sqlx::query(alter).execute(&self.pool).await;
         }
         Ok(())
     }
@@ -761,7 +773,7 @@ impl TocTreeIndex for SqliteHybridStore {
 impl SyncLedger for SqliteHybridStore {
     async fn get_sync_record(&self, doc_id: &str) -> Result<Option<DocumentSyncRecord>, RagoError> {
         let row = sqlx::query(
-            "SELECT doc_id, content_hash, chunk_hashes_json, status, effective_from, effective_to, updated_at
+            "SELECT doc_id, content_hash, metadata_hash, tenant_id, subject_id, chunk_hashes_json, status, effective_from, effective_to, updated_at
              FROM kb_sync_ledger WHERE doc_id = ?1",
         )
         .bind(doc_id)
@@ -789,6 +801,9 @@ impl SyncLedger for SqliteHybridStore {
             content_hash: row
                 .try_get("content_hash")
                 .map_err(|e| RagoError::Storage(e.to_string()))?,
+            metadata_hash: row.try_get("metadata_hash").unwrap_or_default(),
+            tenant_id: row.try_get("tenant_id").ok().flatten(),
+            subject_id: row.try_get("subject_id").ok().flatten(),
             chunk_hashes: serde_json::from_str(&hashes_str).unwrap_or_default(),
             status: serde_json::from_str(&format!("\"{status_str}\""))
                 .unwrap_or(DocumentStatus::Active),
@@ -806,10 +821,13 @@ impl SyncLedger for SqliteHybridStore {
             .to_string();
         let updated_at = record.updated_at.to_rfc3339();
         sqlx::query(
-            "INSERT INTO kb_sync_ledger (doc_id, content_hash, chunk_hashes_json, status, effective_from, effective_to, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "INSERT INTO kb_sync_ledger (doc_id, content_hash, metadata_hash, tenant_id, subject_id, chunk_hashes_json, status, effective_from, effective_to, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT(doc_id) DO UPDATE SET
                 content_hash = excluded.content_hash,
+                metadata_hash = excluded.metadata_hash,
+                tenant_id = excluded.tenant_id,
+                subject_id = excluded.subject_id,
                 chunk_hashes_json = excluded.chunk_hashes_json,
                 status = excluded.status,
                 effective_from = excluded.effective_from,
@@ -818,6 +836,9 @@ impl SyncLedger for SqliteHybridStore {
         )
         .bind(&record.doc_id)
         .bind(&record.content_hash)
+        .bind(&record.metadata_hash)
+        .bind(&record.tenant_id)
+        .bind(&record.subject_id)
         .bind(&hashes_json)
         .bind(&status_str)
         .bind(&record.effective_from)
@@ -836,6 +857,28 @@ impl SyncLedger for SqliteHybridStore {
             .await
             .map_err(|e| RagoError::Storage(format!("sqlite delete sync record failed: {e}")))?;
         Ok(())
+    }
+
+    async fn list_doc_ids_by_subject(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+    ) -> Result<Vec<String>, RagoError> {
+        let rows = sqlx::query(
+            "SELECT doc_id FROM kb_sync_ledger WHERE tenant_id = ?1 AND subject_id = ?2",
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("sqlite list sync docs failed: {e}")))?;
+        let mut ids = Vec::with_capacity(rows.len());
+        for row in rows {
+            if let Ok(doc_id) = row.try_get::<String, _>("doc_id") {
+                ids.push(doc_id);
+            }
+        }
+        Ok(ids)
     }
 }
 

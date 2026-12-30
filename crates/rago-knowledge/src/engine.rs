@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
 use rago_core::{
     DataClassification, EmbeddingModel, KnowledgeQuery, Message, MetadataFilter, Model,
-    ModelRequest, NoOpRagFilter, RagFilterHook, RagoError, RunContext, RunInput, TaintLevel, Tool,
-    ToolCapability, ToolDefinition, ToolOutput,
+    ModelRequest, RagFilterHook, RagoError, RunContext, RunInput, TaintLevel, Tool, ToolCapability,
+    ToolDefinition, ToolOutput,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,7 @@ use crate::store::{
 };
 use crate::sync::{
     DocumentStatus, DocumentSyncRecord, InMemoryTocSyncStore, SyncDiff, SyncLedger, TocTreeIndex,
+    compute_metadata_hash,
 };
 use crate::toc::DocumentOutline;
 
@@ -129,6 +131,60 @@ impl QueryTransformer for MultiQueryTransformer {
     }
 }
 
+/// Default tenant & namespace enforcing `RagFilterHook` (S14):
+/// ALWAYS enforces `tenant_id == ctx.tenant_id` (and `namespace == query.namespace` when provided)
+/// so multi-tenant knowledge bases fail closed by default.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DefaultTenantRagFilter;
+
+#[async_trait]
+impl RagFilterHook for DefaultTenantRagFilter {
+    async fn build_filter(
+        &self,
+        ctx: &RunContext,
+        query: &KnowledgeQuery,
+    ) -> Result<MetadataFilter, RagoError> {
+        let tenant = ctx
+            .principal
+            .as_ref()
+            .map(|p| p.tenant_id.as_str())
+            .filter(|t| !t.is_empty())
+            .unwrap_or(ctx.tenant_id.as_str());
+        let tenant_filter = MetadataFilter::Equals {
+            field: "tenant_id".to_string(),
+            value: if tenant.is_empty() {
+                "default".to_string()
+            } else {
+                tenant.to_string()
+            },
+        };
+        if let Some(ref ns) = query.namespace
+            && !ns.trim().is_empty()
+        {
+            Ok(MetadataFilter::And(vec![
+                tenant_filter,
+                MetadataFilter::Equals {
+                    field: "namespace".to_string(),
+                    value: ns.trim().to_string(),
+                },
+            ]))
+        } else {
+            Ok(tenant_filter)
+        }
+    }
+}
+
+/// Report returned by `KnowledgeEngine::delete_document` (#43).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeleteDocumentReport {
+    pub doc_id: String,
+    pub lexical_deleted: u64,
+    pub vectors_deleted: u64,
+    pub graph_deleted: u64,
+    pub outline_deleted: bool,
+    pub sync_record_deleted: bool,
+}
+
 /// Detailed telemetry returned by `KnowledgeEngine::ingest_document`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestReport {
@@ -174,6 +230,9 @@ pub struct KnowledgeEngine {
     default_mode: RetrievalMode,
     expand_parents: bool,
     recall_multiplier: usize,
+    embed_batch_size: usize,
+    embed_max_retries: u32,
+    fallback_to_lexical_on_embed_error: bool,
 }
 
 /// Fluent builder for `KnowledgeEngine`.
@@ -194,6 +253,9 @@ pub struct KnowledgeEngineBuilder {
     default_mode: RetrievalMode,
     expand_parents: bool,
     recall_multiplier: usize,
+    embed_batch_size: usize,
+    embed_max_retries: u32,
+    fallback_to_lexical_on_embed_error: bool,
 }
 
 impl Default for KnowledgeEngineBuilder {
@@ -209,13 +271,19 @@ impl Default for KnowledgeEngineBuilder {
             sync_ledger: toc_sync,
             graph_store: Arc::new(InMemoryGraphStore::new()),
             graph_extractor: Arc::new(CompositeGraphExtractor::zero_model_defaults()),
-            filter_hook: Arc::new(NoOpRagFilter),
+            // S14: Enforce tenant & namespace pre-filtering by default instead of NoOpRagFilter!
+            filter_hook: Arc::new(DefaultTenantRagFilter),
             query_transformer: Arc::new(IdentityQueryTransformer),
             fuser: Arc::new(ReciprocalRankFusion::default()),
             reranker: Arc::new(NoOpReranker),
-            default_mode: RetrievalMode::HybridGraph,
+            // #44: Default to Hybrid (lexical + vector) instead of scanning graph on every query;
+            // callers opt into `RetrievalMode::HybridGraph` when graph expansion is desired.
+            default_mode: RetrievalMode::Hybrid,
             expand_parents: true,
             recall_multiplier: 3,
+            embed_batch_size: 64,
+            embed_max_retries: 2,
+            fallback_to_lexical_on_embed_error: true,
         }
     }
 }
@@ -306,6 +374,19 @@ impl KnowledgeEngineBuilder {
         self
     }
 
+    /// Configures embedding batch size and retry count for large documents (#46).
+    pub fn with_embed_batching(mut self, batch_size: usize, max_retries: u32) -> Self {
+        self.embed_batch_size = batch_size.max(1);
+        self.embed_max_retries = max_retries;
+        self
+    }
+
+    /// Controls whether hybrid search degrades gracefully to lexical/graph when embedding fails (#46).
+    pub fn with_fallback_to_lexical_on_embed_error(mut self, enabled: bool) -> Self {
+        self.fallback_to_lexical_on_embed_error = enabled;
+        self
+    }
+
     pub fn build(self) -> KnowledgeEngine {
         KnowledgeEngine {
             loaders: self.loaders,
@@ -324,6 +405,9 @@ impl KnowledgeEngineBuilder {
             default_mode: self.default_mode,
             expand_parents: self.expand_parents,
             recall_multiplier: self.recall_multiplier,
+            embed_batch_size: self.embed_batch_size,
+            embed_max_retries: self.embed_max_retries,
+            fallback_to_lexical_on_embed_error: self.fallback_to_lexical_on_embed_error,
         }
     }
 }
@@ -404,8 +488,18 @@ impl KnowledgeEngine {
     /// - Re-embeds ONLY added/modified non-parent chunks when parts of the document change.
     /// - Updates `LexicalIndex`, `VectorStore` (if configured), `TocTreeIndex`, `KnowledgeGraphStore`, and `SyncLedger`.
     pub async fn ingest_document(&self, doc: &Document) -> Result<IngestReport, RagoError> {
+        // S14: Stamp default tenant_id when caller omitted it so DefaultTenantRagFilter works
+        // seamlessly for single-tenant callers while still strictly isolating explicit tenants!
+        let mut normalized_doc = doc.clone();
+        normalized_doc
+            .metadata
+            .entry("tenant_id".to_string())
+            .or_insert_with(|| json!("default"));
+        let doc = &normalized_doc;
+
         let output = self.chunker.chunk_document_async(doc).await?;
         let doc_hash = doc.content_hash();
+        let metadata_hash = compute_metadata_hash(&doc.metadata);
 
         let mut chunk_hashes = BTreeMap::new();
         for c in &output.chunks {
@@ -413,7 +507,13 @@ impl KnowledgeEngine {
         }
 
         let existing = self.sync_ledger.get_sync_record(&doc.id).await?;
-        let diff = SyncDiff::compute(existing.as_ref(), &doc_hash, &chunk_hashes);
+        // S15: Compare BOTH content hash AND metadata/ACL hash so permission changes re-sync!
+        let diff = SyncDiff::compute_with_metadata(
+            existing.as_ref(),
+            &doc_hash,
+            &metadata_hash,
+            &chunk_hashes,
+        );
 
         if diff.doc_unchanged {
             return Ok(IngestReport {
@@ -456,7 +556,7 @@ impl KnowledgeEngine {
             self.lexical.upsert_chunks(changed_chunks.clone()).await?;
         }
 
-        // Embed ONLY changed, non-parent searchable chunks if both embedder and vector_store are configured.
+        // #46: Batch embedding calls with bounded retry so large documents never blow provider limits!
         let mut chunks_embedded = 0usize;
         if let (Some(embedder), Some(vs)) = (&self.embedder, &self.vector_store) {
             let to_embed: Vec<_> = changed_chunks
@@ -464,16 +564,18 @@ impl KnowledgeEngine {
                 .filter(|c| !c.is_parent)
                 .cloned()
                 .collect();
-            if !to_embed.is_empty() {
-                let texts: Vec<String> = to_embed.iter().map(|c| c.text.clone()).collect();
-                let embeddings = embedder.embed(&texts).await?;
-                if embeddings.len() != to_embed.len() {
+            for batch in to_embed.chunks(self.embed_batch_size.max(1)) {
+                let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
+                let embeddings =
+                    embed_with_retry(embedder.as_ref(), &texts, self.embed_max_retries).await?;
+                if embeddings.len() != batch.len() {
                     return Err(RagoError::Internal(
                         "embedding count mismatch during KnowledgeEngine ingestion".to_string(),
                     ));
                 }
-                let records: Vec<VectorRecord> = to_embed
-                    .into_iter()
+                let records: Vec<VectorRecord> = batch
+                    .iter()
+                    .cloned()
                     .zip(embeddings)
                     .map(|(chunk, embedding)| VectorRecord {
                         id: chunk.chunk_id,
@@ -483,7 +585,7 @@ impl KnowledgeEngine {
                         metadata: chunk.metadata,
                     })
                     .collect();
-                chunks_embedded = records.len();
+                chunks_embedded += records.len();
                 vs.upsert(records).await?;
             }
         }
@@ -516,10 +618,24 @@ impl KnowledgeEngine {
         let graph_edges = subgraph.edges.len();
         self.graph_store.upsert_subgraph(subgraph).await?;
 
+        let tenant_id = doc
+            .metadata
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+        let subject_id = doc
+            .metadata
+            .get("subject_id")
+            .and_then(|v| v.as_str())
+            .map(String::from);
+
         self.sync_ledger
             .upsert_sync_record(DocumentSyncRecord {
                 doc_id: doc.id.clone(),
                 content_hash: doc_hash,
+                metadata_hash,
+                tenant_id,
+                subject_id,
                 chunk_hashes,
                 status,
                 effective_from: doc
@@ -597,14 +713,28 @@ impl KnowledgeEngine {
         }
 
         if run_vector && let (Some(embedder), Some(vs)) = (&self.embedder, &self.vector_store) {
-            let embeddings = embedder.embed(&queries).await?;
-            let mut vec_hits = Vec::new();
-            for emb in embeddings {
-                let hits = vs.search(&emb, candidate_k, &filter).await?;
-                vec_hits.extend(hits);
+            match embed_with_retry(embedder.as_ref(), &queries, self.embed_max_retries).await {
+                Ok(embeddings) => {
+                    let mut vec_hits = Vec::new();
+                    for emb in embeddings {
+                        let hits = vs.search(&emb, candidate_k, &filter).await?;
+                        vec_hits.extend(hits);
+                    }
+                    dedup_keep_best(&mut vec_hits);
+                    branch_lists.push(("vector", vec_hits));
+                }
+                Err(err) => {
+                    // #46: Degrade gracefully to lexical/graph when embedding service is down!
+                    if self.fallback_to_lexical_on_embed_error && run_lexical {
+                        tracing::warn!(
+                            error = %err,
+                            "embedding failed during hybrid search; degrading gracefully to lexical/graph recall"
+                        );
+                    } else {
+                        return Err(err);
+                    }
+                }
             }
-            dedup_keep_best(&mut vec_hits);
-            branch_lists.push(("vector", vec_hits));
         }
 
         if run_graph {
@@ -646,24 +776,35 @@ impl KnowledgeEngine {
         // Stage 4: Reranking
         let mut hits = self.reranker.rerank(&query.text, fused, top_k).await?;
 
-        // Stage 5: Parent Expansion (with defense-in-depth ACL check) + Grounded Citations + HWM
+        // Stage 5: Parent Expansion (with defense-in-depth ACL check & #47 deduplication!)
+        // + Grounded Citations + HWM
         if self.expand_parents {
-            for hit in &mut hits {
+            let mut seen_parents: HashSet<String> = HashSet::new();
+            let mut deduped_hits: Vec<SearchHit> = Vec::with_capacity(hits.len());
+            for mut hit in hits {
                 if let Some(parent_id) = hit
                     .metadata
                     .get("parent_id")
                     .and_then(|v| v.as_str())
                     .map(String::from)
-                    && let Some(parent) = self.lexical.get_chunk_by_id(&parent_id).await?
-                    && matches_metadata_filter(&parent.metadata, &filter)
                 {
-                    hit.metadata
-                        .insert("matched_child_text".to_string(), json!(hit.text));
-                    hit.metadata
-                        .insert("expanded_parent_id".to_string(), json!(parent.chunk_id));
-                    hit.text = parent.text;
+                    if !seen_parents.insert(parent_id.clone()) {
+                        // #47: Parent passage already included by a higher-ranked sibling hit!
+                        continue;
+                    }
+                    if let Some(parent) = self.lexical.get_chunk_by_id(&parent_id).await?
+                        && matches_metadata_filter(&parent.metadata, &filter)
+                    {
+                        hit.metadata
+                            .insert("matched_child_text".to_string(), json!(hit.text));
+                        hit.metadata
+                            .insert("expanded_parent_id".to_string(), json!(parent.chunk_id));
+                        hit.text = parent.text;
+                    }
                 }
+                deduped_hits.push(hit);
             }
+            hits = deduped_hits;
         }
 
         let (max_classification, citations) = extract_compliance_metadata(&hits);
@@ -880,8 +1021,38 @@ impl KnowledgeEngine {
         Ok(input)
     }
 
-    /// Complete Right-to-Erasure across Lexical, Vector, and Knowledge Graph stores.
+    /// Permanently deletes a single document across ALL 5 stores: Lexical, Vector, Graph,
+    /// TOC Outline (including stored full text), and SyncLedger (#43).
+    pub async fn delete_document(&self, doc_id: &str) -> Result<DeleteDocumentReport, RagoError> {
+        let lexical_deleted = self.lexical.delete_by_doc(doc_id).await?;
+        let vectors_deleted = if let Some(ref vs) = self.vector_store {
+            vs.delete_by_doc(doc_id).await?
+        } else {
+            0
+        };
+        let graph_deleted = self.graph_store.delete_by_doc(doc_id).await?;
+        let had_outline = self.toc_index.get_outline(doc_id).await?.is_some();
+        self.toc_index.delete_outline(doc_id).await?;
+        let had_sync = self.sync_ledger.get_sync_record(doc_id).await?.is_some();
+        self.sync_ledger.delete_sync_record(doc_id).await?;
+        Ok(DeleteDocumentReport {
+            doc_id: doc_id.to_string(),
+            lexical_deleted,
+            vectors_deleted,
+            graph_deleted,
+            outline_deleted: had_outline,
+            sync_record_deleted: had_sync,
+        })
+    }
+
+    /// Complete Right-to-Erasure across ALL 5 stores: Lexical, Vector, Knowledge Graph,
+    /// TOC Outlines (which store full document text!), and SyncLedger (S16).
     pub async fn erase_subject(&self, tenant_id: &str, subject_id: &str) -> Result<u64, RagoError> {
+        let subject_docs = self
+            .sync_ledger
+            .list_doc_ids_by_subject(tenant_id, subject_id)
+            .await?;
+
         let mut total = self
             .lexical
             .delete_by_subject(tenant_id, subject_id)
@@ -893,7 +1064,36 @@ impl KnowledgeEngine {
             .graph_store
             .delete_by_subject(tenant_id, subject_id)
             .await?;
+
+        // S16: Purge matching TOC outlines (full content!) and sync ledger records so zero PII
+        // remains and future re-ingestion of the same doc_id is never skipped.
+        for doc_id in subject_docs {
+            self.toc_index.delete_outline(&doc_id).await?;
+            self.sync_ledger.delete_sync_record(&doc_id).await?;
+            total += 1;
+        }
         Ok(total)
+    }
+}
+
+async fn embed_with_retry(
+    embedder: &dyn EmbeddingModel,
+    texts: &[String],
+    max_retries: u32,
+) -> Result<Vec<Vec<f32>>, RagoError> {
+    let mut attempt = 0u32;
+    loop {
+        match embedder.embed(texts).await {
+            Ok(vecs) => return Ok(vecs),
+            Err(err) => {
+                if attempt >= max_retries {
+                    return Err(err);
+                }
+                attempt += 1;
+                let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(5));
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+        }
     }
 }
 

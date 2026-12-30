@@ -443,9 +443,10 @@ async fn neo4j_graph_store_enforces_per_hop_cypher_acl_stub_resolution_and_engin
         .await
         .unwrap();
 
-    // Plug Neo4jGraphStore directly into KnowledgeEngine and run StructuralImpactQuery!
+    // Plug Neo4jGraphStore directly into KnowledgeEngine (explicit NoOpRagFilter for wiremock Cypher matcher).
     let engine = KnowledgeEngine::builder()
         .with_graph_store(neo4j.clone())
+        .with_filter_hook(Arc::new(rago_core::NoOpRagFilter))
         .build();
     let impact = engine
         .query_graph(

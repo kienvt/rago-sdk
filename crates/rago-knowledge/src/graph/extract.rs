@@ -215,7 +215,7 @@ impl GraphExtractor for CrossDocCitationExtractor {
                     }
 
                     let window = extract_context_window(text, m.start(), m.end(), 140);
-                    let relation = classify_citation_relation(&window);
+                    let (relation, is_passive) = classify_citation_relation_with_direction(&window);
 
                     // Check if a specific Điều (Article) is mentioned right before the document code.
                     let before_win = extract_before_window(text, m.start(), 80);
@@ -225,7 +225,7 @@ impl GraphExtractor for CrossDocCitationExtractor {
                         .and_then(|c| c.get(1))
                         .map(|n| format!("dieu-{}", n.as_str().to_lowercase()));
 
-                    // Emit link to target document stub.
+                    // Emit link to target document stub (reversing edge direction for passive voice #49).
                     let doc_canon = format!("doc:{target_code_low}");
                     let doc_stub_id = format!("stub::{doc_canon}");
                     sub.nodes.push(GraphNode {
@@ -237,15 +237,20 @@ impl GraphExtractor for CrossDocCitationExtractor {
                         summary: Some(format!("Referenced document {target_code}")),
                         metadata: doc.metadata.clone(),
                     });
+                    let (from_doc, to_doc) = if is_passive {
+                        (doc_stub_id.clone(), src_node_id.clone())
+                    } else {
+                        (src_node_id.clone(), doc_stub_id.clone())
+                    };
                     sub.edges.push(GraphEdge {
                         edge_id: format!(
                             "edge::cite::{}::{}::{}",
-                            src_node_id,
+                            from_doc,
                             relation.as_str(),
-                            doc_stub_id
+                            to_doc
                         ),
-                        from_id: src_node_id.clone(),
-                        to_id: doc_stub_id,
+                        from_id: from_doc,
+                        to_id: to_doc,
                         relation,
                         weight: 1.0,
                         doc_id: Some(doc.id.clone()),
@@ -269,15 +274,20 @@ impl GraphExtractor for CrossDocCitationExtractor {
                             )),
                             metadata: doc.metadata.clone(),
                         });
+                        let (from_sec, to_sec) = if is_passive {
+                            (sec_stub_id.clone(), src_node_id.clone())
+                        } else {
+                            (src_node_id.clone(), sec_stub_id.clone())
+                        };
                         sub.edges.push(GraphEdge {
                             edge_id: format!(
                                 "edge::cite_sec::{}::{}::{}",
-                                src_node_id,
+                                from_sec,
                                 relation.as_str(),
-                                sec_stub_id
+                                to_sec
                             ),
-                            from_id: src_node_id.clone(),
-                            to_id: sec_stub_id,
+                            from_id: from_sec,
+                            to_id: to_sec,
                             relation,
                             weight: 1.2,
                             doc_id: Some(doc.id.clone()),
@@ -380,29 +390,66 @@ impl GraphExtractor for CrossDocCitationExtractor {
     }
 }
 
-fn classify_citation_relation(context: &str) -> GraphRelation {
+/// Classifies legal citation relations and detects passive-voice constructions
+/// (e.g. `"được sửa đổi bởi"`, `"bị thay thế bởi"`, `"amended by"`) so the edge direction
+/// reverses (`cited_doc -> current_doc`) instead of inverting legal provenance (#49).
+fn classify_citation_relation_with_direction(context: &str) -> (GraphRelation, bool) {
     let lower = context.to_lowercase();
-    if lower.contains("sửa đổi")
+    let is_passive = [
+        "được sửa đổi",
+        "bị sửa đổi",
+        "được bổ sung",
+        "bị bổ sung",
+        "được thay thế",
+        "bị thay thế",
+        "được bãi bỏ",
+        "bị bãi bỏ",
+        "được hủy bỏ",
+        "bị hủy bỏ",
+        "sửa đổi bởi",
+        "bổ sung bởi",
+        "thay thế bởi",
+        "bãi bỏ bởi",
+        "hủy bỏ bởi",
+        "amended by",
+        "modified by",
+        "replaced by",
+        "superseded by",
+        "repealed by",
+        "implemented by",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+
+    let rel = if lower.contains("sửa đổi")
         || lower.contains("bổ sung")
         || lower.contains("amends")
+        || lower.contains("amended")
         || lower.contains("modifies")
+        || lower.contains("modified")
     {
         GraphRelation::Amends
     } else if lower.contains("thay thế")
         || lower.contains("bãi bỏ")
+        || lower.contains("hủy bỏ")
         || lower.contains("replaces")
+        || lower.contains("replaced")
         || lower.contains("supersedes")
+        || lower.contains("superseded")
+        || lower.contains("repealed")
     {
         GraphRelation::Replaces
     } else if lower.contains("hướng dẫn")
         || lower.contains("quy định chi tiết")
         || lower.contains("thi hành")
         || lower.contains("implements")
+        || lower.contains("implemented")
     {
         GraphRelation::Implements
     } else {
         GraphRelation::References
-    }
+    };
+    (rel, is_passive && rel != GraphRelation::References)
 }
 
 fn extract_context_window(text: &str, start: usize, end: usize, radius_chars: usize) -> String {
@@ -491,7 +538,20 @@ impl GraphExtractor for RulePatternEntityExtractor {
                         continue;
                     }
                     let slug = slugify_ref(label);
-                    let ent_id = format!("ent::{}::{}", slugify_ref(&rule.entity_type), slug);
+                    let tenant_slug = doc
+                        .metadata
+                        .get("tenant_id")
+                        .and_then(|v| v.as_str())
+                        .map(slugify_ref)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "default".to_string());
+                    // #45: Scope entity node IDs per tenant so tenants never overwrite each other's entities.
+                    let ent_id = format!(
+                        "ent::{}::{}::{}",
+                        tenant_slug,
+                        slugify_ref(&rule.entity_type),
+                        slug
+                    );
                     let mut ent_meta = doc.metadata.clone();
                     ent_meta.insert(
                         "entity_type".to_string(),

@@ -64,10 +64,16 @@ fn compile_node(
         }
         MetadataFilter::In { field, values } => {
             validate_field_name(field)?;
+            if values.is_empty() {
+                return Ok("FALSE".to_string());
+            }
             let idx = *next_idx;
             *next_idx += 1;
             bindings.push(PgBindValue::TextArray(values.clone()));
-            Ok(format!("(metadata->>'{field}' = ANY(${idx}))"))
+            // #48: Support BOTH scalar JSONB fields AND JSONB arrays uniformly across backends!
+            Ok(format!(
+                "((metadata->>'{field}' = ANY(${idx})) OR (jsonb_typeof(metadata->'{field}') = 'array' AND metadata->'{field}' ?| ${idx}))"
+            ))
         }
         MetadataFilter::LteInt { field, value } => {
             validate_field_name(field)?;
@@ -132,6 +138,26 @@ impl PgVectorStore {
             .execute(&self.pool)
             .await
             .map_err(|e| RagoError::Storage(format!("pgvector schema creation failed: {e}")))?;
+
+        // #44: Create HNSW cosine vector index, doc_id index, and JSONB GIN index for scale.
+        let hnsw_sql = format!(
+            "CREATE INDEX IF NOT EXISTS {t}_embedding_hnsw_idx ON {t} USING hnsw (embedding vector_cosine_ops)",
+            t = self.table_name
+        );
+        let doc_idx_sql = format!(
+            "CREATE INDEX IF NOT EXISTS {t}_doc_id_idx ON {t} (doc_id)",
+            t = self.table_name
+        );
+        let meta_gin_sql = format!(
+            "CREATE INDEX IF NOT EXISTS {t}_metadata_gin_idx ON {t} USING gin (metadata jsonb_path_ops)",
+            t = self.table_name
+        );
+        for idx_sql in [hnsw_sql, doc_idx_sql, meta_gin_sql] {
+            sqlx::query(AssertSqlSafe(idx_sql))
+                .execute(&self.pool)
+                .await
+                .map_err(|e| RagoError::Storage(format!("pgvector index creation failed: {e}")))?;
+        }
         Ok(())
     }
 }
@@ -243,6 +269,29 @@ impl VectorStore for PgVectorStore {
             .map_err(|e| RagoError::Storage(format!("pgvector erasure failed: {e}")))?;
         Ok(res.rows_affected())
     }
+
+    async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
+        let sql = format!("DELETE FROM {} WHERE doc_id = $1", self.table_name);
+        let res = sqlx::query(AssertSqlSafe(sql))
+            .bind(doc_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("pgvector delete_by_doc failed: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
+    async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let sql = format!("DELETE FROM {} WHERE id = ANY($1)", self.table_name);
+        let res = sqlx::query(AssertSqlSafe(sql))
+            .bind(ids)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("pgvector delete_by_ids failed: {e}")))?;
+        Ok(res.rows_affected())
+    }
 }
 
 #[cfg(test)]
@@ -269,7 +318,7 @@ mod tests {
         let compiled = compile_pg_filter(&filter, 3).unwrap();
         assert_eq!(
             compiled.sql_clause,
-            "((metadata->>'tenant_id' = $3) AND (metadata->>'department' = ANY($4)) AND ((metadata->>'clearance_level')::BIGINT <= $5))"
+            "((metadata->>'tenant_id' = $3) AND ((metadata->>'department' = ANY($4)) OR (jsonb_typeof(metadata->'department') = 'array' AND metadata->'department' ?| $4)) AND ((metadata->>'clearance_level')::BIGINT <= $5))"
         );
         assert_eq!(compiled.bindings.len(), 3);
 

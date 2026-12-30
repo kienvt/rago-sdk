@@ -29,10 +29,10 @@ pub use chunker::{
 };
 pub use embedder::LocalHashEmbedder;
 pub use engine::{
-    GetDocumentSectionTool, GetDocumentTocTool, IdentityQueryTransformer, IngestReport,
-    KnowledgeEngine, KnowledgeEngineBuilder, KnowledgeEngineSearchTool, KnowledgePreset,
-    MultiQueryTransformer, QueryKnowledgeGraphTool, QueryTransformer, RetrievalMode,
-    RetrievalResult, knowledge_tools,
+    DefaultTenantRagFilter, DeleteDocumentReport, GetDocumentSectionTool, GetDocumentTocTool,
+    IdentityQueryTransformer, IngestReport, KnowledgeEngine, KnowledgeEngineBuilder,
+    KnowledgeEngineSearchTool, KnowledgePreset, MultiQueryTransformer, QueryKnowledgeGraphTool,
+    QueryTransformer, RetrievalMode, RetrievalResult, knowledge_tools,
 };
 #[cfg(feature = "pgvector")]
 pub use graph::PostgresGraphStore;

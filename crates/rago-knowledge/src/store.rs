@@ -41,15 +41,11 @@ pub trait VectorStore: Send + Sync {
     /// Right-to-Erasure support: permanently deletes all vectors belonging to `(tenant_id, subject_id)`.
     async fn delete_by_subject(&self, tenant_id: &str, subject_id: &str) -> Result<u64, RagoError>;
 
-    /// Optional document-level deletion for incremental sync updates.
-    async fn delete_by_doc(&self, _doc_id: &str) -> Result<u64, RagoError> {
-        Ok(0)
-    }
+    /// Mandatory document-level deletion for incremental sync updates and `delete_document` (#42).
+    async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError>;
 
-    /// Optional chunk-ID batch deletion for delta sync updates.
-    async fn delete_by_ids(&self, _ids: &[String]) -> Result<u64, RagoError> {
-        Ok(0)
-    }
+    /// Mandatory chunk-ID batch deletion for delta sync updates (#42).
+    async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError>;
 }
 
 /// Evaluates `MetadataFilter` against a record's metadata map (used for pre-filtering in `InMemoryVectorStore`).

@@ -23,6 +23,15 @@ pub enum DocumentStatus {
 pub struct DocumentSyncRecord {
     pub doc_id: String,
     pub content_hash: String,
+    /// Hash of canonicalized document metadata/ACL so permission changes trigger re-sync (S15).
+    #[serde(default)]
+    pub metadata_hash: String,
+    /// Owning tenant ID tracked for full Right-to-Erasure across TOC & SyncLedger (S16).
+    #[serde(default)]
+    pub tenant_id: Option<String>,
+    /// Owning subject ID tracked for full Right-to-Erasure across TOC & SyncLedger (S16).
+    #[serde(default)]
+    pub subject_id: Option<String>,
     /// Map of `chunk_id -> blake3(chunk.text)` enabling fine-grained delta re-embedding.
     #[serde(default)]
     pub chunk_hashes: BTreeMap<String, String>,
@@ -35,10 +44,18 @@ pub struct DocumentSyncRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Computes a deterministic `blake3` hash over canonicalized document metadata/ACL (S15).
+pub fn compute_metadata_hash(metadata: &BTreeMap<String, serde_json::Value>) -> String {
+    let serialized = serde_json::to_string(metadata).unwrap_or_default();
+    blake3::hash(serialized.as_bytes()).to_hex().to_string()
+}
+
 /// Result of comparing incoming document chunks against the `SyncLedger`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncDiff {
     pub doc_unchanged: bool,
+    #[serde(default)]
+    pub metadata_changed: bool,
     pub added: Vec<String>,
     pub modified: Vec<String>,
     pub unchanged: Vec<String>,
@@ -51,9 +68,19 @@ impl SyncDiff {
         new_doc_hash: &str,
         new_chunk_hashes: &BTreeMap<String, String>,
     ) -> Self {
+        Self::compute_with_metadata(existing, new_doc_hash, "", new_chunk_hashes)
+    }
+
+    pub fn compute_with_metadata(
+        existing: Option<&DocumentSyncRecord>,
+        new_doc_hash: &str,
+        new_metadata_hash: &str,
+        new_chunk_hashes: &BTreeMap<String, String>,
+    ) -> Self {
         let Some(prev) = existing else {
             return Self {
                 doc_unchanged: false,
+                metadata_changed: true,
                 added: new_chunk_hashes.keys().cloned().collect(),
                 modified: Vec::new(),
                 unchanged: Vec::new(),
@@ -61,9 +88,15 @@ impl SyncDiff {
             };
         };
 
-        if prev.content_hash == new_doc_hash && prev.chunk_hashes == *new_chunk_hashes {
+        let meta_changed = !new_metadata_hash.is_empty() && prev.metadata_hash != new_metadata_hash;
+
+        if !meta_changed
+            && prev.content_hash == new_doc_hash
+            && prev.chunk_hashes == *new_chunk_hashes
+        {
             return Self {
                 doc_unchanged: true,
+                metadata_changed: false,
                 added: Vec::new(),
                 modified: Vec::new(),
                 unchanged: new_chunk_hashes.keys().cloned().collect(),
@@ -80,7 +113,7 @@ impl SyncDiff {
             seen.insert(cid.as_str());
             match prev.chunk_hashes.get(cid) {
                 None => added.push(cid.clone()),
-                Some(old_hash) if old_hash == hash => unchanged.push(cid.clone()),
+                Some(old_hash) if old_hash == hash && !meta_changed => unchanged.push(cid.clone()),
                 Some(_) => modified.push(cid.clone()),
             }
         }
@@ -94,6 +127,7 @@ impl SyncDiff {
 
         Self {
             doc_unchanged: false,
+            metadata_changed: meta_changed,
             added,
             modified,
             unchanged,
@@ -158,6 +192,15 @@ pub trait SyncLedger: Send + Sync {
     async fn get_sync_record(&self, doc_id: &str) -> Result<Option<DocumentSyncRecord>, RagoError>;
     async fn upsert_sync_record(&self, record: DocumentSyncRecord) -> Result<(), RagoError>;
     async fn delete_sync_record(&self, doc_id: &str) -> Result<(), RagoError>;
+
+    /// Lists all `doc_id`s owned by `(tenant_id, subject_id)` for complete Right-to-Erasure (S16).
+    async fn list_doc_ids_by_subject(
+        &self,
+        _tenant_id: &str,
+        _subject_id: &str,
+    ) -> Result<Vec<String>, RagoError> {
+        Ok(Vec::new())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -295,5 +338,24 @@ impl SyncLedger for InMemoryTocSyncStore {
             .map_err(|_| RagoError::Storage("sync ledger lock poisoned".to_string()))?;
         guard.remove(doc_id);
         Ok(())
+    }
+
+    async fn list_doc_ids_by_subject(
+        &self,
+        tenant_id: &str,
+        subject_id: &str,
+    ) -> Result<Vec<String>, RagoError> {
+        let guard = self
+            .ledger
+            .read()
+            .map_err(|_| RagoError::Storage("sync ledger lock poisoned".to_string()))?;
+        Ok(guard
+            .values()
+            .filter(|rec| {
+                rec.tenant_id.as_deref() == Some(tenant_id)
+                    && rec.subject_id.as_deref() == Some(subject_id)
+            })
+            .map(|rec| rec.doc_id.clone())
+            .collect())
     }
 }

@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use async_trait::async_trait;
 use qdrant_client::Qdrant;
 use qdrant_client::qdrant::{
-    Condition, DeletePointsBuilder, Filter, PointStruct, Range, SearchPointsBuilder,
-    UpsertPointsBuilder,
+    Condition, DeletePointsBuilder, Filter, PointId, PointStruct, PointsIdsList, Range,
+    SearchPointsBuilder, UpsertPointsBuilder,
 };
 use rago_core::{MetadataFilter, RagoError};
 use serde_json::Value;
@@ -21,10 +21,19 @@ pub fn compile_qdrant_filter(filter: &MetadataFilter) -> Option<Filter> {
             field.clone(),
             value.clone(),
         )])),
-        MetadataFilter::In { field, values } => Some(Filter::must([Condition::matches(
-            field.clone(),
-            values.clone(),
-        )])),
+        MetadataFilter::In { field, values } => {
+            if values.is_empty() {
+                // Fail-closed: empty IN matches nothing.
+                return Some(Filter::must([Condition::matches(
+                    "_rago_impossible_acl".to_string(),
+                    "__never_match__".to_string(),
+                )]));
+            }
+            Some(Filter::must([Condition::matches(
+                field.clone(),
+                values.clone(),
+            )]))
+        }
         MetadataFilter::LteInt { field, value } => Some(Filter::must([Condition::range(
             field.clone(),
             Range {
@@ -44,6 +53,14 @@ pub fn compile_qdrant_filter(filter: &MetadataFilter) -> Option<Filter> {
             }
         }
         MetadataFilter::Or(children) => {
+            if children.is_empty() {
+                // S14: Fail-closed! An empty `Or([])` (e.g. principal with no groups) MUST match
+                // ZERO documents — NEVER degrade to `None` (unfiltered).
+                return Some(Filter::must([Condition::matches(
+                    "_rago_impossible_acl".to_string(),
+                    "__never_match__".to_string(),
+                )]));
+            }
             let conds: Vec<Condition> = children
                 .iter()
                 .filter_map(|c| compile_qdrant_filter(c).map(Condition::from))
@@ -200,6 +217,42 @@ impl VectorStore for QdrantStore {
             .await
             .map_err(|e| RagoError::Storage(format!("Qdrant gRPC erasure failed: {e}")))?;
         Ok(1)
+    }
+
+    async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
+        let filter = Filter::must([Condition::matches(
+            "_rago_doc_id".to_string(),
+            doc_id.to_string(),
+        )]);
+        self.client
+            .delete_points(
+                DeletePointsBuilder::new(&self.collection)
+                    .points(filter)
+                    .wait(true),
+            )
+            .await
+            .map_err(|e| RagoError::Storage(format!("Qdrant delete_by_doc failed: {e}")))?;
+        Ok(1)
+    }
+
+    async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let point_ids: Vec<PointId> = ids
+            .iter()
+            .map(|id| PointId::from(deterministic_point_uuid(id)))
+            .collect();
+        let count = point_ids.len() as u64;
+        self.client
+            .delete_points(
+                DeletePointsBuilder::new(&self.collection)
+                    .points(PointsIdsList { ids: point_ids })
+                    .wait(true),
+            )
+            .await
+            .map_err(|e| RagoError::Storage(format!("Qdrant delete_by_ids failed: {e}")))?;
+        Ok(count)
     }
 }
 
