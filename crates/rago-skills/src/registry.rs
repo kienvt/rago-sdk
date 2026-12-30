@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use rago_core::RagoError;
+use rago_core::{RagoError, SkillCatalog};
 use rago_harness::WorkspaceJail;
 use rago_security::AuditSink;
 
@@ -164,7 +164,48 @@ impl SkillRegistry {
         lines.join("\n")
     }
 
+    /// Returns a cloned `SkillRegistry` containing ONLY the skills declared in `names` (#67).
+    /// Fails closed with `RagoError::InvalidSpec` if any requested skill does not exist.
+    pub fn filtered_for(&self, names: &[String]) -> Result<Self, RagoError> {
+        let mut filtered = Self::new(self.audit_sink.clone());
+        for requested in names {
+            let reg = self.get(requested).ok_or_else(|| {
+                RagoError::InvalidSpec(format!(
+                    "unknown skill '{requested}' declared in AgentSpec.skills"
+                ))
+            })?;
+            if reg.namespace == SkillNamespace::Core {
+                filtered
+                    .core_short_names
+                    .insert(reg.skill.frontmatter.name.clone());
+            }
+            filtered
+                .skills
+                .insert(reg.qualified_name.clone(), reg.clone());
+        }
+        Ok(filtered)
+    }
+
     pub fn into_shared(self) -> Arc<Self> {
         Arc::new(self)
+    }
+}
+
+impl SkillCatalog for SkillRegistry {
+    fn has_skill(&self, name: &str) -> bool {
+        self.get(name).is_some()
+    }
+
+    fn prompt_summary_for(&self, allowed_names: &[String]) -> Option<String> {
+        if allowed_names.is_empty() {
+            return None;
+        }
+        let filtered = self.filtered_for(allowed_names).ok()?;
+        let prompt = filtered.progressive_disclosure_prompt();
+        if prompt.is_empty() {
+            None
+        } else {
+            Some(prompt)
+        }
     }
 }

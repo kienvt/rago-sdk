@@ -7,8 +7,8 @@ use chrono::Utc;
 use futures::stream::StreamExt;
 use rago_agent::Agent;
 use rago_core::{
-    AuditRecord, ContentPart, DataClassification, Member, Message, RagoError, RunCheckpoint,
-    RunContext, RunEvent, RunInput, Storage, TaintLevel, TokenUsage,
+    AuditRecord, ContentPart, DataClassification, Member, RagoError, RunCheckpoint, RunContext,
+    RunEvent, RunInput, Storage, TaintLevel, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, mpsc};
@@ -1013,14 +1013,10 @@ fn build_run_input_with_attachments(
         }
     }
 
-    if media_parts.is_empty() {
-        (RunInput::new(prompt), has_payload)
-    } else {
-        let mut parts = vec![ContentPart::Text { text: prompt }];
-        parts.extend(media_parts);
-        (
-            RunInput::from_messages(vec![Message::user_with_parts(parts)]),
-            has_payload,
-        )
-    }
+    // #65: Always return a regular `RunInput::new(prompt)` with `.attachments = media_parts`
+    // (NEVER `RunInput::from_messages(...)`), so `Agent` still loads prior session history from
+    // `Storage` and persists this multimodal user turn cleanly!
+    let mut input = RunInput::new(prompt);
+    input.attachments = media_parts;
+    (input, has_payload)
 }

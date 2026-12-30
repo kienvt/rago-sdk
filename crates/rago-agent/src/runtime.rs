@@ -27,6 +27,7 @@ use uuid::Uuid;
 
 use crate::compaction::{
     AsyncContextCompactor, ContextCompactor, SlidingWindowCompactor, floor_char_boundary,
+    normalize_tool_history,
 };
 
 /// Default global UTF-8 byte cap applied to any tool result (including MCP/RAG/custom tools)
@@ -140,6 +141,9 @@ struct AgentCheckpointState {
     response_format: Option<ResponseFormat>,
     #[serde(default)]
     frontend_tools: Vec<ToolDefinition>,
+    /// Deferred frontend tool calls from the same assistant turn when backend tools also paused (#58).
+    #[serde(default)]
+    pending_frontend_calls: Vec<ToolCallRequest>,
     approval_target_tool: String,
     approval_cache_key: String,
     /// Frozen least-privilege capabilities captured at pause time (S9).
@@ -1058,6 +1062,7 @@ async fn execute_resumed_loop(
                         &state.structured_output,
                         &state.response_format,
                         &state.frontend_tools,
+                        &state.pending_frontend_calls,
                         max_parallel,
                         &audit_sink,
                         loop_started,
@@ -1074,6 +1079,53 @@ async fn execute_resumed_loop(
                 }
             }
         }
+    }
+
+    // #58 & #66: If this resumed turn also had deferred frontend tools, pause for the client now
+    // and mark the RunRecord as `awaiting_client` rather than leaving it stuck in `running`.
+    if !state.pending_frontend_calls.is_empty() {
+        let now = Utc::now();
+        if let Some(store) = &agent.storage {
+            let created_at = store
+                .get_run(&ctx.run_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.created_at)
+                .unwrap_or(run_created_utc);
+            let _ = store
+                .upsert_run(&RunRecord {
+                    run_id: ctx.run_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    tenant_id: ctx.tenant_id.clone(),
+                    subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                    agent_id: agent.spec.id.clone(),
+                    model_id: agent.spec.model.model_id.clone(),
+                    status: "awaiting_client".to_string(),
+                    usage: state.total_usage,
+                    cost_usd: budget.snapshot().cost_usd_used,
+                    duration_ms: u64::try_from(loop_started.elapsed().as_millis())
+                        .unwrap_or(u64::MAX),
+                    tools_used: tools_used.clone(),
+                    finish_reason: Some("tool_calls".to_string()),
+                    error_message: None,
+                    created_at,
+                    updated_at: now,
+                })
+                .await;
+        }
+        let output_metadata =
+            collect_output_metadata(ctx, Some("tool_calls"), Some(&state.pending_frontend_calls));
+        let output = RunOutput {
+            run_id: ctx.run_id.clone(),
+            text: String::new(),
+            usage: state.total_usage,
+            turns: budget.snapshot().turns_used,
+            messages: state.messages,
+            metadata: output_metadata,
+        };
+        let _ = tx.send(Ok(RunEvent::RunCompleted { output })).await;
+        return Ok(());
     }
 
     run_turns(
@@ -1144,6 +1196,10 @@ async fn run_turns(
         } else {
             agent.compactor.compact(&mut messages);
         }
+        // #57: Always normalize tool-call/tool-result pairs immediately before invoking the model
+        // so history truncation, DB LIMIT N, or follow-up messages during pending approval never
+        // produce orphaned ToolResults or dangling ToolCalls (HTTP 400).
+        normalize_tool_history(&mut messages);
 
         let route = agent
             .hooks
@@ -1471,14 +1527,76 @@ async fn run_turns(
         }
         messages.push(stored_assistant_msg);
 
-        // Frontend/external tools (#3): if any requested tool is registered as a frontend tool
-        // for this run, pause cleanly and return pending tool calls to the client (CopilotKit HITL).
-        let pending_frontend_calls: Vec<ToolCallRequest> = turn_tool_calls
-            .iter()
-            .filter(|tc| frontend_tool_names.contains(&tc.name))
-            .cloned()
-            .collect();
+        // Frontend/external tools (#3, #58, #66): partition backend vs frontend calls in this turn.
+        // Execute ALL backend calls FIRST so their results are recorded before pausing for client-side
+        // frontend tools; then mark the persisted RunRecord as `awaiting_client`.
+        let (pending_frontend_calls, backend_calls): (Vec<ToolCallRequest>, Vec<ToolCallRequest>) =
+            turn_tool_calls
+                .iter()
+                .cloned()
+                .partition(|tc| frontend_tool_names.contains(&tc.name));
+
+        if !backend_calls.is_empty() {
+            let paused = evaluate_and_dispatch_tool_calls(
+                agent,
+                ctx,
+                guardian.as_ref(),
+                &backend_calls,
+                &mut messages,
+                &budget,
+                total_usage,
+                &structured_output,
+                &response_format,
+                &frontend_tools,
+                &pending_frontend_calls,
+                max_parallel,
+                &audit_sink,
+                loop_started,
+                run_created_utc,
+                &tools_used,
+                &last_model_id,
+                turn_finish_reason.as_deref(),
+                tx,
+            )
+            .await?;
+            if paused {
+                return Ok(());
+            }
+        }
+
         if !pending_frontend_calls.is_empty() {
+            let now = Utc::now();
+            if let Some(store) = &agent.storage {
+                let created_at = store
+                    .get_run(&ctx.run_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|r| r.created_at)
+                    .unwrap_or(run_created_utc);
+                let _ = store
+                    .upsert_run(&RunRecord {
+                        run_id: ctx.run_id.clone(),
+                        session_id: ctx.session_id.clone(),
+                        tenant_id: ctx.tenant_id.clone(),
+                        subject_id: ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                        agent_id: agent.spec.id.clone(),
+                        model_id: last_model_id.clone(),
+                        status: "awaiting_client".to_string(),
+                        usage: total_usage,
+                        cost_usd: budget.snapshot().cost_usd_used,
+                        duration_ms: u64::try_from(loop_started.elapsed().as_millis())
+                            .unwrap_or(u64::MAX),
+                        tools_used: tools_used.clone(),
+                        finish_reason: turn_finish_reason
+                            .clone()
+                            .or_else(|| Some("tool_calls".to_string())),
+                        error_message: None,
+                        created_at,
+                        updated_at: now,
+                    })
+                    .await;
+            }
             let output_metadata = collect_output_metadata(
                 ctx,
                 turn_finish_reason.as_deref().or(Some("tool_calls")),
@@ -1493,31 +1611,6 @@ async fn run_turns(
                 metadata: output_metadata,
             };
             let _ = tx.send(Ok(RunEvent::RunCompleted { output })).await;
-            return Ok(());
-        }
-
-        let paused = evaluate_and_dispatch_tool_calls(
-            agent,
-            ctx,
-            guardian.as_ref(),
-            &turn_tool_calls,
-            &mut messages,
-            &budget,
-            total_usage,
-            &structured_output,
-            &response_format,
-            &frontend_tools,
-            max_parallel,
-            &audit_sink,
-            loop_started,
-            run_created_utc,
-            &tools_used,
-            &last_model_id,
-            turn_finish_reason.as_deref(),
-            tx,
-        )
-        .await?;
-        if paused {
             return Ok(());
         }
     }
@@ -1546,6 +1639,7 @@ async fn evaluate_and_dispatch_tool_calls(
     structured_output: &Option<StructuredOutputSpec>,
     response_format: &Option<ResponseFormat>,
     frontend_tools: &[ToolDefinition],
+    pending_frontend_calls: &[ToolCallRequest],
     max_parallel: usize,
     audit_sink: &AuditSink,
     loop_started: Instant,
@@ -1728,6 +1822,7 @@ async fn evaluate_and_dispatch_tool_calls(
             structured_output: structured_output.clone(),
             response_format: response_format.clone(),
             frontend_tools: frontend_tools.to_vec(),
+            pending_frontend_calls: pending_frontend_calls.to_vec(),
             approval_target_tool: target_tool.clone(),
             approval_cache_key: cache_key,
             allowed_capabilities: ctx.allowed_capabilities.clone(),
@@ -1892,14 +1987,29 @@ async fn execute_approved_tool_batch(
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
     let mut ctx_snapshot = ctx.clone();
-    // #35: Provide sanitized recent conversation history so `DelegateToMemberTool` in
-    // `ContextMode::Shared` can pass parent context to delegated sub-agents.
-    if !messages.is_empty()
-        && let Ok(hist_val) = serde_json::to_value(&*messages)
-    {
-        ctx_snapshot
-            .metadata
-            .insert("rago.parent_history".to_string(), hist_val);
+    // #35 & #61: Provide sanitized, tool-pair-valid conversation history so `DelegateToMemberTool`
+    // in `ContextMode::Shared` never sends an in-flight Assistant `ToolCall` lacking its `ToolResult`.
+    if !messages.is_empty() {
+        let mut parent_history = messages.clone();
+        while let Some(last) = parent_history.last() {
+            let has_tool_call = last
+                .content
+                .iter()
+                .any(|p| matches!(p, ContentPart::ToolCall(_)));
+            if last.role == Role::Assistant && has_tool_call {
+                parent_history.pop();
+            } else {
+                break;
+            }
+        }
+        normalize_tool_history(&mut parent_history);
+        if !parent_history.is_empty()
+            && let Ok(hist_val) = serde_json::to_value(&parent_history)
+        {
+            ctx_snapshot
+                .metadata
+                .insert("rago.parent_history".to_string(), hist_val);
+        }
     }
     let pii_unmask_allowlist = agent.spec.guardian.pii_unmask_tools.clone();
     let tool_timeout = agent.tool_timeout;

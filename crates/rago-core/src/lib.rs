@@ -25,8 +25,8 @@ pub use spec::{
     WorkflowSpec,
 };
 pub use traits::{
-    EmbeddingModel, KnowledgeRetriever, Member, Model, Storage, Tool, load_checkpoint_verified,
-    take_checkpoint_verified, verify_checkpoint_owner,
+    EmbeddingModel, KnowledgeRetriever, Member, Model, SkillCatalog, Storage, Tool,
+    load_checkpoint_verified, take_checkpoint_verified, verify_checkpoint_owner,
 };
 pub use types::{
     AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,

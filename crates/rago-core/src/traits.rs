@@ -170,6 +170,16 @@ pub async fn load_checkpoint_verified(
     Ok(cp)
 }
 
+/// Read-only catalog of registered skills used by `AgentFactory` to validate `AgentSpec.skills`
+/// and inject Progressive Disclosure skill indexes without coupling `rago-agent` to `rago-skills` (#67).
+pub trait SkillCatalog: Send + Sync {
+    /// Returns `true` if `name` matches an existing skill (either qualified `core:foo`/`ext:bar` or short name).
+    fn has_skill(&self, name: &str) -> bool;
+
+    /// Generates a compact Progressive Disclosure prompt section restricted strictly to `allowed_names`.
+    fn prompt_summary_for(&self, allowed_names: &[String]) -> Option<String>;
+}
+
 #[async_trait]
 pub trait KnowledgeRetriever: Send + Sync {
     async fn retrieve(

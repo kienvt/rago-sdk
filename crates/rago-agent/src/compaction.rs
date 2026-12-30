@@ -1,7 +1,8 @@
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rago_core::{ContentPart, Message, Model, ModelRequest, RagoError};
+use rago_core::{ContentPart, Message, Model, ModelRequest, RagoError, Role};
 
 /// Default threshold (bytes) above which stale tool results are pruned to save prompt tokens.
 pub const DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES: usize = 512;
@@ -19,6 +20,113 @@ pub trait ContextCompactor: Send + Sync {
 #[async_trait]
 pub trait AsyncContextCompactor: Send + Sync {
     async fn compact_async(&self, messages: &mut Vec<Message>) -> Result<(), RagoError>;
+}
+
+/// Normalizes a conversation message sequence before sending it to an LLM so tool-call pairs
+/// are ALWAYS structurally valid (#57, #61):
+///
+/// 1. Drops orphaned `ContentPart::ToolResult` parts whose `call_id` does not match an active
+///    preceding `Assistant` `ContentPart::ToolCall` (e.g., after sliding-window compaction or
+///    `Storage::list_messages(limit)` cutting mid-turn).
+/// 2. Synthesizes a placeholder error `Message::tool_result(...)` for any unresolved `ToolCall`
+///    before a subsequent non-`Tool` message or at the tail of the message history (e.g., when
+///    the user sends a follow-up message while an earlier run is paused for approval).
+pub fn normalize_tool_history(messages: &mut Vec<Message>) {
+    let mut normalized: Vec<Message> = Vec::with_capacity(messages.len());
+    let mut pending_call_ids: Vec<String> = Vec::new();
+    let mut seen_pending: HashSet<String> = HashSet::new();
+
+    let flush_missing_results =
+        |out: &mut Vec<Message>, pending: &mut Vec<String>, seen: &mut HashSet<String>| {
+            for missing_id in pending.drain(..) {
+                seen.remove(&missing_id);
+                out.push(Message::tool_result(
+                    missing_id,
+                    "[Tool execution did not complete before the next turn]",
+                    true,
+                ));
+            }
+        };
+
+    for msg in messages.drain(..) {
+        match msg.role {
+            Role::Tool => {
+                let mut kept_parts = Vec::with_capacity(msg.content.len());
+                for part in msg.content {
+                    match part {
+                        ContentPart::ToolResult {
+                            call_id,
+                            output,
+                            is_error,
+                        } => {
+                            if seen_pending.remove(&call_id) {
+                                pending_call_ids.retain(|id| id != &call_id);
+                                kept_parts.push(ContentPart::ToolResult {
+                                    call_id,
+                                    output,
+                                    is_error,
+                                });
+                            }
+                        }
+                        other => {
+                            if !pending_call_ids.is_empty() {
+                                kept_parts.push(other);
+                            }
+                        }
+                    }
+                }
+                if !kept_parts.is_empty() {
+                    normalized.push(Message {
+                        role: Role::Tool,
+                        content: kept_parts,
+                        timestamp: msg.timestamp,
+                    });
+                }
+            }
+            Role::Assistant => {
+                if !pending_call_ids.is_empty() {
+                    flush_missing_results(
+                        &mut normalized,
+                        &mut pending_call_ids,
+                        &mut seen_pending,
+                    );
+                }
+                for part in &msg.content {
+                    if let ContentPart::ToolCall(tc) = part
+                        && seen_pending.insert(tc.call_id.clone())
+                    {
+                        pending_call_ids.push(tc.call_id.clone());
+                    }
+                }
+                normalized.push(msg);
+            }
+            _ => {
+                if !pending_call_ids.is_empty() {
+                    flush_missing_results(
+                        &mut normalized,
+                        &mut pending_call_ids,
+                        &mut seen_pending,
+                    );
+                }
+                normalized.push(msg);
+            }
+        }
+    }
+
+    if !pending_call_ids.is_empty() {
+        flush_missing_results(&mut normalized, &mut pending_call_ids, &mut seen_pending);
+    }
+
+    *messages = normalized;
+}
+
+/// Adjusts a compaction cut index so we do not start the retained suffix with an orphaned
+/// `Role::Tool` message whose owning `Assistant` `ToolCall` was dropped (#57).
+fn align_compaction_cut(messages: &[Message], mut drop_end: usize) -> usize {
+    while drop_end < messages.len() && messages[drop_end].role == Role::Tool {
+        drop_end += 1;
+    }
+    drop_end
 }
 
 /// UTF-8 safe floor char boundary helper (never splits multi-byte Vietnamese diacritics or emoji).
@@ -149,8 +257,10 @@ impl ContextCompactor for SlidingWindowCompactor {
         }
 
         let total = messages.len();
-        let drop_end = total.saturating_sub(self.keep_recent_messages);
+        let drop_end =
+            align_compaction_cut(messages, total.saturating_sub(self.keep_recent_messages));
         if drop_end <= 1 {
+            normalize_tool_history(messages);
             return;
         }
 
@@ -159,6 +269,7 @@ impl ContextCompactor for SlidingWindowCompactor {
             "[Context compacted: {dropped_count} earlier messages omitted to stay within context window.]"
         ));
         messages.splice(1..drop_end, std::iter::once(summary_msg));
+        normalize_tool_history(messages);
     }
 }
 
@@ -210,8 +321,12 @@ impl AsyncContextCompactor for LlmSummarizationCompactor {
         }
 
         let total = messages.len();
-        let drop_end = total.saturating_sub(self.fallback.keep_recent_messages);
+        let drop_end = align_compaction_cut(
+            messages,
+            total.saturating_sub(self.fallback.keep_recent_messages),
+        );
         if drop_end <= 1 {
+            normalize_tool_history(messages);
             return Ok(());
         }
 
@@ -244,6 +359,7 @@ impl AsyncContextCompactor for LlmSummarizationCompactor {
                     resp.text.trim()
                 ));
                 messages.splice(1..drop_end, std::iter::once(summary_msg));
+                normalize_tool_history(messages);
             }
             _ => {
                 self.fallback.compact(messages);

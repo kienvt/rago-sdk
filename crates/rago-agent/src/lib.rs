@@ -7,6 +7,7 @@ pub mod runtime;
 
 pub use compaction::{
     AsyncContextCompactor, ContextCompactor, LlmSummarizationCompactor, SlidingWindowCompactor,
+    normalize_tool_history,
 };
 pub use factory::AgentFactory;
 pub use memory_tools::{RecallMemoryTool, SaveMemoryTool, memory_tools};
