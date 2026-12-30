@@ -2,18 +2,21 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    BudgetSpec, Member, Message, RagoError, RunContext, RunEvent, RunInput, RunOutput, TaintLevel,
-    TokenUsage, Tool, ToolCapability, ToolDefinition, ToolOutput,
+    BudgetSpec, Member, Message, RagoError, RunCheckpoint, RunContext, RunEvent, RunInput,
+    RunOutput, Storage, TaintLevel, TokenUsage, Tool, ToolCapability, ToolDefinition, ToolOutput,
 };
-use rago_security::BudgetTracker;
+use rago_security::{ApprovalDecision, BudgetTracker};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::{RwLock, mpsc};
+use uuid::Uuid;
 
 use crate::context::{
     ContextMode, DEFAULT_MAX_NESTING_DEPTH, build_child_input, derive_child_context,
+    derive_child_context_with_options,
 };
 
 /// Security and context inheritance policy applied whenever an LLM dynamically delegates or hands off.
@@ -57,16 +60,39 @@ pub struct DelegateToMemberTool {
     tool_name: String,
     members: HashMap<String, Arc<dyn Member>>,
     member_order: Vec<String>,
-    budget: Arc<BudgetTracker>,
+    budget_spec: BudgetSpec,
+    per_run_budgets: Arc<RwLock<HashMap<String, Arc<BudgetTracker>>>>,
+    observer_budget: Option<Arc<BudgetTracker>>,
     policy: DelegationPolicy,
     trace: Arc<RwLock<Vec<DelegationRecord>>>,
     event_tx: Option<mpsc::Sender<Result<RunEvent, RagoError>>>,
 }
 
 impl DelegateToMemberTool {
+    /// Creates a delegation tool whose budget limits are enforced **per `ctx.run_id`** (#34),
+    /// initialized from `budget`'s configured limits so long-lived agents never permanently
+    /// exhaust their delegation quota across separate runs, while mirroring usage telemetry
+    /// back into `budget` for caller inspection.
     pub fn new(
         members: Vec<Arc<dyn Member>>,
         budget: Arc<BudgetTracker>,
+    ) -> Result<Self, RagoError> {
+        let snap = budget.snapshot();
+        let spec = BudgetSpec {
+            max_turns: snap.remaining_turns().max(1),
+            max_tokens: snap.max_tokens.saturating_sub(snap.tokens_used),
+            max_cost_usd: snap.remaining_cost_usd(),
+            max_parallel_tools: 4,
+        };
+        let mut tool = Self::from_budget_spec(members, spec)?;
+        tool.observer_budget = Some(budget);
+        Ok(tool)
+    }
+
+    /// Creates a delegation tool with an explicit per-run `BudgetSpec` (#34).
+    pub fn from_budget_spec(
+        members: Vec<Arc<dyn Member>>,
+        budget_spec: BudgetSpec,
     ) -> Result<Self, RagoError> {
         if members.is_empty() {
             return Err(RagoError::InvalidSpec(
@@ -88,11 +114,28 @@ impl DelegateToMemberTool {
             tool_name: "delegate_to_member".to_string(),
             members: map,
             member_order: order,
-            budget,
+            budget_spec,
+            per_run_budgets: Arc::new(RwLock::new(HashMap::new())),
+            observer_budget: None,
             policy: DelegationPolicy::default(),
             trace: Arc::new(RwLock::new(Vec::new())),
             event_tx: None,
         })
+    }
+
+    async fn budget_for_run(&self, run_id: &str) -> Arc<BudgetTracker> {
+        if let Some(existing) = self.per_run_budgets.read().await.get(run_id) {
+            return Arc::clone(existing);
+        }
+        let mut guard = self.per_run_budgets.write().await;
+        if guard.len() >= 1024 && !guard.contains_key(run_id) {
+            guard.clear();
+        }
+        Arc::clone(
+            guard
+                .entry(run_id.to_string())
+                .or_insert_with(|| Arc::new(BudgetTracker::from_spec(&self.budget_spec))),
+        )
     }
 
     pub fn with_tool_name(mut self, name: impl Into<String>) -> Self {
@@ -188,15 +231,24 @@ impl Tool for DelegateToMemberTool {
                 reason: format!("unknown delegation target member '{member_id}'"),
             })?;
 
-        let child_ctx = derive_child_context(
+        let run_budget = self.budget_for_run(&ctx.run_id).await;
+        let child_ctx = derive_child_context_with_options(
             ctx,
             self.policy.allowed_capabilities.as_ref(),
             member.capabilities(),
-            &self.budget,
+            &run_budget,
             self.policy.max_nesting_depth,
+            self.policy.context_mode,
+            1,
         )?;
 
-        let parent_input = RunInput::new(task_brief.to_string());
+        let mut parent_input = RunInput::new(task_brief.to_string());
+        if self.policy.context_mode == ContextMode::Shared
+            && let Some(raw_hist) = ctx.metadata.get("rago.parent_history")
+            && let Ok(hist) = serde_json::from_value::<Vec<Message>>(raw_hist.clone())
+        {
+            parent_input.history = hist;
+        }
         let child_input = build_child_input(
             self.policy.context_mode,
             &parent_input,
@@ -204,15 +256,30 @@ impl Tool for DelegateToMemberTool {
         );
 
         let out = if let Some(tx) = &self.event_tx {
-            run_member_with_forwarding(&ctx.run_id, member, child_ctx, child_input, tx).await?
+            match run_member_with_forwarding(&ctx.run_id, member, child_ctx, child_input, tx)
+                .await?
+            {
+                ChildMemberOutcome::Completed(o) => o,
+                ChildMemberOutcome::Paused(p) => {
+                    return Err(RagoError::ApprovalRequired {
+                        checkpoint_id: p.checkpoint_id,
+                    });
+                }
+            }
         } else {
             member.run(child_ctx, child_input).await?
         };
 
         for _ in 0..out.turns.max(1) {
-            self.budget.record_turn()?;
+            run_budget.record_turn()?;
+            if let Some(obs) = &self.observer_budget {
+                let _ = obs.record_turn();
+            }
         }
-        self.budget.record_usage(out.usage, 0.0)?;
+        run_budget.record_usage(out.usage, 0.0)?;
+        if let Some(obs) = &self.observer_budget {
+            let _ = obs.record_usage(out.usage, 0.0);
+        }
 
         self.trace.write().await.push(DelegationRecord {
             member_id: member_id.to_string(),
@@ -549,6 +616,20 @@ pub enum SwarmContextMode {
 /// Autonomous multi-hop Swarm orchestrator driven by LLM-invoked `HandoffTool` signals.
 ///
 /// Implements `rago_core::Member` so a Swarm can be composed inside a `Team`, `Workflow`, or `StateGraph`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SwarmCheckpointState {
+    current_id: String,
+    current_msg: String,
+    original_message: String,
+    history: Vec<Message>,
+    local_trace: Vec<String>,
+    hop: usize,
+    child_checkpoint_id: String,
+    total_usage: TokenUsage,
+    total_turns: u32,
+    effective_taint: TaintLevel,
+}
+
 #[derive(Clone)]
 pub struct SwarmRunner {
     id: String,
@@ -563,6 +644,7 @@ pub struct SwarmRunner {
     context_mode: SwarmContextMode,
     aggregated_caps: Vec<ToolCapability>,
     trace: Arc<RwLock<Vec<String>>>,
+    storage: Option<Arc<dyn Storage>>,
 }
 
 impl SwarmRunner {
@@ -605,7 +687,13 @@ impl SwarmRunner {
             context_mode: SwarmContextMode::FullHistory,
             aggregated_caps: caps,
             trace: Arc::new(RwLock::new(Vec::new())),
+            storage: None,
         })
+    }
+
+    pub fn with_storage(mut self, storage: Arc<dyn Storage>) -> Self {
+        self.storage = Some(storage);
+        self
     }
 
     pub fn with_context_mode(mut self, mode: SwarmContextMode) -> Self {
@@ -635,6 +723,33 @@ impl SwarmRunner {
 
     pub async fn handoff_trace(&self) -> Vec<String> {
         self.trace.read().await.clone()
+    }
+
+    /// Resumes a paused Swarm HITL checkpoint after human approval (#31).
+    pub async fn resume_with_approval(
+        &self,
+        ctx: RunContext,
+        checkpoint_id: &str,
+        decision: ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Result<RunOutput, RagoError> {
+        let decision_str = match decision {
+            ApprovalDecision::ApproveOnce => "approve_once",
+            ApprovalDecision::ApproveSession => "approve_session",
+            ApprovalDecision::Deny => "deny",
+        };
+        let mut stream = self
+            .resume_approval_stream(ctx, checkpoint_id, decision_str, feedback)
+            .await?;
+        let mut final_output = None;
+        while let Some(evt) = stream.next().await {
+            if let RunEvent::RunCompleted { output } = evt? {
+                final_output = Some(output);
+            }
+        }
+        final_output.ok_or_else(|| {
+            RagoError::Internal("resumed swarm stream ended without RunCompleted event".to_string())
+        })
     }
 }
 
@@ -693,12 +808,110 @@ impl Member for SwarmRunner {
         });
         Ok(stream.boxed())
     }
+
+    async fn resume_approval_stream(
+        &self,
+        mut ctx: RunContext,
+        checkpoint_id: &str,
+        decision: &str,
+        feedback: Option<String>,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        let storage = self.storage.as_ref().ok_or_else(|| {
+            RagoError::Storage(
+                "cannot resume Swarm checkpoint without configured Storage".to_string(),
+            )
+        })?;
+        let cp = storage
+            .take_checkpoint(checkpoint_id)
+            .await?
+            .ok_or_else(|| {
+                RagoError::Storage(format!("swarm checkpoint '{checkpoint_id}' not found"))
+            })?;
+        let saved: SwarmCheckpointState = serde_json::from_value(cp.state_json)?;
+        ctx.run_id = cp.run_id;
+        ctx.session_id = cp.session_id;
+        ctx.tenant_id = cp.tenant_id;
+        ctx.elevate_taint(cp.taint);
+        ctx.elevate_data_classification(cp.data_classification);
+
+        let swarm = self.clone();
+        let decision_owned = decision.to_string();
+        let (tx, rx) = mpsc::channel::<Result<RunEvent, RagoError>>(128);
+
+        tokio::spawn(async move {
+            let res = execute_swarm_loop(
+                &swarm,
+                ctx,
+                saved.original_message,
+                saved.current_id,
+                saved.current_msg,
+                saved.history,
+                saved.local_trace,
+                saved.hop,
+                saved.total_usage,
+                saved.total_turns,
+                saved.effective_taint,
+                Some((saved.child_checkpoint_id, decision_owned, feedback)),
+                &tx,
+            )
+            .await;
+            if let Err(err) = res {
+                let _ = tx
+                    .send(Ok(RunEvent::RunFailed {
+                        error_code: err.safe_code().to_string(),
+                        safe_message: err.to_string(),
+                    }))
+                    .await;
+                let _ = tx.send(Err(err)).await;
+            }
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(stream.boxed())
+    }
 }
 
 async fn execute_swarm(
     swarm: &SwarmRunner,
     parent_ctx: RunContext,
     input: RunInput,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    let taint = parent_ctx.taint;
+    execute_swarm_loop(
+        swarm,
+        parent_ctx,
+        input.message.clone(),
+        swarm.entry_member_id.clone(),
+        input.message,
+        input.history,
+        Vec::new(),
+        0,
+        TokenUsage::default(),
+        0,
+        taint,
+        None,
+        tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_swarm_loop(
+    swarm: &SwarmRunner,
+    parent_ctx: RunContext,
+    original_message: String,
+    mut current_id: String,
+    mut current_msg: String,
+    mut history: Vec<Message>,
+    mut local_trace: Vec<String>,
+    start_hop: usize,
+    mut total_usage: TokenUsage,
+    mut total_turns: u32,
+    mut effective_taint: TaintLevel,
+    mut pending_resume: Option<(String, String, Option<String>)>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
     let _ = tx
@@ -709,20 +922,12 @@ async fn execute_swarm(
         }))
         .await;
 
-    // Clear any stale signal strictly for THIS run_id (never touches concurrent runs!).
     let swarm_run_id = parent_ctx.run_id.clone();
     swarm.signal.clear_run(&swarm_run_id).await;
 
     let swarm_budget = BudgetTracker::from_spec(&swarm.budget_spec);
-    let mut current_id = swarm.entry_member_id.clone();
-    let mut history = input.history.clone();
-    let mut current_msg = input.message.clone();
-    let mut total_usage = TokenUsage::default();
-    let mut total_turns = 0u32;
-    let mut local_trace: Vec<String> = Vec::new();
-    let mut effective_taint = parent_ctx.taint;
 
-    for hop in 0..=swarm.max_handoffs {
+    for hop in start_hop..=swarm.max_handoffs {
         if parent_ctx.cancel.is_cancelled() {
             swarm.signal.clear_run(&swarm_run_id).await;
             return Err(RagoError::Cancelled);
@@ -734,7 +939,9 @@ async fn execute_swarm(
             ))
         })?;
 
-        local_trace.push(current_id.clone());
+        if pending_resume.is_none() {
+            local_trace.push(current_id.clone());
+        }
 
         let mut child_ctx = derive_child_context(
             &parent_ctx,
@@ -747,16 +954,77 @@ async fn execute_swarm(
         child_ctx
             .metadata
             .insert(SWARM_RUN_ID_KEY.to_string(), json!(swarm_run_id));
-        let child_input = match swarm.context_mode {
-            SwarmContextMode::FullHistory => {
-                RunInput::new(current_msg.clone()).with_history(history.clone())
-            }
-            SwarmContextMode::SummaryOnly => RunInput::new(current_msg.clone()),
+
+        let outcome = if let Some((child_cp_id, decision, feedback)) = pending_resume.take() {
+            let stream = member
+                .resume_approval_stream(child_ctx, &child_cp_id, &decision, feedback)
+                .await?;
+            collect_forwarded_stream(&parent_ctx.run_id, member.id(), stream, tx).await?
+        } else {
+            let child_input = match swarm.context_mode {
+                SwarmContextMode::FullHistory => {
+                    RunInput::new(current_msg.clone()).with_history(history.clone())
+                }
+                SwarmContextMode::SummaryOnly => RunInput::new(current_msg.clone()),
+            };
+            run_member_with_forwarding(&parent_ctx.run_id, member, child_ctx, child_input, tx)
+                .await?
         };
 
-        let out =
-            run_member_with_forwarding(&parent_ctx.run_id, member, child_ctx, child_input, tx)
-                .await?;
+        let out = match outcome {
+            ChildMemberOutcome::Completed(out) => out,
+            ChildMemberOutcome::Paused(paused) => {
+                let swarm_cp_id = format!("swarm_cp_{}", Uuid::new_v4());
+                let state = SwarmCheckpointState {
+                    current_id: current_id.clone(),
+                    current_msg: current_msg.clone(),
+                    original_message: original_message.clone(),
+                    history: history.clone(),
+                    local_trace: local_trace.clone(),
+                    hop,
+                    child_checkpoint_id: paused.checkpoint_id.clone(),
+                    total_usage,
+                    total_turns,
+                    effective_taint,
+                };
+                if let Some(store) = &swarm.storage {
+                    store
+                        .save_checkpoint(&RunCheckpoint {
+                            checkpoint_id: swarm_cp_id.clone(),
+                            run_id: parent_ctx.run_id.clone(),
+                            session_id: parent_ctx.session_id.clone(),
+                            tenant_id: parent_ctx.tenant_id.clone(),
+                            subject_id: parent_ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+                            agent_id: swarm.id.clone(),
+                            state_json: serde_json::to_value(&state)?,
+                            taint: effective_taint,
+                            data_classification: parent_ctx.data_classification,
+                            created_at: Utc::now(),
+                        })
+                        .await?;
+                } else {
+                    return Err(RagoError::Storage(
+                        "Swarm child paused for HITL approval, but SwarmRunner has no configured Storage"
+                            .to_string(),
+                    ));
+                }
+                let _ = tx
+                    .send(Ok(RunEvent::ApprovalRequired {
+                        checkpoint_id: swarm_cp_id.clone(),
+                        tool_name: paused.tool_name,
+                        capability: paused.capability,
+                        summary: paused.summary,
+                        diff_preview: paused.diff_preview,
+                    }))
+                    .await;
+                let _ = tx
+                    .send(Ok(RunEvent::RunPaused {
+                        checkpoint_id: swarm_cp_id,
+                    }))
+                    .await;
+                return Ok(());
+            }
+        };
 
         if let Some(child_taint) = out
             .metadata
@@ -795,11 +1063,11 @@ async fn execute_swarm(
             current_msg = match req.handoff_message {
                 Some(summary) if !summary.trim().is_empty() => format!(
                     "Handoff from previous specialist (reason: {}):\n{}\n\nOriginal request:\n{}",
-                    req.reason, summary, input.message
+                    req.reason, summary, original_message
                 ),
                 _ => format!(
                     "Handoff from previous specialist (reason: {}):\n{}",
-                    req.reason, input.message
+                    req.reason, original_message
                 ),
             };
         } else {
@@ -837,32 +1105,76 @@ async fn execute_swarm(
     )))
 }
 
+pub(crate) struct PausedChildInfo {
+    pub checkpoint_id: String,
+    pub tool_name: String,
+    pub capability: ToolCapability,
+    pub summary: String,
+    pub diff_preview: Option<String>,
+}
+
+pub(crate) enum ChildMemberOutcome {
+    Completed(RunOutput),
+    Paused(PausedChildInfo),
+}
+
+pub(crate) async fn collect_forwarded_stream(
+    parent_run_id: &str,
+    child_id: &str,
+    mut stream: BoxStream<'static, Result<RunEvent, RagoError>>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<ChildMemberOutcome, RagoError> {
+    let mut final_out = None;
+    let mut paused_info: Option<PausedChildInfo> = None;
+    while let Some(evt_res) = stream.next().await {
+        let evt = evt_res?;
+        match &evt {
+            RunEvent::RunCompleted { output } => {
+                final_out = Some(output.clone());
+            }
+            RunEvent::ApprovalRequired {
+                checkpoint_id,
+                tool_name,
+                capability,
+                summary,
+                diff_preview,
+            } => {
+                paused_info = Some(PausedChildInfo {
+                    checkpoint_id: checkpoint_id.clone(),
+                    tool_name: tool_name.clone(),
+                    capability: *capability,
+                    summary: summary.clone(),
+                    diff_preview: diff_preview.clone(),
+                });
+            }
+            _ => {}
+        }
+        let _ = tx
+            .send(Ok(RunEvent::SubAgentEvent {
+                parent_run_id: parent_run_id.to_string(),
+                child_agent_id: child_id.to_string(),
+                event: Box::new(evt),
+            }))
+            .await;
+    }
+    if let Some(out) = final_out {
+        return Ok(ChildMemberOutcome::Completed(out));
+    }
+    if let Some(paused) = paused_info {
+        return Ok(ChildMemberOutcome::Paused(paused));
+    }
+    Err(RagoError::Internal(format!(
+        "child member '{child_id}' completed without RunOutput"
+    )))
+}
+
 async fn run_member_with_forwarding(
     parent_run_id: &str,
     member: &Arc<dyn Member>,
     child_ctx: RunContext,
     child_input: RunInput,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<RunOutput, RagoError> {
-    let mut stream = member.run_stream(child_ctx, child_input).await?;
-    let mut final_out = None;
-    while let Some(evt_res) = stream.next().await {
-        let evt = evt_res?;
-        if let RunEvent::RunCompleted { ref output } = evt {
-            final_out = Some(output.clone());
-        }
-        let _ = tx
-            .send(Ok(RunEvent::SubAgentEvent {
-                parent_run_id: parent_run_id.to_string(),
-                child_agent_id: member.id().to_string(),
-                event: Box::new(evt),
-            }))
-            .await;
-    }
-    final_out.ok_or_else(|| {
-        RagoError::Internal(format!(
-            "child member '{}' completed without RunOutput",
-            member.id()
-        ))
-    })
+) -> Result<ChildMemberOutcome, RagoError> {
+    let stream = member.run_stream(child_ctx, child_input).await?;
+    collect_forwarded_stream(parent_run_id, member.id(), stream, tx).await
 }

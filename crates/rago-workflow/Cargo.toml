@@ -18,6 +18,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+async-trait.workspace = true
 rago-agent.workspace = true
 rago-provider.workspace = true
+rago-security.workspace = true
 rago-storage.workspace = true

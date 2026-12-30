@@ -4,8 +4,8 @@ pub mod engine;
 pub mod graph;
 
 pub use engine::{
-    AsyncStepFn, PromptBuilder, StateMerger, StatePredicate, Step, Workflow, WorkflowFactory,
-    WorkflowState,
+    AsyncStepFn, PausedWorkflowStep, PromptBuilder, StateMerger, StatePredicate, Step, StepPolicy,
+    Workflow, WorkflowFactory, WorkflowState, validate_unique_step_ids,
 };
 pub use graph::{
     AsyncGraphFn, CompiledGraph, DEFAULT_MAX_GRAPH_STEPS, GraphPromptBuilder, GraphRouter,

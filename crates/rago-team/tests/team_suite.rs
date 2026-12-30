@@ -52,6 +52,9 @@ async fn team_coordinate_mode_runs_3_agents_and_leader_synthesizes() {
     let m3 = Arc::new(MockModel::new("openai", "gpt-5-mini"));
     m3.push_text("Phân tích xong hiệu năng Rust.");
     let leader_m = Arc::new(MockModel::new("openai", "gpt-5-mini"));
+    leader_m.push_text(
+        r#"{"assignments":[{"member_id":"legal","task":"Check legal"},{"member_id":"sec","task":"Check security"},{"member_id":"perf","task":"Check Rust perf"}]}"#,
+    );
     leader_m.push_text("Tổng hợp hoàn chỉnh từ 3 chuyên gia: Pháp lý + Bảo mật + Hiệu năng ✅");
 
     let team = Team::new(
@@ -91,10 +94,12 @@ async fn team_coordinate_mode_runs_3_agents_and_leader_synthesizes() {
 
     assert!(sub_events >= 4);
     assert!(final_text.contains("Tổng hợp hoàn chỉnh"));
-    let leader_prompt = leader_m.recorded_requests()[0].messages[0].text_content();
-    assert!(leader_prompt.contains("[legal]"));
-    assert!(leader_prompt.contains("[sec]"));
-    assert!(leader_prompt.contains("[perf]"));
+    let leader_reqs = leader_m.recorded_requests();
+    assert_eq!(leader_reqs.len(), 2);
+    let synth_prompt = leader_reqs[1].messages[0].text_content();
+    assert!(synth_prompt.contains("[legal]"));
+    assert!(synth_prompt.contains("[sec]"));
+    assert!(synth_prompt.contains("[perf]"));
 }
 
 #[tokio::test]

@@ -11,9 +11,12 @@ pub use autonomy::{
 };
 pub use context::{
     ContextMode, DEFAULT_MAX_NESTING_DEPTH, NESTING_DEPTH_KEY, build_child_input,
-    derive_child_context,
+    derive_child_context, derive_child_context_with_options,
 };
 pub use tasks::{
     AddTaskTool, ListTasksTool, ReopenTaskTool, SharedTaskBoard, TaskBoard, TaskItem, TaskStatus,
 };
-pub use team::{BackgroundSubAgentHandle, RouteSelector, Team, TeamFactory, TeamMode};
+pub use team::{
+    BackgroundSubAgentHandle, CoordinateStrategy, FailurePolicy, RouteSelector, Team, TeamFactory,
+    TeamMode,
+};

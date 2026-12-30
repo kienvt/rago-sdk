@@ -1,21 +1,29 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use futures::future::join_all;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    BudgetSpec, Member, Message, RagoError, RunContext, RunEvent, RunInput, RunOutput,
-    TeamModeSpec, TeamSpec, TokenUsage, ToolCapability,
+    BudgetSpec, Member, Message, RagoError, RunCheckpoint, RunContext, RunEvent, RunInput,
+    RunOutput, Storage, TaintLevel, TeamModeSpec, TeamSpec, TokenUsage, ToolCapability,
 };
-use rago_security::BudgetTracker;
+use rago_security::{ApprovalDecision, BudgetTracker};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
-use crate::autonomy::{DelegateToMemberTool, DelegationPolicy};
+use crate::autonomy::{
+    ChildMemberOutcome, DelegateToMemberTool, DelegationPolicy, PausedChildInfo,
+    collect_forwarded_stream,
+};
 use crate::context::{
-    ContextMode, DEFAULT_MAX_NESTING_DEPTH, build_child_input, derive_child_context,
+    ContextMode, DEFAULT_MAX_NESTING_DEPTH, build_child_input, derive_child_context_with_options,
 };
 use crate::tasks::{SharedTaskBoard, TaskItem};
 
@@ -43,6 +51,34 @@ impl From<TeamModeSpec> for TeamMode {
     }
 }
 
+/// Controls how `TeamMode::Coordinate` assigns work when a leader is configured (#36).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CoordinateStrategy {
+    /// Leader inspects the roster, chooses only the needed members, writes tailored task briefs
+    /// for each in JSON, executes them, and synthesizes the final response (Agno parity, default).
+    #[default]
+    LeaderPlanned,
+    /// Legacy sequential pass: every member receives the request in order, then leader synthesizes.
+    AllMembersThenSynthesize,
+}
+
+/// Failure resilience strategy for `Team` member execution (#38).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FailurePolicy {
+    /// Abort the entire team run on the first member error (default).
+    #[default]
+    FailFast,
+    /// Keep completed member outputs, record failed members in metadata, and finish cleanly.
+    ContinuePartial,
+    /// Retry failed members up to `max_retries` times with exponential backoff; if still failing,
+    /// abort unless `continue_on_exhausted` is true.
+    Retry {
+        max_retries: u32,
+        backoff_ms: u64,
+        continue_on_exhausted: bool,
+    },
+}
+
 /// Custom routing function choosing which member ID should handle an input in `TeamMode::Route`.
 pub type RouteSelector = Arc<dyn Fn(&RunInput, &[Arc<dyn Member>]) -> String + Send + Sync>;
 
@@ -65,6 +101,33 @@ impl BackgroundSubAgentHandle {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlannedAssignment {
+    member_id: String,
+    task: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct TeamCheckpointState {
+    mode: String,
+    original_input: RunInput,
+    paused_member_id: String,
+    child_checkpoint_id: String,
+    completed_reports: Vec<(String, String)>,
+    remaining_assignments: Vec<PlannedAssignment>,
+    total_usage: TokenUsage,
+    total_turns: u32,
+    effective_taint: TaintLevel,
+}
+
+enum TeamExecResult {
+    Completed(RunOutput),
+    Paused {
+        checkpoint_id: String,
+        paused: PausedChildInfo,
+    },
+}
+
 /// Multi-Agent orchestration engine implementing `rago_core::Member` (supports Nested Teams).
 #[derive(Clone)]
 pub struct Team {
@@ -78,8 +141,12 @@ pub struct Team {
     allowed_capabilities: Option<BTreeSet<ToolCapability>>,
     max_nesting_depth: u32,
     router: Option<RouteSelector>,
+    default_route_member: Option<String>,
+    coordinate_strategy: CoordinateStrategy,
+    failure_policy: FailurePolicy,
     tasks: Vec<TaskItem>,
     shared_task_board: Option<SharedTaskBoard>,
+    storage: Option<Arc<dyn Storage>>,
     aggregated_caps: Vec<ToolCapability>,
 }
 
@@ -113,10 +180,39 @@ impl Team {
             allowed_capabilities: None,
             max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
             router: None,
+            default_route_member: None,
+            coordinate_strategy: CoordinateStrategy::LeaderPlanned,
+            failure_policy: FailurePolicy::FailFast,
             tasks: Vec::new(),
             shared_task_board: None,
+            storage: None,
             aggregated_caps: caps,
         })
+    }
+
+    /// Attaches durable `Storage` enabling Team-level HITL checkpoint pause & resume (#31).
+    pub fn with_storage(mut self, storage: Arc<dyn Storage>) -> Self {
+        self.storage = Some(storage);
+        self
+    }
+
+    /// Sets the coordination strategy for `TeamMode::Coordinate` (#36).
+    pub fn with_coordinate_strategy(mut self, strategy: CoordinateStrategy) -> Self {
+        self.coordinate_strategy = strategy;
+        self
+    }
+
+    /// Configures error resilience (`FailFast`, `ContinuePartial`, or `Retry`) (#38).
+    pub fn with_failure_policy(mut self, policy: FailurePolicy) -> Self {
+        self.failure_policy = policy;
+        self
+    }
+
+    /// Optional explicit fallback member for `TeamMode::Route` when leader output does not match
+    /// any member ID. When unset (default), unmatched routes return `RagoError::InvalidSpec` (#37).
+    pub fn with_default_route_member(mut self, member_id: impl Into<String>) -> Self {
+        self.default_route_member = Some(member_id.into());
+        self
     }
 
     /// Attaches a live `SharedTaskBoard` so worker/planner agents equipped with
@@ -127,7 +223,7 @@ impl Team {
     }
 
     /// Creates a `DelegateToMemberTool` bound to this team's members, capabilities,
-    /// nesting depth limit, and a shared `BudgetTracker` for LLM-driven dynamic delegation.
+    /// nesting depth limit, and a per-run `BudgetTracker` for LLM-driven dynamic delegation.
     pub fn delegation_tool(
         &self,
         budget: Arc<BudgetTracker>,
@@ -197,6 +293,33 @@ impl Team {
         self.members.iter().find(|m| m.id() == member_id).cloned()
     }
 
+    /// Resumes a paused Team HITL checkpoint after human approval (#31).
+    pub async fn resume_with_approval(
+        &self,
+        ctx: RunContext,
+        checkpoint_id: &str,
+        decision: ApprovalDecision,
+        feedback: Option<String>,
+    ) -> Result<RunOutput, RagoError> {
+        let decision_str = match decision {
+            ApprovalDecision::ApproveOnce => "approve_once",
+            ApprovalDecision::ApproveSession => "approve_session",
+            ApprovalDecision::Deny => "deny",
+        };
+        let mut stream = self
+            .resume_approval_stream(ctx, checkpoint_id, decision_str, feedback)
+            .await?;
+        let mut final_output = None;
+        while let Some(evt) = stream.next().await {
+            if let RunEvent::RunCompleted { output } = evt? {
+                final_output = Some(output);
+            }
+        }
+        final_output.ok_or_else(|| {
+            RagoError::Internal("resumed team stream ended without RunCompleted event".to_string())
+        })
+    }
+
     /// Transfers active execution ownership directly to a target member under least-privilege bounds.
     pub async fn handoff(
         &self,
@@ -208,12 +331,14 @@ impl Team {
             RagoError::InvalidSpec(format!("handoff target member '{to_member_id}' not found"))
         })?;
         let budget = BudgetTracker::from_spec(&self.budget_spec);
-        let child_ctx = derive_child_context(
+        let child_ctx = derive_child_context_with_options(
             parent_ctx,
             self.allowed_capabilities.as_ref(),
             target.capabilities(),
             &budget,
             self.max_nesting_depth,
+            self.context_mode,
+            1,
         )?;
         let out = target.run(child_ctx, input).await?;
         budget.record_usage(out.usage, 0.0)?;
@@ -232,12 +357,14 @@ impl Team {
             RagoError::InvalidSpec(format!("background member '{member_id}' not found"))
         })?;
         let budget = BudgetTracker::from_spec(&self.budget_spec);
-        let child_ctx = derive_child_context(
+        let child_ctx = derive_child_context_with_options(
             parent_ctx,
             self.allowed_capabilities.as_ref(),
             target.capabilities(),
             &budget,
             self.max_nesting_depth,
+            self.context_mode,
+            1,
         )?;
         let cancel = child_ctx.cancel.clone();
         let child_input = build_child_input(self.context_mode, &input, input.message.clone());
@@ -306,22 +433,57 @@ impl Member for Team {
         });
         Ok(stream.boxed())
     }
+
+    async fn resume_approval_stream(
+        &self,
+        mut ctx: RunContext,
+        checkpoint_id: &str,
+        decision: &str,
+        feedback: Option<String>,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        let storage = self.storage.as_ref().ok_or_else(|| {
+            RagoError::Storage(
+                "cannot resume Team checkpoint without configured Storage".to_string(),
+            )
+        })?;
+        let cp = storage
+            .take_checkpoint(checkpoint_id)
+            .await?
+            .ok_or_else(|| {
+                RagoError::Storage(format!("team checkpoint '{checkpoint_id}' not found"))
+            })?;
+        let saved: TeamCheckpointState = serde_json::from_value(cp.state_json)?;
+        ctx.run_id = cp.run_id;
+        ctx.session_id = cp.session_id;
+        ctx.tenant_id = cp.tenant_id;
+        ctx.elevate_taint(cp.taint);
+        ctx.elevate_data_classification(cp.data_classification);
+
+        let team = self.clone();
+        let decision_owned = decision.to_string();
+        let (tx, rx) = mpsc::channel::<Result<RunEvent, RagoError>>(128);
+
+        tokio::spawn(async move {
+            let res = execute_resumed_team(&team, ctx, saved, &decision_owned, feedback, &tx).await;
+            if let Err(err) = res {
+                let _ = tx
+                    .send(Ok(RunEvent::RunFailed {
+                        error_code: err.safe_code().to_string(),
+                        safe_message: err.to_string(),
+                    }))
+                    .await;
+                let _ = tx.send(Err(err)).await;
+            }
+        });
+
+        let stream = futures::stream::unfold(rx, |mut rx| async {
+            rx.recv().await.map(|item| (item, rx))
+        });
+        Ok(stream.boxed())
+    }
 }
 
-async fn execute_team(
-    team: &Team,
-    parent_ctx: RunContext,
-    input: RunInput,
-    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<(), RagoError> {
-    let _ = tx
-        .send(Ok(RunEvent::RunStarted {
-            run_id: parent_ctx.run_id.clone(),
-            session_id: parent_ctx.session_id.clone(),
-            agent_id: team.id.clone(),
-        }))
-        .await;
-
+fn effective_team_budget(team: &Team, parent_ctx: &RunContext) -> BudgetTracker {
     let mut effective_spec = team.budget_spec.clone();
     if let Some(v) = parent_ctx
         .metadata
@@ -343,47 +505,376 @@ async fn execute_team(
             effective_spec.max_tokens.min(tokens)
         };
     }
-    let team_budget = BudgetTracker::from_spec(&effective_spec);
+    BudgetTracker::from_spec(&effective_spec)
+}
 
-    let output = match team.mode {
+async fn save_team_pause_checkpoint(
+    team: &Team,
+    parent_ctx: &RunContext,
+    state: &TeamCheckpointState,
+) -> Result<String, RagoError> {
+    let Some(store) = &team.storage else {
+        return Err(RagoError::Storage(
+            "Team child paused for HITL approval, but Team has no configured Storage".to_string(),
+        ));
+    };
+    let team_cp_id = format!("team_cp_{}", Uuid::new_v4());
+    store
+        .save_checkpoint(&RunCheckpoint {
+            checkpoint_id: team_cp_id.clone(),
+            run_id: parent_ctx.run_id.clone(),
+            session_id: parent_ctx.session_id.clone(),
+            tenant_id: parent_ctx.tenant_id.clone(),
+            subject_id: parent_ctx.principal.as_ref().map(|p| p.subject_id.clone()),
+            agent_id: team.id.clone(),
+            state_json: serde_json::to_value(state)?,
+            taint: state.effective_taint,
+            data_classification: parent_ctx.data_classification,
+            created_at: Utc::now(),
+        })
+        .await?;
+    Ok(team_cp_id)
+}
+
+async fn emit_team_exec_result(
+    res: TeamExecResult,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    match res {
+        TeamExecResult::Completed(output) => {
+            let _ = tx.send(Ok(RunEvent::RunCompleted { output })).await;
+        }
+        TeamExecResult::Paused {
+            checkpoint_id,
+            paused,
+        } => {
+            let _ = tx
+                .send(Ok(RunEvent::ApprovalRequired {
+                    checkpoint_id: checkpoint_id.clone(),
+                    tool_name: paused.tool_name,
+                    capability: paused.capability,
+                    summary: paused.summary,
+                    diff_preview: paused.diff_preview,
+                }))
+                .await;
+            let _ = tx.send(Ok(RunEvent::RunPaused { checkpoint_id })).await;
+        }
+    }
+    Ok(())
+}
+
+async fn execute_team(
+    team: &Team,
+    parent_ctx: RunContext,
+    input: RunInput,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    let _ = tx
+        .send(Ok(RunEvent::RunStarted {
+            run_id: parent_ctx.run_id.clone(),
+            session_id: parent_ctx.session_id.clone(),
+            agent_id: team.id.clone(),
+        }))
+        .await;
+
+    let team_budget = effective_team_budget(team, &parent_ctx);
+
+    let res = match team.mode {
         TeamMode::Broadcast => run_broadcast(team, &parent_ctx, &input, &team_budget, tx).await?,
         TeamMode::Route => run_route(team, &parent_ctx, &input, &team_budget, tx).await?,
         TeamMode::Coordinate => run_coordinate(team, &parent_ctx, &input, &team_budget, tx).await?,
         TeamMode::Tasks => run_tasks(team, &parent_ctx, &input, &team_budget, tx).await?,
     };
 
-    let _ = tx.send(Ok(RunEvent::RunCompleted { output })).await;
-    Ok(())
+    emit_team_exec_result(res, tx).await
 }
 
-async fn run_member_forwarding_events(
+async fn execute_resumed_team(
+    team: &Team,
+    parent_ctx: RunContext,
+    mut saved: TeamCheckpointState,
+    decision: &str,
+    feedback: Option<String>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(), RagoError> {
+    let _ = tx
+        .send(Ok(RunEvent::RunStarted {
+            run_id: parent_ctx.run_id.clone(),
+            session_id: parent_ctx.session_id.clone(),
+            agent_id: team.id.clone(),
+        }))
+        .await;
+
+    let team_budget = effective_team_budget(team, &parent_ctx);
+    let paused_member = team.member(&saved.paused_member_id).ok_or_else(|| {
+        RagoError::InvalidSpec(format!(
+            "paused team member '{}' not found on resume",
+            saved.paused_member_id
+        ))
+    })?;
+
+    let child_ctx = derive_child_context_with_options(
+        &parent_ctx,
+        team.allowed_capabilities.as_ref(),
+        paused_member.capabilities(),
+        &team_budget,
+        team.max_nesting_depth,
+        team.context_mode,
+        1,
+    )?;
+
+    let stream = paused_member
+        .resume_approval_stream(child_ctx, &saved.child_checkpoint_id, decision, feedback)
+        .await?;
+    let outcome =
+        collect_forwarded_stream(&parent_ctx.run_id, paused_member.id(), stream, tx).await?;
+
+    let resumed_out = match outcome {
+        ChildMemberOutcome::Completed(out) => out,
+        ChildMemberOutcome::Paused(paused) => {
+            saved.child_checkpoint_id = paused.checkpoint_id.clone();
+            let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &saved).await?;
+            return emit_team_exec_result(
+                TeamExecResult::Paused {
+                    checkpoint_id: team_cp_id,
+                    paused,
+                },
+                tx,
+            )
+            .await;
+        }
+    };
+
+    charge_child_output(&team_budget, &resumed_out)?;
+    saved.total_usage.add_assign(resumed_out.usage);
+    saved.total_turns = saved.total_turns.saturating_add(resumed_out.turns);
+    saved.effective_taint = saved
+        .effective_taint
+        .max(extract_output_taint(&resumed_out));
+
+    if saved.mode == "route" {
+        let mut out = resumed_out;
+        out.metadata
+            .insert("rago.taint".to_string(), json!(saved.effective_taint));
+        let _ = tx
+            .send(Ok(RunEvent::TextDelta {
+                text: out.text.clone(),
+            }))
+            .await;
+        return emit_team_exec_result(TeamExecResult::Completed(out), tx).await;
+    }
+
+    saved
+        .completed_reports
+        .push((saved.paused_member_id.clone(), resumed_out.text));
+
+    // Continue executing any remaining assignments sequentially (Coordinate / Broadcast tail).
+    let remaining = std::mem::take(&mut saved.remaining_assignments);
+    for (idx, assign) in remaining.iter().enumerate() {
+        let Some(member) = team.member(&assign.member_id) else {
+            return Err(RagoError::InvalidSpec(format!(
+                "planned member '{}' not found",
+                assign.member_id
+            )));
+        };
+        let mut cctx = derive_child_context_with_options(
+            &parent_ctx,
+            team.allowed_capabilities.as_ref(),
+            member.capabilities(),
+            &team_budget,
+            team.max_nesting_depth,
+            team.context_mode,
+            1,
+        )?;
+        cctx.elevate_taint(saved.effective_taint);
+        let cinput = build_child_input(
+            team.context_mode,
+            &saved.original_input,
+            assign.task.clone(),
+        );
+        match run_member_with_retry(
+            &parent_ctx.run_id,
+            &member,
+            cctx,
+            cinput,
+            team.failure_policy,
+            tx,
+        )
+        .await?
+        {
+            ChildMemberOutcome::Completed(out) => {
+                charge_child_output(&team_budget, &out)?;
+                saved.total_usage.add_assign(out.usage);
+                saved.total_turns = saved.total_turns.saturating_add(out.turns);
+                saved.effective_taint = saved.effective_taint.max(extract_output_taint(&out));
+                saved
+                    .completed_reports
+                    .push((assign.member_id.clone(), out.text));
+            }
+            ChildMemberOutcome::Paused(paused) => {
+                let next_state = TeamCheckpointState {
+                    mode: saved.mode.clone(),
+                    original_input: saved.original_input.clone(),
+                    paused_member_id: assign.member_id.clone(),
+                    child_checkpoint_id: paused.checkpoint_id.clone(),
+                    completed_reports: saved.completed_reports.clone(),
+                    remaining_assignments: remaining[idx + 1..].to_vec(),
+                    total_usage: saved.total_usage,
+                    total_turns: saved.total_turns,
+                    effective_taint: saved.effective_taint,
+                };
+                let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &next_state).await?;
+                return emit_team_exec_result(
+                    TeamExecResult::Paused {
+                        checkpoint_id: team_cp_id,
+                        paused,
+                    },
+                    tx,
+                )
+                .await;
+            }
+        }
+    }
+
+    let formatted_reports: Vec<String> = saved
+        .completed_reports
+        .iter()
+        .map(|(id, text)| format!("[{id}]: {text}"))
+        .collect();
+
+    let final_text = if saved.mode == "coordinate"
+        && let Some(leader) = &team.leader
+    {
+        let synth_prompt = format!(
+            "Original request:\n{}\n\nMember reports:\n{}\n\nSynthesize a final unified response.",
+            saved.original_input.message,
+            formatted_reports.join("\n")
+        );
+        let mut lctx = derive_child_context_with_options(
+            &parent_ctx,
+            team.allowed_capabilities.as_ref(),
+            leader.capabilities(),
+            &team_budget,
+            team.max_nesting_depth,
+            team.context_mode,
+            1,
+        )?;
+        lctx.elevate_taint(saved.effective_taint);
+        match run_member_with_retry(
+            &parent_ctx.run_id,
+            leader,
+            lctx,
+            RunInput::new(synth_prompt),
+            team.failure_policy,
+            tx,
+        )
+        .await?
+        {
+            ChildMemberOutcome::Completed(synth) => {
+                charge_child_output(&team_budget, &synth)?;
+                saved.total_usage.add_assign(synth.usage);
+                saved.total_turns = saved.total_turns.saturating_add(synth.turns);
+                saved.effective_taint = saved.effective_taint.max(extract_output_taint(&synth));
+                synth.text
+            }
+            ChildMemberOutcome::Paused(paused) => {
+                let next_state = TeamCheckpointState {
+                    mode: "route".to_string(),
+                    original_input: saved.original_input.clone(),
+                    paused_member_id: leader.id().to_string(),
+                    child_checkpoint_id: paused.checkpoint_id.clone(),
+                    completed_reports: saved.completed_reports,
+                    remaining_assignments: Vec::new(),
+                    total_usage: saved.total_usage,
+                    total_turns: saved.total_turns,
+                    effective_taint: saved.effective_taint,
+                };
+                let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &next_state).await?;
+                return emit_team_exec_result(
+                    TeamExecResult::Paused {
+                        checkpoint_id: team_cp_id,
+                        paused,
+                    },
+                    tx,
+                )
+                .await;
+            }
+        }
+    } else {
+        formatted_reports.join("\n\n")
+    };
+
+    let mut metadata = BTreeMap::new();
+    metadata.insert("rago.taint".to_string(), json!(saved.effective_taint));
+    let _ = tx
+        .send(Ok(RunEvent::TextDelta {
+            text: final_text.clone(),
+        }))
+        .await;
+    emit_team_exec_result(
+        TeamExecResult::Completed(RunOutput {
+            run_id: parent_ctx.run_id.clone(),
+            text: final_text.clone(),
+            usage: saved.total_usage,
+            turns: saved.total_turns,
+            messages: vec![
+                Message::user(saved.original_input.message),
+                Message::assistant(final_text),
+            ],
+            metadata,
+        }),
+        tx,
+    )
+    .await
+}
+
+fn extract_output_taint(out: &RunOutput) -> TaintLevel {
+    out.metadata
+        .get("rago.taint")
+        .and_then(|v| serde_json::from_value::<TaintLevel>(v.clone()).ok())
+        .unwrap_or(TaintLevel::Trusted)
+}
+
+async fn run_member_with_retry(
     parent_run_id: &str,
     member: &Arc<dyn Member>,
     child_ctx: RunContext,
     child_input: RunInput,
+    policy: FailurePolicy,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<RunOutput, RagoError> {
-    let mut stream = member.run_stream(child_ctx, child_input).await?;
-    let mut final_out = None;
-    while let Some(evt_res) = stream.next().await {
-        let evt = evt_res?;
-        if let RunEvent::RunCompleted { ref output } = evt {
-            final_out = Some(output.clone());
-        }
-        let _ = tx
-            .send(Ok(RunEvent::SubAgentEvent {
-                parent_run_id: parent_run_id.to_string(),
-                child_agent_id: member.id().to_string(),
-                event: Box::new(evt),
-            }))
+) -> Result<ChildMemberOutcome, RagoError> {
+    let (max_retries, backoff_ms) = match policy {
+        FailurePolicy::Retry {
+            max_retries,
+            backoff_ms,
+            ..
+        } => (max_retries, backoff_ms),
+        _ => (0, 0),
+    };
+
+    let mut attempt = 0u32;
+    loop {
+        let stream_res = member
+            .run_stream(child_ctx.clone(), child_input.clone())
             .await;
+        let outcome_res = match stream_res {
+            Ok(stream) => collect_forwarded_stream(parent_run_id, member.id(), stream, tx).await,
+            Err(e) => Err(e),
+        };
+        match outcome_res {
+            Ok(outcome) => return Ok(outcome),
+            Err(err) => {
+                if attempt >= max_retries || matches!(err, RagoError::Cancelled) {
+                    return Err(err);
+                }
+                attempt += 1;
+                let delay = backoff_ms.saturating_mul(1u64 << attempt.min(5));
+                if delay > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                }
+            }
+        }
     }
-    final_out.ok_or_else(|| {
-        RagoError::Internal(format!(
-            "child member '{}' completed without RunOutput",
-            member.id()
-        ))
-    })
 }
 
 fn charge_child_output(budget: &BudgetTracker, out: &RunOutput) -> Result<(), RagoError> {
@@ -400,23 +891,27 @@ async fn run_broadcast(
     input: &RunInput,
     team_budget: &BudgetTracker,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<RunOutput, RagoError> {
-    let mut futs = Vec::with_capacity(team.members.len());
+) -> Result<TeamExecResult, RagoError> {
+    let fanout = team.members.len().max(1);
+    let mut futs = Vec::with_capacity(fanout);
     for member in &team.members {
-        let child_ctx = derive_child_context(
+        let child_ctx = derive_child_context_with_options(
             parent_ctx,
             team.allowed_capabilities.as_ref(),
             member.capabilities(),
             team_budget,
             team.max_nesting_depth,
+            team.context_mode,
+            fanout,
         )?;
         let child_input = build_child_input(team.context_mode, input, input.message.clone());
         let m = Arc::clone(member);
         let parent_id = parent_ctx.run_id.clone();
         let tx_clone = tx.clone();
+        let policy = team.failure_policy;
         futs.push(async move {
             let res =
-                run_member_forwarding_events(&parent_id, &m, child_ctx, child_input, &tx_clone)
+                run_member_with_retry(&parent_id, &m, child_ctx, child_input, policy, &tx_clone)
                     .await;
             (m.id().to_string(), res)
         });
@@ -426,13 +921,63 @@ async fn run_broadcast(
     let mut total_usage = TokenUsage::default();
     let mut total_turns = 0u32;
     let mut sections = Vec::new();
+    let mut completed_reports = Vec::new();
+    let mut partial_errors: BTreeMap<String, String> = BTreeMap::new();
+    let mut effective_taint = parent_ctx.taint;
+    let mut first_paused: Option<(String, PausedChildInfo)> = None;
+
+    let allow_partial = matches!(
+        team.failure_policy,
+        FailurePolicy::ContinuePartial
+            | FailurePolicy::Retry {
+                continue_on_exhausted: true,
+                ..
+            }
+    );
 
     for (member_id, res) in results {
-        let out = res?;
-        charge_child_output(team_budget, &out)?;
-        total_usage.add_assign(out.usage);
-        total_turns = total_turns.saturating_add(out.turns);
-        sections.push(format!("[{member_id}]: {}", out.text));
+        match res {
+            Ok(ChildMemberOutcome::Completed(out)) => {
+                charge_child_output(team_budget, &out)?;
+                total_usage.add_assign(out.usage);
+                total_turns = total_turns.saturating_add(out.turns);
+                effective_taint = effective_taint.max(extract_output_taint(&out));
+                completed_reports.push((member_id.clone(), out.text.clone()));
+                sections.push(format!("[{member_id}]: {}", out.text));
+            }
+            Ok(ChildMemberOutcome::Paused(paused)) => {
+                if first_paused.is_none() {
+                    first_paused = Some((member_id, paused));
+                }
+            }
+            Err(err) => {
+                if allow_partial {
+                    partial_errors.insert(member_id.clone(), err.to_string());
+                    sections.push(format!("[{member_id} ERROR]: {err}"));
+                } else {
+                    return Err(err);
+                }
+            }
+        }
+    }
+
+    if let Some((paused_member_id, paused)) = first_paused {
+        let state = TeamCheckpointState {
+            mode: "broadcast".to_string(),
+            original_input: input.clone(),
+            paused_member_id,
+            child_checkpoint_id: paused.checkpoint_id.clone(),
+            completed_reports,
+            remaining_assignments: Vec::new(),
+            total_usage,
+            total_turns,
+            effective_taint,
+        };
+        let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
+        return Ok(TeamExecResult::Paused {
+            checkpoint_id: cp_id,
+            paused,
+        });
     }
 
     let combined = sections.join("\n\n");
@@ -442,7 +987,13 @@ async fn run_broadcast(
         }))
         .await;
 
-    Ok(RunOutput {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("rago.taint".to_string(), json!(effective_taint));
+    if !partial_errors.is_empty() {
+        metadata.insert("rago.partial_errors".to_string(), json!(partial_errors));
+    }
+
+    Ok(TeamExecResult::Completed(RunOutput {
         run_id: parent_ctx.run_id.clone(),
         text: combined.clone(),
         usage: total_usage,
@@ -451,8 +1002,122 @@ async fn run_broadcast(
             Message::user(input.message.clone()),
             Message::assistant(combined),
         ],
-        metadata: BTreeMap::new(),
-    })
+        metadata,
+    }))
+}
+
+/// Strictly resolves a leader's routing text to an exact member ID (#37):
+/// 1. JSON `{"member_id": "..."}`
+/// 2. Exact trimmed case-insensitive match (stripping backticks/quotes)
+/// 3. Whole-token boundary match ordered by descending ID length (`billing_vip` beats `billing`)
+/// 4. Explicit fallback if configured; otherwise `Err(RagoError::InvalidSpec)`.
+pub fn resolve_route_member(
+    raw: &str,
+    members: &[Arc<dyn Member>],
+    default_fallback: Option<&str>,
+) -> Result<String, RagoError> {
+    let trimmed = raw.trim();
+
+    // 1. JSON object with `member_id`
+    if let Some(json_str) = extract_json_object(trimmed)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(json_str)
+        && let Some(id) = val.get("member_id").and_then(serde_json::Value::as_str)
+        && let Some(m) = members
+            .iter()
+            .find(|m| m.id().eq_ignore_ascii_case(id.trim()))
+    {
+        return Ok(m.id().to_string());
+    }
+
+    // 2. Exact trimmed match (stripping surrounding quotes/backticks/punctuation)
+    let cleaned = trimmed
+        .trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | '.' | ':' | ' '))
+        .trim();
+    if let Some(m) = members
+        .iter()
+        .find(|m| m.id().eq_ignore_ascii_case(cleaned))
+    {
+        return Ok(m.id().to_string());
+    }
+
+    // 3. Whole-token match sorted by longest ID first so `billing_vip` beats `billing`!
+    let mut by_len: Vec<&Arc<dyn Member>> = members.iter().collect();
+    by_len.sort_by_key(|a| std::cmp::Reverse(a.id().len()));
+    let lower_raw = trimmed.to_lowercase();
+    for m in by_len {
+        let needle = m.id().to_lowercase();
+        if contains_whole_identifier(&lower_raw, &needle) {
+            return Ok(m.id().to_string());
+        }
+    }
+
+    if let Some(fb) = default_fallback
+        && let Some(m) = members.iter().find(|m| m.id() == fb)
+    {
+        return Ok(m.id().to_string());
+    }
+
+    Err(RagoError::InvalidSpec(format!(
+        "router leader response '{trimmed}' did not match any team member"
+    )))
+}
+
+fn contains_whole_identifier(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let bytes = haystack.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = haystack[offset..].find(needle) {
+        let abs = offset + pos;
+        let end = abs + needle.len();
+        let left_ok = abs == 0 || !is_ident_byte(bytes[abs - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok && right_ok {
+            return true;
+        }
+        offset = abs + 1;
+    }
+    false
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+fn extract_json_object(text: &str) -> Option<&str> {
+    let start = text.find('{')?;
+    let end = text.rfind('}')?;
+    if end > start {
+        Some(&text[start..=end])
+    } else {
+        None
+    }
+}
+
+fn parse_coordinate_plan(raw: &str, members: &[Arc<dyn Member>]) -> Option<Vec<PlannedAssignment>> {
+    let json_str = extract_json_object(raw)?;
+    let val: serde_json::Value = serde_json::from_str(json_str).ok()?;
+    let arr = val.get("assignments")?.as_array()?;
+    let mut assignments = Vec::new();
+    for item in arr {
+        let mid = item.get("member_id")?.as_str()?.trim();
+        let task = item.get("task")?.as_str()?.trim();
+        if task.is_empty() {
+            continue;
+        }
+        if let Some(m) = members.iter().find(|m| m.id().eq_ignore_ascii_case(mid)) {
+            assignments.push(PlannedAssignment {
+                member_id: m.id().to_string(),
+                task: task.to_string(),
+            });
+        }
+    }
+    if assignments.is_empty() {
+        None
+    } else {
+        Some(assignments)
+    }
 }
 
 async fn run_route(
@@ -461,7 +1126,7 @@ async fn run_route(
     input: &RunInput,
     team_budget: &BudgetTracker,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<RunOutput, RagoError> {
+) -> Result<TeamExecResult, RagoError> {
     let chosen_id = if let Some(router) = &team.router {
         router(input, &team.members)
     } else if let Some(leader) = &team.leader {
@@ -475,21 +1140,22 @@ async fn run_route(
             member_list.join(", "),
             input.message
         );
-        let lctx = derive_child_context(
+        let lctx = derive_child_context_with_options(
             parent_ctx,
             team.allowed_capabilities.as_ref(),
             leader.capabilities(),
             team_budget,
             team.max_nesting_depth,
+            ContextMode::Isolated,
+            1,
         )?;
         let decision = leader.run(lctx, RunInput::new(prompt)).await?;
         charge_child_output(team_budget, &decision)?;
-        let raw = decision.text.trim().to_string();
-        team.members
-            .iter()
-            .find(|m| raw.contains(m.id()))
-            .map(|m| m.id().to_string())
-            .unwrap_or_else(|| team.members[0].id().to_string())
+        resolve_route_member(
+            &decision.text,
+            &team.members,
+            team.default_route_member.as_deref(),
+        )?
     } else {
         team.members[0].id().to_string()
     };
@@ -498,24 +1164,57 @@ async fn run_route(
         RagoError::InvalidSpec(format!("router selected unknown member '{chosen_id}'"))
     })?;
 
-    let child_ctx = derive_child_context(
+    let child_ctx = derive_child_context_with_options(
         parent_ctx,
         team.allowed_capabilities.as_ref(),
         target.capabilities(),
         team_budget,
         team.max_nesting_depth,
+        team.context_mode,
+        1,
     )?;
     let child_input = build_child_input(team.context_mode, input, input.message.clone());
-    let out = run_member_forwarding_events(&parent_ctx.run_id, &target, child_ctx, child_input, tx)
-        .await?;
-    charge_child_output(team_budget, &out)?;
-
-    let _ = tx
-        .send(Ok(RunEvent::TextDelta {
-            text: out.text.clone(),
-        }))
-        .await;
-    Ok(out)
+    match run_member_with_retry(
+        &parent_ctx.run_id,
+        &target,
+        child_ctx,
+        child_input,
+        team.failure_policy,
+        tx,
+    )
+    .await?
+    {
+        ChildMemberOutcome::Completed(mut out) => {
+            charge_child_output(team_budget, &out)?;
+            let eff_taint = parent_ctx.taint.max(extract_output_taint(&out));
+            out.metadata
+                .insert("rago.taint".to_string(), json!(eff_taint));
+            let _ = tx
+                .send(Ok(RunEvent::TextDelta {
+                    text: out.text.clone(),
+                }))
+                .await;
+            Ok(TeamExecResult::Completed(out))
+        }
+        ChildMemberOutcome::Paused(paused) => {
+            let state = TeamCheckpointState {
+                mode: "route".to_string(),
+                original_input: input.clone(),
+                paused_member_id: target.id().to_string(),
+                child_checkpoint_id: paused.checkpoint_id.clone(),
+                completed_reports: Vec::new(),
+                remaining_assignments: Vec::new(),
+                total_usage: TokenUsage::default(),
+                total_turns: 0,
+                effective_taint: parent_ctx.taint,
+            };
+            let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
+            Ok(TeamExecResult::Paused {
+                checkpoint_id: cp_id,
+                paused,
+            })
+        }
+    }
 }
 
 async fn run_coordinate(
@@ -524,34 +1223,138 @@ async fn run_coordinate(
     input: &RunInput,
     team_budget: &BudgetTracker,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<RunOutput, RagoError> {
+) -> Result<TeamExecResult, RagoError> {
     let mut total_usage = TokenUsage::default();
     let mut total_turns = 0u32;
-    let mut worker_reports = Vec::new();
+    let mut effective_taint = parent_ctx.taint;
 
-    for member in &team.members {
-        let child_ctx = derive_child_context(
+    // #36: Leader-planned coordination: ask leader to pick needed members & write tailored tasks.
+    let assignments: Vec<PlannedAssignment> = if team.coordinate_strategy
+        == CoordinateStrategy::LeaderPlanned
+        && let Some(leader) = &team.leader
+    {
+        let roster: Vec<String> = team
+            .members
+            .iter()
+            .map(|m| format!("- id='{}', name='{}'", m.id(), m.name()))
+            .collect();
+        let plan_prompt = format!(
+            "You are the team leader. Available members:\n{}\n\nUser request:\n{}\n\nSelect ONLY the members needed and assign each a specific subtask. Reply with JSON: {{\"assignments\": [{{\"member_id\": \"...\", \"task\": \"...\"}}]}}",
+            roster.join("\n"),
+            input.message
+        );
+        let lctx = derive_child_context_with_options(
+            parent_ctx,
+            team.allowed_capabilities.as_ref(),
+            leader.capabilities(),
+            team_budget,
+            team.max_nesting_depth,
+            ContextMode::Isolated,
+            1,
+        )?;
+        let plan_out = leader.run(lctx, RunInput::new(plan_prompt)).await?;
+        charge_child_output(team_budget, &plan_out)?;
+        total_usage.add_assign(plan_out.usage);
+        total_turns = total_turns.saturating_add(plan_out.turns);
+
+        if let Some(planned) = parse_coordinate_plan(&plan_out.text, &team.members) {
+            planned
+        } else {
+            // Graceful fallback when model replies without JSON plan
+            team.members
+                .iter()
+                .map(|m| PlannedAssignment {
+                    member_id: m.id().to_string(),
+                    task: format!("Subtask for {} ({}):\n{}", m.id(), m.name(), input.message),
+                })
+                .collect()
+        }
+    } else {
+        team.members
+            .iter()
+            .map(|m| PlannedAssignment {
+                member_id: m.id().to_string(),
+                task: format!("Subtask for {} ({}):\n{}", m.id(), m.name(), input.message),
+            })
+            .collect()
+    };
+
+    let mut completed_reports: Vec<(String, String)> = Vec::new();
+    let mut partial_errors: BTreeMap<String, String> = BTreeMap::new();
+    let allow_partial = matches!(
+        team.failure_policy,
+        FailurePolicy::ContinuePartial
+            | FailurePolicy::Retry {
+                continue_on_exhausted: true,
+                ..
+            }
+    );
+
+    for (idx, assign) in assignments.iter().enumerate() {
+        let Some(member) = team.member(&assign.member_id) else {
+            continue;
+        };
+        let mut child_ctx = derive_child_context_with_options(
             parent_ctx,
             team.allowed_capabilities.as_ref(),
             member.capabilities(),
             team_budget,
             team.max_nesting_depth,
+            team.context_mode,
+            1,
         )?;
-        let brief = format!(
-            "Subtask for {} ({}):\n{}",
-            member.id(),
-            member.name(),
-            input.message
-        );
-        let child_input = build_child_input(team.context_mode, input, brief);
-        let out =
-            run_member_forwarding_events(&parent_ctx.run_id, member, child_ctx, child_input, tx)
-                .await?;
-        charge_child_output(team_budget, &out)?;
-        total_usage.add_assign(out.usage);
-        total_turns = total_turns.saturating_add(out.turns);
-        worker_reports.push(format!("[{}]: {}", member.id(), out.text));
+        child_ctx.elevate_taint(effective_taint);
+        let child_input = build_child_input(team.context_mode, input, assign.task.clone());
+        match run_member_with_retry(
+            &parent_ctx.run_id,
+            &member,
+            child_ctx,
+            child_input,
+            team.failure_policy,
+            tx,
+        )
+        .await
+        {
+            Ok(ChildMemberOutcome::Completed(out)) => {
+                charge_child_output(team_budget, &out)?;
+                total_usage.add_assign(out.usage);
+                total_turns = total_turns.saturating_add(out.turns);
+                effective_taint = effective_taint.max(extract_output_taint(&out));
+                completed_reports.push((member.id().to_string(), out.text));
+            }
+            Ok(ChildMemberOutcome::Paused(paused)) => {
+                let state = TeamCheckpointState {
+                    mode: "coordinate".to_string(),
+                    original_input: input.clone(),
+                    paused_member_id: member.id().to_string(),
+                    child_checkpoint_id: paused.checkpoint_id.clone(),
+                    completed_reports,
+                    remaining_assignments: assignments[idx + 1..].to_vec(),
+                    total_usage,
+                    total_turns,
+                    effective_taint,
+                };
+                let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
+                return Ok(TeamExecResult::Paused {
+                    checkpoint_id: cp_id,
+                    paused,
+                });
+            }
+            Err(err) => {
+                if allow_partial {
+                    partial_errors.insert(member.id().to_string(), err.to_string());
+                    completed_reports.push((member.id().to_string(), format!("ERROR: {err}")));
+                } else {
+                    return Err(err);
+                }
+            }
+        }
     }
+
+    let worker_reports: Vec<String> = completed_reports
+        .iter()
+        .map(|(id, text)| format!("[{id}]: {text}"))
+        .collect();
 
     let final_text = if let Some(leader) = &team.leader {
         let synth_prompt = format!(
@@ -559,25 +1362,52 @@ async fn run_coordinate(
             input.message,
             worker_reports.join("\n")
         );
-        let leader_ctx = derive_child_context(
+        let mut lctx = derive_child_context_with_options(
             parent_ctx,
             team.allowed_capabilities.as_ref(),
             leader.capabilities(),
             team_budget,
             team.max_nesting_depth,
+            team.context_mode,
+            1,
         )?;
-        let synth = run_member_forwarding_events(
+        lctx.elevate_taint(effective_taint);
+        match run_member_with_retry(
             &parent_ctx.run_id,
             leader,
-            leader_ctx,
+            lctx,
             RunInput::new(synth_prompt),
+            team.failure_policy,
             tx,
         )
-        .await?;
-        charge_child_output(team_budget, &synth)?;
-        total_usage.add_assign(synth.usage);
-        total_turns = total_turns.saturating_add(synth.turns);
-        synth.text
+        .await?
+        {
+            ChildMemberOutcome::Completed(synth) => {
+                charge_child_output(team_budget, &synth)?;
+                total_usage.add_assign(synth.usage);
+                total_turns = total_turns.saturating_add(synth.turns);
+                effective_taint = effective_taint.max(extract_output_taint(&synth));
+                synth.text
+            }
+            ChildMemberOutcome::Paused(paused) => {
+                let state = TeamCheckpointState {
+                    mode: "route".to_string(),
+                    original_input: input.clone(),
+                    paused_member_id: leader.id().to_string(),
+                    child_checkpoint_id: paused.checkpoint_id.clone(),
+                    completed_reports,
+                    remaining_assignments: Vec::new(),
+                    total_usage,
+                    total_turns,
+                    effective_taint,
+                };
+                let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
+                return Ok(TeamExecResult::Paused {
+                    checkpoint_id: cp_id,
+                    paused,
+                });
+            }
+        }
     } else {
         worker_reports.join("\n\n")
     };
@@ -588,7 +1418,13 @@ async fn run_coordinate(
         }))
         .await;
 
-    Ok(RunOutput {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("rago.taint".to_string(), json!(effective_taint));
+    if !partial_errors.is_empty() {
+        metadata.insert("rago.partial_errors".to_string(), json!(partial_errors));
+    }
+
+    Ok(TeamExecResult::Completed(RunOutput {
         run_id: parent_ctx.run_id.clone(),
         text: final_text.clone(),
         usage: total_usage,
@@ -597,8 +1433,8 @@ async fn run_coordinate(
             Message::user(input.message.clone()),
             Message::assistant(final_text),
         ],
-        metadata: BTreeMap::new(),
-    })
+        metadata,
+    }))
 }
 
 async fn run_tasks(
@@ -607,7 +1443,7 @@ async fn run_tasks(
     input: &RunInput,
     team_budget: &BudgetTracker,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<RunOutput, RagoError> {
+) -> Result<TeamExecResult, RagoError> {
     let run_key = parent_ctx.run_id.clone();
     let board = if let Some(shared) = &team.shared_task_board {
         // S11: Initialize a fresh isolated board scoped strictly to this run_id!
@@ -633,16 +1469,30 @@ async fn run_tasks(
 
     let mut total_usage = TokenUsage::default();
     let mut total_turns = 0u32;
+    let mut effective_taint = parent_ctx.taint;
+    let mut partial_errors: BTreeMap<String, String> = BTreeMap::new();
+    let allow_partial = matches!(
+        team.failure_policy,
+        FailurePolicy::ContinuePartial
+            | FailurePolicy::Retry {
+                continue_on_exhausted: true,
+                ..
+            }
+    );
 
     while !board.all_finished_for_run(&run_key).await {
         let wave = board.ready_tasks_for_run(&run_key).await;
         if wave.is_empty() {
+            if allow_partial && !partial_errors.is_empty() {
+                break;
+            }
             return Err(RagoError::Internal(
                 "TaskBoard deadlocked with unresolved dependencies".to_string(),
             ));
         }
 
-        let mut futs = Vec::with_capacity(wave.len());
+        let fanout = wave.len().max(1);
+        let mut futs = Vec::with_capacity(fanout);
         for (idx, task) in wave.into_iter().enumerate() {
             board.mark_claimed_for_run(&run_key, &task.id).await;
             let member = task
@@ -651,17 +1501,19 @@ async fn run_tasks(
                 .and_then(|id| team.member(id))
                 .unwrap_or_else(|| Arc::clone(&team.members[idx % team.members.len()]));
 
-            let mut child_ctx = derive_child_context(
+            let mut child_ctx = derive_child_context_with_options(
                 parent_ctx,
                 team.allowed_capabilities.as_ref(),
                 member.capabilities(),
                 team_budget,
                 team.max_nesting_depth,
+                team.context_mode,
+                fanout,
             )?;
-            child_ctx.metadata.insert(
-                crate::tasks::TEAM_RUN_ID_KEY.to_string(),
-                serde_json::json!(run_key),
-            );
+            child_ctx.elevate_taint(effective_taint);
+            child_ctx
+                .metadata
+                .insert(crate::tasks::TEAM_RUN_ID_KEY.to_string(), json!(run_key));
 
             let dep_ctx = board.dependency_context_for_run(&run_key, &task).await;
             let brief = if dep_ctx.is_empty() {
@@ -675,34 +1527,66 @@ async fn run_tasks(
             let child_input = build_child_input(team.context_mode, input, brief);
             let parent_id = parent_ctx.run_id.clone();
             let tx_clone = tx.clone();
+            let policy = team.failure_policy;
 
             futs.push(async move {
-                let res = run_member_forwarding_events(
+                let mid = member.id().to_string();
+                let res = run_member_with_retry(
                     &parent_id,
                     &member,
                     child_ctx,
                     child_input,
+                    policy,
                     &tx_clone,
                 )
                 .await;
-                (task.id, res)
+                (task.id, mid, res)
             });
         }
 
         let wave_results = join_all(futs).await;
-        for (task_id, res) in wave_results {
+        for (task_id, member_id, res) in wave_results {
             match res {
-                Ok(out) => {
+                Ok(ChildMemberOutcome::Completed(out)) => {
                     charge_child_output(team_budget, &out)?;
                     total_usage.add_assign(out.usage);
                     total_turns = total_turns.saturating_add(out.turns);
+                    effective_taint = effective_taint.max(extract_output_taint(&out));
                     board.mark_done_for_run(&run_key, &task_id, out.text).await;
+                }
+                Ok(ChildMemberOutcome::Paused(paused)) => {
+                    let completed_reports: Vec<(String, String)> = board
+                        .items_for_run(&run_key)
+                        .await
+                        .into_iter()
+                        .filter_map(|t| t.output.map(|o| (t.id, o)))
+                        .collect();
+                    let state = TeamCheckpointState {
+                        mode: "tasks".to_string(),
+                        original_input: input.clone(),
+                        paused_member_id: member_id,
+                        child_checkpoint_id: paused.checkpoint_id.clone(),
+                        completed_reports,
+                        remaining_assignments: Vec::new(),
+                        total_usage,
+                        total_turns,
+                        effective_taint,
+                    };
+                    let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
+                    return Ok(TeamExecResult::Paused {
+                        checkpoint_id: cp_id,
+                        paused,
+                    });
                 }
                 Err(err) => {
                     board
                         .mark_failed_for_run(&run_key, &task_id, err.to_string())
                         .await;
-                    return Err(err);
+                    if allow_partial {
+                        partial_errors.insert(task_id, err.to_string());
+                    } else {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -722,7 +1606,13 @@ async fn run_tasks(
         }))
         .await;
 
-    Ok(RunOutput {
+    let mut metadata = BTreeMap::new();
+    metadata.insert("rago.taint".to_string(), json!(effective_taint));
+    if !partial_errors.is_empty() {
+        metadata.insert("rago.partial_errors".to_string(), json!(partial_errors));
+    }
+
+    Ok(TeamExecResult::Completed(RunOutput {
         run_id: parent_ctx.run_id.clone(),
         text: summary.clone(),
         usage: total_usage,
@@ -731,8 +1621,8 @@ async fn run_tasks(
             Message::user(input.message.clone()),
             Message::assistant(summary),
         ],
-        metadata: BTreeMap::new(),
-    })
+        metadata,
+    }))
 }
 
 /// Builds `Team` instances declaratively from `TeamSpec` (YAML/JSON/DB).

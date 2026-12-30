@@ -3346,12 +3346,14 @@ name = "rago-team"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures",
  "rago-agent",
  "rago-core",
  "rago-macros",
  "rago-provider",
  "rago-security",
+ "rago-storage",
  "schemars",
  "serde",
  "serde_json",
@@ -3365,11 +3367,13 @@ dependencies = [
 name = "rago-workflow"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "chrono",
  "futures",
  "rago-agent",
  "rago-core",
  "rago-provider",
+ "rago-security",
  "rago-storage",
  "serde",
  "serde_json",

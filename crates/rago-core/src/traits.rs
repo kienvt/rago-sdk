@@ -67,6 +67,22 @@ pub trait Member: Send + Sync {
         ctx: RunContext,
         input: RunInput,
     ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError>;
+
+    /// Resumes a paused HITL checkpoint belonging to this member (`decision` is
+    /// `"approve_once"`, `"approve_session"`, or `"deny"`). Enables Team, Swarm,
+    /// and Workflow orchestrators to pause and resume child members transparently (#31).
+    async fn resume_approval_stream(
+        &self,
+        _ctx: RunContext,
+        _checkpoint_id: &str,
+        _decision: &str,
+        _feedback: Option<String>,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        Err(RagoError::InvalidSpec(format!(
+            "member '{}' does not support HITL checkpoint resume",
+            self.id()
+        )))
+    }
 }
 
 /// Pluggable RAG retriever invoked automatically before model generation, allowing external

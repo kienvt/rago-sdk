@@ -742,6 +742,27 @@ impl Member for Agent {
 
         Ok(stream.boxed())
     }
+
+    async fn resume_approval_stream(
+        &self,
+        ctx: RunContext,
+        checkpoint_id: &str,
+        decision: &str,
+        feedback: Option<String>,
+    ) -> Result<BoxStream<'static, Result<RunEvent, RagoError>>, RagoError> {
+        let parsed = match decision {
+            "approve_once" => ApprovalDecision::ApproveOnce,
+            "approve_session" => ApprovalDecision::ApproveSession,
+            "deny" => ApprovalDecision::Deny,
+            other => {
+                return Err(RagoError::InvalidSpec(format!(
+                    "unsupported approval decision '{other}'"
+                )));
+            }
+        };
+        self.resume_stream_with_feedback(ctx, checkpoint_id, parsed, feedback)
+            .await
+    }
 }
 
 async fn execute_fresh_loop(
@@ -1923,7 +1944,16 @@ async fn execute_approved_tool_batch(
     messages: &mut Vec<Message>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
-    let ctx_snapshot = ctx.clone();
+    let mut ctx_snapshot = ctx.clone();
+    // #35: Provide sanitized recent conversation history so `DelegateToMemberTool` in
+    // `ContextMode::Shared` can pass parent context to delegated sub-agents.
+    if !messages.is_empty()
+        && let Ok(hist_val) = serde_json::to_value(&*messages)
+    {
+        ctx_snapshot
+            .metadata
+            .insert("rago.parent_history".to_string(), hist_val);
+    }
     let pii_unmask_allowlist = agent.spec.guardian.pii_unmask_tools.clone();
     let tool_timeout = agent.tool_timeout;
     let futs = batch.iter().map(|tc| {
