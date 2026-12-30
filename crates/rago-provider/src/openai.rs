@@ -13,9 +13,11 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::retry::RetryPolicy;
+use crate::retry::{RetryPolicy, parse_retry_after};
 use crate::schema::normalize_strict_json_schema;
-use crate::scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
+use crate::scrub::{
+    is_retryable_status, scrub_http_response, scrub_http_status, scrub_transport_error,
+};
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com";
 
@@ -185,14 +187,19 @@ impl OpenAiResponsesModel {
                         return Ok(resp);
                     }
                     if is_retryable_status(status) && attempt < self.config.retry.max_retries {
-                        if !self.config.retry.sleep_before_retry(attempt, cancel).await {
+                        let retry_after = parse_retry_after(resp.headers());
+                        if !self
+                            .config
+                            .retry
+                            .sleep_before_retry_with_hint(attempt, retry_after, cancel)
+                            .await
+                        {
                             return Err(RagoError::Cancelled);
                         }
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    // Intentionally discard raw body & headers to prevent vendor/secret leakage.
-                    return Err(scrub_http_status(status));
+                    return Err(scrub_http_response("openai", resp).await);
                 }
                 Err(err) => {
                     let retryable = matches!(

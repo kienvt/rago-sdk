@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,10 +10,11 @@ use rago_core::{
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::retry::RetryPolicy;
-use crate::scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
+use crate::retry::{RetryPolicy, parse_retry_after};
+use crate::scrub::{is_retryable_status, scrub_http_response, scrub_transport_error};
 
 /// Configuration for native Google Gemini REST API (`generateContent`, `streamGenerateContent`, `batchEmbedContents`).
 /// Passes credentials strictly via the `x-goog-api-key` header (NEVER in URL query strings).
@@ -133,6 +135,17 @@ impl GeminiModel {
             system_parts.push(json!({ "text": instr }));
         }
 
+        // #111: Build `call_id -> tool_name` lookup across conversation history so Gemini
+        // `functionResponse.name` always carries the real function name rather than `call_id`!
+        let mut call_id_to_name: HashMap<String, String> = HashMap::new();
+        for msg in &req.messages {
+            for part in &msg.content {
+                if let ContentPart::ToolCall(tc) = part {
+                    call_id_to_name.insert(tc.call_id.clone(), tc.name.clone());
+                }
+            }
+        }
+
         let mut contents: Vec<Value> = Vec::new();
         for msg in &req.messages {
             if msg.role == Role::System {
@@ -142,7 +155,7 @@ impl GeminiModel {
                 }
                 continue;
             }
-            if let Some(encoded) = encode_gemini_message(msg) {
+            if let Some(encoded) = encode_gemini_message(msg, &call_id_to_name) {
                 contents.push(encoded);
             }
         }
@@ -247,12 +260,18 @@ impl GeminiModel {
                 return Ok(resp);
             }
             if is_retryable_status(status) && attempt < self.cfg.retry.max_retries {
-                if !self.cfg.retry.sleep_before_retry(attempt, cancel).await {
+                let retry_after = parse_retry_after(resp.headers());
+                if !self
+                    .cfg
+                    .retry
+                    .sleep_before_retry_with_hint(attempt, retry_after, cancel)
+                    .await
+                {
                     return Err(RagoError::Cancelled);
                 }
                 continue;
             }
-            return Err(scrub_http_status(status));
+            return Err(scrub_http_response("gemini", resp).await);
         }
         Err(RagoError::provider(
             ProviderErrorCode::UpstreamUnavailable,
@@ -312,7 +331,8 @@ impl Model for GeminiModel {
         tokio::spawn(async move {
             let mut stream = byte_stream;
             let mut usage = TokenUsage::default();
-            let mut call_counter = 0usize;
+            let mut saw_finish_reason = false;
+            let mut saw_tool_call = false;
 
             loop {
                 let next_item = tokio::select! {
@@ -361,6 +381,7 @@ impl Model for GeminiModel {
                     .and_then(Value::as_str)
                     && !fr.is_empty()
                 {
+                    saw_finish_reason = true;
                     let _ = tx
                         .send(Ok(ModelStreamChunk::FinishReason(fr.to_string())))
                         .await;
@@ -386,6 +407,19 @@ impl Model for GeminiModel {
                     .and_then(Value::as_array)
                 {
                     for part in parts {
+                        // #106: Capture Gemini 2.5/3 `thoughtSignature` (present on thought or
+                        // functionCall parts) for multi-turn tool-call round-tripping!
+                        if let Some(sig) = part
+                            .get("thoughtSignature")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            && tx
+                                .send(Ok(ModelStreamChunk::ThinkingSignature(sig.to_string())))
+                                .await
+                                .is_err()
+                        {
+                            return;
+                        }
                         let is_thought = part
                             .get("thought")
                             .and_then(Value::as_bool)
@@ -402,17 +436,22 @@ impl Model for GeminiModel {
                                 return;
                             }
                         } else if let Some(fc) = part.get("functionCall") {
-                            call_counter += 1;
+                            saw_tool_call = true;
                             let name = fc
                                 .get("name")
                                 .and_then(Value::as_str)
                                 .unwrap_or_default()
                                 .to_string();
+                            // #105: Always generate globally unique call_id via UUID v4 so multi-turn
+                            // conversations never collide on `gemini_call_1`!
                             let call_id = fc
                                 .get("id")
                                 .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
                                 .map(String::from)
-                                .unwrap_or_else(|| format!("gemini_call_{call_counter}"));
+                                .unwrap_or_else(|| {
+                                    format!("gemini_call_{}", Uuid::new_v4().simple())
+                                });
                             let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                             if tx
                                 .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
@@ -428,6 +467,17 @@ impl Model for GeminiModel {
                         }
                     }
                 }
+            }
+
+            // #104: Detect truncated SSE streams terminating without `finishReason`!
+            if !saw_finish_reason && !saw_tool_call {
+                let _ = tx
+                    .send(Err(RagoError::provider(
+                        ProviderErrorCode::StreamInterrupted,
+                        "model SSE stream terminated without finishReason",
+                    )))
+                    .await;
+                return;
             }
 
             let _ = tx.send(Ok(ModelStreamChunk::Usage(usage))).await;
@@ -539,7 +589,7 @@ impl EmbeddingModel for GeminiEmbeddingModel {
             .map_err(|e| scrub_transport_error(&e))?;
 
         if !resp.status().is_success() {
-            return Err(scrub_http_status(resp.status().as_u16()));
+            return Err(scrub_http_response("gemini-embed", resp).await);
         }
         let raw: Value = resp.json().await.map_err(|_| {
             RagoError::provider(
@@ -574,12 +624,26 @@ impl EmbeddingModel for GeminiEmbeddingModel {
     }
 }
 
-fn encode_gemini_message(msg: &Message) -> Option<Value> {
+fn encode_gemini_message(
+    msg: &Message,
+    call_id_to_name: &HashMap<String, String>,
+) -> Option<Value> {
     let role = match msg.role {
         Role::User | Role::Tool => "user",
         Role::Assistant => "model",
         Role::System => return None,
     };
+
+    // #106: Extract any Gemini 2.5/3 `thoughtSignature` recorded on this model turn so we attach
+    // it to the first `functionCall` part as required by the Gemini API!
+    let turn_thought_sig: Option<String> = msg.content.iter().find_map(|p| match p {
+        ContentPart::Thinking {
+            signature: Some(sig),
+            ..
+        } if !sig.is_empty() => Some(sig.clone()),
+        _ => None,
+    });
+    let mut attached_sig_to_call = false;
 
     let mut parts: Vec<Value> = Vec::new();
     for part in &msg.content {
@@ -587,8 +651,15 @@ fn encode_gemini_message(msg: &Message) -> Option<Value> {
             ContentPart::Text { text } if !text.is_empty() => {
                 parts.push(json!({ "text": text }));
             }
-            ContentPart::Thinking { text, .. } if !text.is_empty() => {
-                parts.push(json!({ "text": text, "thought": true }));
+            ContentPart::Thinking { text, signature } if !text.is_empty() => {
+                let mut obj = json!({ "text": text, "thought": true });
+                if let Some(sig) = signature
+                    && !sig.is_empty()
+                    && let Some(m) = obj.as_object_mut()
+                {
+                    m.insert("thoughtSignature".to_string(), json!(sig));
+                }
+                parts.push(obj);
             }
             ContentPart::Image {
                 url,
@@ -634,23 +705,36 @@ fn encode_gemini_message(msg: &Message) -> Option<Value> {
                 }
             }
             ContentPart::ToolCall(tc) => {
-                parts.push(json!({
+                let mut fc_part = json!({
                     "functionCall": {
                         "id": tc.call_id,
                         "name": tc.name,
                         "args": tc.arguments
                     }
-                }));
+                });
+                if !attached_sig_to_call
+                    && let Some(ref sig) = turn_thought_sig
+                    && let Some(m) = fc_part.as_object_mut()
+                {
+                    m.insert("thoughtSignature".to_string(), json!(sig));
+                    attached_sig_to_call = true;
+                }
+                parts.push(fc_part);
             }
             ContentPart::ToolResult {
                 call_id,
                 output,
                 is_error,
             } => {
+                // #111: Resolve actual function name from the matching prior ToolCall!
+                let fn_name = call_id_to_name
+                    .get(call_id)
+                    .map(String::as_str)
+                    .unwrap_or(call_id.as_str());
                 parts.push(json!({
                     "functionResponse": {
                         "id": call_id,
-                        "name": call_id,
+                        "name": fn_name,
                         "response": {
                             "content": output,
                             "is_error": is_error
@@ -675,7 +759,6 @@ fn parse_gemini_response(raw: &Value) -> Result<ModelResponse, RagoError> {
     let mut text = String::new();
     let mut thinking = String::new();
     let mut tool_calls = Vec::new();
-    let mut call_idx = 0usize;
 
     if let Some(parts) = raw
         .pointer("/candidates/0/content/parts")
@@ -693,7 +776,6 @@ fn parse_gemini_response(raw: &Value) -> Result<ModelResponse, RagoError> {
                     text.push_str(t);
                 }
             } else if let Some(fc) = part.get("functionCall") {
-                call_idx += 1;
                 let name = fc
                     .get("name")
                     .and_then(Value::as_str)
@@ -702,8 +784,9 @@ fn parse_gemini_response(raw: &Value) -> Result<ModelResponse, RagoError> {
                 let call_id = fc
                     .get("id")
                     .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
-                    .unwrap_or_else(|| format!("gemini_call_{call_idx}"));
+                    .unwrap_or_else(|| format!("gemini_call_{}", Uuid::new_v4().simple()));
                 let arguments = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 tool_calls.push(ToolCallRequest {
                     call_id,

@@ -19,7 +19,7 @@ pub mod openai;
 pub mod openai_compat;
 
 #[cfg(feature = "anthropic")]
-pub use anthropic::{AnthropicConfig, AnthropicMessagesModel};
+pub use anthropic::{AnthropicConfig, AnthropicMessagesModel, AnthropicThinkingMode};
 pub use fallback::FallbackModel;
 #[cfg(feature = "gemini")]
 pub use gemini::{GeminiConfig, GeminiEmbeddingModel, GeminiModel};
@@ -30,6 +30,8 @@ pub use openai_compat::{
     CompatApiMode, OpenAiCompatConfig, OpenAiCompatEmbeddingModel, OpenAiCompatModel,
 };
 pub use registry::{ApiKeyResolver, ModelFactory, ProviderRegistry};
-pub use retry::RetryPolicy;
+pub use retry::{RetryPolicy, parse_retry_after};
 pub use schema::{normalize_strict_json_schema, strip_null_optional_fields};
-pub use scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
+pub use scrub::{
+    is_retryable_status, scrub_http_response, scrub_http_status, scrub_transport_error,
+};

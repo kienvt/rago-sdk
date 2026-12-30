@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpOAuthConfig {
     pub client_id: String,
+    /// Optional OAuth 2.0 client secret enabling `grant_type=client_credentials` token acquisition.
+    #[serde(default, skip_serializing)]
+    pub client_secret: Option<String>,
     pub token_url: String,
     #[serde(default)]
     pub scopes: Vec<String>,
@@ -19,6 +22,10 @@ impl std::fmt::Debug for McpOAuthConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("McpOAuthConfig")
             .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("token_url", &self.token_url)
             .field("scopes", &self.scopes)
             .field(
@@ -190,12 +197,14 @@ mod tests {
     fn oauth_debug_redacts_access_token() {
         let oauth = McpOAuthConfig {
             client_id: "client-1".to_string(),
+            client_secret: Some("super-secret-client-secret".to_string()),
             token_url: "https://auth.example.com/token".to_string(),
             scopes: vec!["mcp:read".to_string()],
             access_token: Some("super-secret-oauth-token".to_string()),
         };
         let dbg = format!("{oauth:?}");
         assert!(!dbg.contains("super-secret-oauth-token"));
+        assert!(!dbg.contains("super-secret-client-secret"));
         assert!(dbg.contains("[REDACTED]"));
     }
 }

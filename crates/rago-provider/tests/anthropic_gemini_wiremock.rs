@@ -102,7 +102,8 @@ async fn anthropic_messages_non_stream_sse_thinking_tools_and_error_scrubbing() 
     assert_eq!(resp.text, "Đang tra cứu quy định.");
     assert_eq!(resp.tool_calls.len(), 1);
     assert_eq!(resp.tool_calls[0].name, "search_knowledge");
-    assert_eq!(resp.usage.prompt_tokens, 120);
+    // #108: prompt_tokens = input_tokens (120) + cache_read_input_tokens (80) = 200!
+    assert_eq!(resp.usage.prompt_tokens, 200);
     assert_eq!(resp.usage.completion_tokens, 45);
 
     // Streaming
@@ -187,7 +188,7 @@ async fn gemini_generate_stream_thinking_multimodal_and_embeddings_use_header_au
     // 2. SSE streamGenerateContent?alt=sse
     let sse_body = concat!(
         "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Đang nghĩ...\",\"thought\":true}]}}]}\n\n",
-        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Kết quả chuẩn xác.\"}]}}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":8}}\n\n"
+        "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"Kết quả chuẩn xác.\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":12,\"candidatesTokenCount\":8}}\n\n"
     );
     Mock::given(method("POST"))
         .and(path(

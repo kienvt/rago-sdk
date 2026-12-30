@@ -29,11 +29,11 @@ pub use traits::{
     load_checkpoint_verified, take_checkpoint_verified, verify_checkpoint_owner,
 };
 pub use types::{
-    AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,
-    ModelRequest, ModelResponse, ModelStreamChunk, Principal, ResponseFormat, RetrievedContext,
-    Role, RunCheckpoint, RunContext, RunInput, RunOutput, RunRecord, SessionOwner,
-    StructuredOutputSpec, TaintLevel, TokenUsage, ToolCallRequest, ToolCapability, ToolDefinition,
-    ToolOutput,
+    AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport,
+    MALFORMED_TOOL_ARGS_KEY, MemoryRecord, Message, ModelRequest, ModelResponse, ModelStreamChunk,
+    Principal, ResponseFormat, RetrievedContext, Role, RunCheckpoint, RunContext, RunInput,
+    RunOutput, RunRecord, SessionOwner, StructuredOutputSpec, TaintLevel, TokenUsage,
+    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
 };
 
 #[cfg(test)]

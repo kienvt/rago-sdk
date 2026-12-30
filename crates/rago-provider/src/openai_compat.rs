@@ -2,20 +2,22 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use base64::Engine;
 use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    ContentPart, EmbeddingModel, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk,
-    ProviderErrorCode, RagoError, ResponseFormat, Role, TokenUsage, ToolCallRequest,
+    ContentPart, EmbeddingModel, MALFORMED_TOOL_ARGS_KEY, Message, Model, ModelRequest,
+    ModelResponse, ModelStreamChunk, ProviderErrorCode, RagoError, ResponseFormat, Role,
+    TokenUsage, ToolCallRequest,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::retry::RetryPolicy;
+use crate::retry::{RetryPolicy, parse_retry_after};
 use crate::schema::normalize_strict_json_schema;
-use crate::scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
+use crate::scrub::{is_retryable_status, scrub_http_response, scrub_transport_error};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompatApiMode {
@@ -217,13 +219,19 @@ impl OpenAiCompatModel {
                         return Ok(resp);
                     }
                     if is_retryable_status(status) && attempt < self.config.retry.max_retries {
-                        if !self.config.retry.sleep_before_retry(attempt, cancel).await {
+                        let retry_after = parse_retry_after(resp.headers());
+                        if !self
+                            .config
+                            .retry
+                            .sleep_before_retry_with_hint(attempt, retry_after, cancel)
+                            .await
+                        {
                             return Err(RagoError::Cancelled);
                         }
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    return Err(scrub_http_status(status));
+                    return Err(scrub_http_response("openai-compat", resp).await);
                 }
                 Err(err) => {
                     let retryable = matches!(
@@ -423,12 +431,44 @@ fn encode_message_for_chat(msg: &Message, out: &mut Vec<Value>) {
                         ContentPart::File {
                             filename,
                             mime_type,
-                            ..
+                            base64,
+                            url,
                         } => {
-                            parts.push(json!({
-                                "type": "text",
-                                "text": format!("[Attached file: {filename} ({mime_type})]")
-                            }));
+                            // #102: Preserve actual file payloads instead of silently dropping them!
+                            if let Some(b64) = base64 {
+                                let is_text = mime_type.starts_with("text/")
+                                    || mime_type == "application/json"
+                                    || mime_type == "application/xml"
+                                    || mime_type == "application/x-yaml";
+                                if is_text
+                                    && let Ok(decoded_bytes) =
+                                        base64::engine::general_purpose::STANDARD.decode(b64)
+                                    && let Ok(decoded_str) = String::from_utf8(decoded_bytes)
+                                {
+                                    parts.push(json!({
+                                        "type": "text",
+                                        "text": format!("[Attached file: {filename} ({mime_type})]\n{decoded_str}")
+                                    }));
+                                } else {
+                                    parts.push(json!({
+                                        "type": "file",
+                                        "file": {
+                                            "filename": filename,
+                                            "file_data": format!("data:{mime_type};base64,{b64}")
+                                        }
+                                    }));
+                                }
+                            } else if let Some(u) = url {
+                                parts.push(json!({
+                                    "type": "text",
+                                    "text": format!("[Attached file: {filename} ({mime_type}) URL: {u}]")
+                                }));
+                            } else {
+                                parts.push(json!({
+                                    "type": "text",
+                                    "text": format!("[Attached file: {filename} ({mime_type})]")
+                                }));
+                            }
                         }
                         ContentPart::Thinking { .. }
                         | ContentPart::ToolCall(_)
@@ -457,7 +497,9 @@ fn encode_message_for_chat(msg: &Message, out: &mut Vec<Value>) {
             }
             let mut item = json!({ "role": "assistant" });
             if let Some(obj) = item.as_object_mut() {
-                if !text.is_empty() {
+                // #101: Always include `"content": ""` when neither text nor tool_calls are present
+                // so OpenAI/vLLM never reject `{"role": "assistant"}` with HTTP 400!
+                if !text.is_empty() || tool_calls.is_empty() {
                     obj.insert("content".to_string(), json!(text));
                 }
                 if !tool_calls.is_empty() {
@@ -581,12 +623,14 @@ impl Model for OpenAiCompatModel {
                     .and_then(|f| f.get("arguments"))
                     .and_then(Value::as_str)
                     .unwrap_or("{}");
-                let arguments = serde_json::from_str::<Value>(raw_args).map_err(|_| {
-                    RagoError::provider(
-                        ProviderErrorCode::InvalidResponse,
-                        "invalid tool arguments returned by compatible backend",
-                    )
-                })?;
+                // #99: Carry malformed JSON tool arguments as a recoverable sentinel so `Agent`
+                // returns a corrective ToolResult error back to the model instead of aborting!
+                let arguments = match serde_json::from_str::<Value>(raw_args) {
+                    Ok(v) => v,
+                    Err(e) => json!({
+                        MALFORMED_TOOL_ARGS_KEY: format!("malformed JSON tool arguments: {e}")
+                    }),
+                };
                 tool_calls.push(ToolCallRequest {
                     call_id,
                     name,
@@ -628,6 +672,7 @@ impl Model for OpenAiCompatModel {
             let mut pending_calls: HashMap<u64, PendingChatCall> = HashMap::new();
             let mut saw_done = false;
             let mut last_finish_reason: Option<String> = None;
+            let mut last_usage: Option<TokenUsage> = None;
 
             loop {
                 let next_evt = tokio::select! {
@@ -699,14 +744,12 @@ impl Model for OpenAiCompatModel {
                     return;
                 }
 
+                // #100: Overwrite with latest cumulative usage chunk and emit ONCE at stream end
+                // so providers reporting running totals on multiple SSE frames never over-count!
                 if let Some(usage) = data.get("usage")
                     && !usage.is_null()
-                    && tx
-                        .send(Ok(ModelStreamChunk::Usage(parse_chat_usage(Some(usage)))))
-                        .await
-                        .is_err()
                 {
-                    return;
+                    last_usage = Some(parse_chat_usage(Some(usage)));
                 }
 
                 if let Some(choice) = data
@@ -794,33 +837,33 @@ impl Model for OpenAiCompatModel {
                     } else {
                         call.arguments_buf.as_str()
                     };
-                    match serde_json::from_str::<Value>(raw) {
-                        Ok(arguments) => {
-                            if tx
-                                .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
-                                    call_id: call.call_id,
-                                    name: call.name,
-                                    arguments,
-                                })))
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                        Err(_) => {
-                            let _ = tx
-                                .send(Err(RagoError::provider(
-                                    ProviderErrorCode::InvalidResponse,
-                                    "malformed streamed tool arguments from compatible backend",
-                                )))
-                                .await;
-                            return;
-                        }
+                    // #99: On malformed JSON arguments, emit a recoverable sentinel ToolCallRequest
+                    // so `Agent` feeds a corrective error ToolResult back to the model!
+                    let arguments = match serde_json::from_str::<Value>(raw) {
+                        Ok(args) => args,
+                        Err(e) => json!({
+                            MALFORMED_TOOL_ARGS_KEY: format!("malformed JSON tool arguments: {e}")
+                        }),
+                    };
+                    if tx
+                        .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
+                            call_id: call.call_id,
+                            name: call.name,
+                            arguments,
+                        })))
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
             }
 
+            if let Some(u) = last_usage
+                && tx.send(Ok(ModelStreamChunk::Usage(u))).await.is_err()
+            {
+                return;
+            }
             let _ = tx.send(Ok(ModelStreamChunk::Done)).await;
         });
 
@@ -927,13 +970,19 @@ impl EmbeddingModel for OpenAiCompatEmbeddingModel {
                         break resp;
                     }
                     if is_retryable_status(status) && attempt < self.config.retry.max_retries {
-                        if !self.config.retry.sleep_before_retry(attempt, &cancel).await {
+                        let retry_after = parse_retry_after(resp.headers());
+                        if !self
+                            .config
+                            .retry
+                            .sleep_before_retry_with_hint(attempt, retry_after, &cancel)
+                            .await
+                        {
                             return Err(RagoError::Cancelled);
                         }
                         attempt = attempt.saturating_add(1);
                         continue;
                     }
-                    return Err(scrub_http_status(status));
+                    return Err(scrub_http_response("openai-compat-embed", resp).await);
                 }
                 Err(err) => {
                     let retryable = err.is_timeout() || err.is_connect();

@@ -1700,6 +1700,7 @@ async fn run_turns(
 
         let mut turn_text = String::new();
         let mut turn_thinking = String::new();
+        let mut turn_thinking_signature: Option<String> = None;
         let mut turn_tool_calls = Vec::new();
         let mut turn_usage = TokenUsage::default();
         let mut turn_finish_reason: Option<String> = None;
@@ -1750,6 +1751,14 @@ async fn run_turns(
                         stream_cancel.cancel();
                         ctx.cancel.cancel();
                         return Err(RagoError::Cancelled);
+                    }
+                }
+                ModelStreamChunk::ThinkingSignature(sig) => {
+                    if !sig.is_empty() {
+                        match &mut turn_thinking_signature {
+                            Some(existing) => existing.push_str(&sig),
+                            None => turn_thinking_signature = Some(sig),
+                        }
                     }
                 }
                 ModelStreamChunk::TextDelta(delta) => {
@@ -1938,13 +1947,27 @@ async fn run_turns(
             }
         }
 
-        // Record assistant turn containing text + tool calls.
+        // Record assistant turn containing thinking (+ signature for Anthropic #107 / Gemini #106),
+        // text, and tool calls.
         let stored_turn_text = if let Some(g) = &guardian {
             g.mask_text(&turn_text).await
         } else {
             turn_text.clone()
         };
         let mut stored_assistant_parts = Vec::new();
+        if !turn_thinking.is_empty() || turn_thinking_signature.is_some() {
+            let stored_thinking = if let Some(g) = &guardian
+                && !turn_thinking.is_empty()
+            {
+                g.mask_text(&turn_thinking).await
+            } else {
+                turn_thinking.clone()
+            };
+            stored_assistant_parts.push(ContentPart::Thinking {
+                text: stored_thinking,
+                signature: turn_thinking_signature,
+            });
+        }
         if !turn_text.is_empty() {
             stored_assistant_parts.push(ContentPart::Text {
                 text: stored_turn_text,
@@ -2132,6 +2155,23 @@ async fn evaluate_and_dispatch_tool_calls(
         .unwrap_or(false);
 
     for (idx, tc) in tool_calls.iter().enumerate() {
+        // #99 & #109: Intercept malformed JSON tool arguments BEFORE PolicyGate/HITL so the
+        // model receives a corrective ToolResult error and self-corrects on the next turn!
+        if let Some(parse_err) = tc
+            .arguments
+            .get(rago_core::MALFORMED_TOOL_ARGS_KEY)
+            .and_then(serde_json::Value::as_str)
+        {
+            immediate_denied.push((
+                tc.clone(),
+                format!(
+                    "Invalid JSON arguments for tool '{}': {parse_err}. Fix the JSON syntax and retry.",
+                    tc.name
+                ),
+            ));
+            continue;
+        }
+
         let caps = agent
             .tools
             .get(&tc.name)

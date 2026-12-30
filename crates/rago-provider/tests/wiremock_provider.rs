@@ -151,7 +151,7 @@ mod openai_tests {
 
         while let Some(item) = stream.next().await {
             match item.unwrap() {
-                ModelStreamChunk::ThinkingDelta(_) => {}
+                ModelStreamChunk::ThinkingDelta(_) | ModelStreamChunk::ThinkingSignature(_) => {}
                 ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                 ModelStreamChunk::ToolCall(tc) => calls.push(tc),
                 ModelStreamChunk::Usage(u) => total_tokens = u.total_tokens,

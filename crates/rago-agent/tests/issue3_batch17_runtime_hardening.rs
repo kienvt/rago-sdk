@@ -415,3 +415,69 @@ reason = "Confirm write"
         .unwrap();
     assert_eq!(out90.text, "Recovered after circuit breaker guidance!");
 }
+
+#[tokio::test]
+async fn i99_i106_i107_i109_agent_self_corrects_malformed_args_and_preserves_thinking_signature() {
+    use rago_core::{ContentPart, MALFORMED_TOOL_ARGS_KEY, ModelStreamChunk};
+
+    let model = Arc::new(MockModel::new("mock", "m1"));
+    // Turn 1: stream thinking + signature + malformed tool args sentinel!
+    model.push_stream(vec![
+        ModelStreamChunk::ThinkingDelta("Planning call...".to_string()),
+        ModelStreamChunk::ThinkingSignature("CRYPTO_SIG_106_107".to_string()),
+        ModelStreamChunk::ToolCall(ToolCallRequest {
+            call_id: "c_malformed".to_string(),
+            name: "search".to_string(),
+            arguments: json!({ MALFORMED_TOOL_ARGS_KEY: "unexpected EOF in JSON" }),
+        }),
+        ModelStreamChunk::Done,
+    ]);
+    // Turn 2: model sees corrective error & produces valid final text!
+    model.push_text("Self-corrected cleanly!");
+
+    let mut tools = ToolRegistry::new();
+    tools.register(SimpleTool {
+        name: "search".to_string(),
+        cap: ToolCapability::ReadFs,
+    });
+    let spec = AgentSpec::from_yaml_str(
+        "id: b18\nname: B18\ninstructions: test\nmodel:\n  provider: mock\n  model_id: m1\nguardian:\n  enabled: false\n",
+    )
+    .unwrap();
+    let agent = Agent::new(spec, model.clone(), tools, HookRegistry::new());
+    let out = agent
+        .run(RunContext::new(), RunInput::new("search please"))
+        .await
+        .unwrap();
+    assert_eq!(out.text, "Self-corrected cleanly!");
+
+    // Verify Turn 2 request preserved `ContentPart::Thinking { signature: Some("CRYPTO_SIG_106_107") }`
+    // AND sent an error `ToolResult` containing "unexpected EOF in JSON"!
+    let reqs = model.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let has_sig = reqs[1].messages.iter().any(|m| {
+        m.content.iter().any(|p| {
+            matches!(
+                p,
+                ContentPart::Thinking { signature: Some(s), .. } if s == "CRYPTO_SIG_106_107"
+            )
+        })
+    });
+    assert!(
+        has_sig,
+        "i106/i107: thinking signature must be preserved on assistant turn!"
+    );
+    let has_err_result = reqs[1].messages.iter().any(|m| {
+        m.content.iter().any(|p| {
+            matches!(
+                p,
+                ContentPart::ToolResult { call_id, output, is_error: true }
+                    if call_id == "c_malformed" && output.contains("unexpected EOF in JSON")
+            )
+        })
+    });
+    assert!(
+        has_err_result,
+        "i99/i109: malformed tool args must yield corrective error ToolResult!"
+    );
+}

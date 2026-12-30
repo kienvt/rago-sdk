@@ -124,6 +124,11 @@ impl Message {
     }
 }
 
+/// Reserved sentinel JSON key carried in `ToolCallRequest.arguments` when a provider driver
+/// receives syntactically malformed JSON tool arguments (#99, #109), enabling `Agent` to feed a
+/// corrective `ToolResult { is_error: true }` back to the model instead of crashing or running `{}`.
+pub const MALFORMED_TOOL_ARGS_KEY: &str = "__rago_malformed_tool_args_error";
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolCallRequest {
     pub call_id: String,
@@ -335,6 +340,9 @@ pub struct ModelResponse {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ModelStreamChunk {
     ThinkingDelta(String),
+    /// Cryptographic reasoning signature emitted by Anthropic (`signature_delta`, #107) or
+    /// Google Gemini 2.5/3 (`thoughtSignature`, #106) for multi-turn tool-call round-tripping.
+    ThinkingSignature(String),
     TextDelta(String),
     ToolCall(ToolCallRequest),
     Usage(TokenUsage),

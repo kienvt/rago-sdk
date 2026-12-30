@@ -1,7 +1,32 @@
 use std::time::Duration;
 
+use chrono::Utc;
 use rand::Rng;
+use reqwest::header::HeaderMap;
 use tokio_util::sync::CancellationToken;
+
+/// Parses an HTTP `Retry-After` header (delta-seconds or RFC 2822 HTTP-date) into a bounded `Duration`.
+pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
+    let raw = headers.get("retry-after")?.to_str().ok()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(Duration::from_secs(secs.min(60)));
+    }
+    if let Ok(secs_f) = raw.parse::<f64>()
+        && secs_f.is_finite()
+        && secs_f >= 0.0
+    {
+        return Some(Duration::from_secs_f64(secs_f.min(60.0)));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.with_timezone(&Utc) - Utc::now();
+        let ms = u64::try_from(delta.num_milliseconds().max(0)).unwrap_or(0);
+        return Some(Duration::from_millis(ms.min(60_000)));
+    }
+    None
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct RetryPolicy {
@@ -36,7 +61,22 @@ impl RetryPolicy {
     }
 
     pub async fn sleep_before_retry(&self, attempt: u32, cancel: &CancellationToken) -> bool {
-        let delay = self.backoff_delay(attempt);
+        self.sleep_before_retry_with_hint(attempt, None, cancel)
+            .await
+    }
+
+    /// Sleeps before retry, honoring an upstream HTTP `Retry-After` duration hint (capped at
+    /// `max(max_delay_ms, 60_000)` ms) when provided.
+    pub async fn sleep_before_retry_with_hint(
+        &self,
+        attempt: u32,
+        retry_after: Option<Duration>,
+        cancel: &CancellationToken,
+    ) -> bool {
+        let cap = Duration::from_millis(self.max_delay_ms.max(60_000));
+        let delay = retry_after
+            .map(|hint| hint.min(cap))
+            .unwrap_or_else(|| self.backoff_delay(attempt));
         tokio::select! {
             _ = cancel.cancelled() => false,
             _ = tokio::time::sleep(delay) => true,

@@ -386,6 +386,15 @@ impl GuardedSession {
                             }
                         }
                     }
+                    ModelStreamChunk::ThinkingSignature(sig) => {
+                        if tx
+                            .send(Ok(ModelStreamChunk::ThinkingSignature(sig)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     ModelStreamChunk::ToolCall(tc) => {
                         // Also check tool arguments for canary exfiltration attempts.
                         let serialized = tc.arguments.to_string();

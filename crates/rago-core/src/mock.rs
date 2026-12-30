@@ -121,6 +121,7 @@ impl Model for MockModel {
                 for chunk in chunks {
                     match chunk {
                         ModelStreamChunk::ThinkingDelta(t) => thinking.push_str(&t),
+                        ModelStreamChunk::ThinkingSignature(_) => {}
                         ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                         ModelStreamChunk::ToolCall(tc) => tool_calls.push(tc),
                         ModelStreamChunk::Usage(u) => usage.add_assign(u),

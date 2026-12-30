@@ -295,9 +295,19 @@ async fn spawn_rmcp_service(
             oauth,
         } => {
             let mut http_cfg = StreamableHttpClientTransportConfig::with_uri(url.clone());
-            let token = bearer_token
-                .clone()
-                .or_else(|| oauth.as_ref().and_then(|o| o.access_token.clone()));
+            let token = if let Some(tok) = bearer_token.clone() {
+                Some(tok)
+            } else if let Some(oauth_cfg) = oauth {
+                if let Some(tok) = oauth_cfg.access_token.clone() {
+                    Some(tok)
+                } else if oauth_cfg.client_secret.is_some() {
+                    Some(fetch_oauth_client_credentials_token(oauth_cfg, connect_timeout).await?)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             if let Some(tok) = token {
                 http_cfg = http_cfg.auth_header(tok);
             }
@@ -314,6 +324,63 @@ async fn spawn_rmcp_service(
                 })
         }
     }
+}
+
+/// Acquires an OAuth 2.0 bearer token using the `client_credentials` grant against `oauth.token_url`.
+pub async fn fetch_oauth_client_credentials_token(
+    oauth: &crate::config::McpOAuthConfig,
+    timeout: Duration,
+) -> Result<String, RagoError> {
+    let secret = oauth.client_secret.as_deref().ok_or_else(|| {
+        RagoError::InvalidSpec(
+            "MCP OAuth client_credentials flow requires client_secret".to_string(),
+        )
+    })?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout)
+        .build()
+        .map_err(|e| RagoError::Internal(format!("failed building OAuth HTTP client: {e}")))?;
+
+    let mut form: Vec<(&str, String)> = vec![
+        ("grant_type", "client_credentials".to_string()),
+        ("client_id", oauth.client_id.clone()),
+        ("client_secret", secret.to_string()),
+    ];
+    if !oauth.scopes.is_empty() {
+        form.push(("scope", oauth.scopes.join(" ")));
+    }
+
+    let resp = client
+        .post(&oauth.token_url)
+        .form(&form)
+        .send()
+        .await
+        .map_err(|e| RagoError::ToolExecution {
+            tool: "mcp_oauth".to_string(),
+            reason: format!("OAuth token endpoint request failed: {e}"),
+        })?;
+    if !resp.status().is_success() {
+        return Err(RagoError::ToolExecution {
+            tool: "mcp_oauth".to_string(),
+            reason: format!(
+                "OAuth token endpoint returned HTTP {}",
+                resp.status().as_u16()
+            ),
+        });
+    }
+    let body: Value = resp.json().await.map_err(|e| RagoError::ToolExecution {
+        tool: "mcp_oauth".to_string(),
+        reason: format!("OAuth token response JSON decode failed: {e}"),
+    })?;
+    body.get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| RagoError::ToolExecution {
+            tool: "mcp_oauth".to_string(),
+            reason: "OAuth token response missing access_token".to_string(),
+        })
 }
 
 fn extract_tool_result_text(result: &rmcp::model::CallToolResult) -> String {

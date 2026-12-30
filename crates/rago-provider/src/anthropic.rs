@@ -4,16 +4,25 @@ use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    ContentPart, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk, ProviderErrorCode,
-    RagoError, Role, TokenUsage, ToolCallRequest,
+    ContentPart, MALFORMED_TOOL_ARGS_KEY, Message, Model, ModelRequest, ModelResponse,
+    ModelStreamChunk, ProviderErrorCode, RagoError, ResponseFormat, Role, TokenUsage,
+    ToolCallRequest,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
-use crate::retry::RetryPolicy;
+use crate::retry::{RetryPolicy, parse_retry_after};
 use crate::schema::normalize_strict_json_schema;
-use crate::scrub::{is_retryable_status, scrub_http_status, scrub_transport_error};
+use crate::scrub::{is_retryable_status, scrub_http_response, scrub_transport_error};
+
+/// Extended thinking mode for Anthropic Claude models (supports Claude Opus 4.7+ `adaptive`
+/// thinking as well as explicit `enabled` token budgets).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnthropicThinkingMode {
+    Adaptive,
+    Enabled { budget_tokens: u32 },
+}
 
 /// Configuration for the native Anthropic Messages API (`/v1/messages`) driver.
 #[derive(Clone)]
@@ -23,6 +32,7 @@ pub struct AnthropicConfig {
     pub base_url: String,
     pub anthropic_version: String,
     pub thinking_budget_tokens: Option<u32>,
+    pub thinking_mode: Option<AnthropicThinkingMode>,
     pub enable_prompt_caching: bool,
     pub retry: RetryPolicy,
     pub timeout_secs: u64,
@@ -52,6 +62,7 @@ impl AnthropicConfig {
             base_url: "https://api.anthropic.com".to_string(),
             anthropic_version: "2023-06-01".to_string(),
             thinking_budget_tokens: None,
+            thinking_mode: None,
             enable_prompt_caching: true,
             retry: RetryPolicy::default(),
             timeout_secs: 120,
@@ -83,7 +94,19 @@ impl AnthropicConfig {
     }
 
     pub fn with_thinking_budget(mut self, budget_tokens: u32) -> Self {
-        self.thinking_budget_tokens = Some(budget_tokens.max(1024));
+        let clamped = budget_tokens.max(1024);
+        self.thinking_budget_tokens = Some(clamped);
+        self.thinking_mode = Some(AnthropicThinkingMode::Enabled {
+            budget_tokens: clamped,
+        });
+        self
+    }
+
+    /// Enables Claude Opus 4.7+ adaptive thinking (`thinking: { type: "adaptive" }`) and
+    /// automatically suppresses conflicting `temperature`/`top_p` sampling parameters.
+    pub fn with_adaptive_thinking(mut self) -> Self {
+        self.thinking_mode = Some(AnthropicThinkingMode::Adaptive);
+        self.thinking_budget_tokens = None;
         self
     }
 
@@ -184,20 +207,82 @@ impl AnthropicMessagesModel {
             if !system_blocks.is_empty() {
                 obj.insert("system".to_string(), Value::Array(system_blocks));
             }
+            let thinking_active =
+                self.cfg.thinking_mode.is_some() || self.cfg.thinking_budget_tokens.is_some();
             if let Some(temp) = req.temperature
-                && self.cfg.thinking_budget_tokens.is_none()
+                && !thinking_active
             {
                 obj.insert("temperature".to_string(), json!(temp));
             }
             if let Some(top_p) = req.top_p
-                && self.cfg.thinking_budget_tokens.is_none()
+                && !thinking_active
             {
                 obj.insert("top_p".to_string(), json!(top_p));
             }
-            if let Some(budget) = self.cfg.thinking_budget_tokens {
+            if let Some(mode) = self.cfg.thinking_mode {
+                match mode {
+                    AnthropicThinkingMode::Adaptive => {
+                        obj.insert("thinking".to_string(), json!({ "type": "adaptive" }));
+                    }
+                    AnthropicThinkingMode::Enabled { budget_tokens } => {
+                        obj.insert(
+                            "thinking".to_string(),
+                            json!({ "type": "enabled", "budget_tokens": budget_tokens }),
+                        );
+                    }
+                }
+            } else if let Some(budget) = self.cfg.thinking_budget_tokens {
                 obj.insert(
                     "thinking".to_string(),
                     json!({ "type": "enabled", "budget_tokens": budget }),
+                );
+            }
+            // #110: Map structured_output / response_format to Anthropic native `output_config.format`!
+            if let Some(ref fmt) = req.response_format {
+                match fmt {
+                    ResponseFormat::JsonSchema(spec) => {
+                        let mut schema = spec.schema.clone();
+                        if spec.strict {
+                            normalize_strict_json_schema(&mut schema);
+                        }
+                        obj.insert(
+                            "output_config".to_string(),
+                            json!({
+                                "format": {
+                                    "type": "json_schema",
+                                    "schema": schema
+                                }
+                            }),
+                        );
+                    }
+                    ResponseFormat::JsonObject => {
+                        obj.insert(
+                            "output_config".to_string(),
+                            json!({
+                                "format": {
+                                    "type": "json_schema",
+                                    "schema": { "type": "object", "additionalProperties": true }
+                                }
+                            }),
+                        );
+                    }
+                    ResponseFormat::Raw(raw) => {
+                        obj.insert("output_config".to_string(), json!({ "format": raw }));
+                    }
+                }
+            } else if let Some(ref spec) = req.structured_output {
+                let mut schema = spec.schema.clone();
+                if spec.strict {
+                    normalize_strict_json_schema(&mut schema);
+                }
+                obj.insert(
+                    "output_config".to_string(),
+                    json!({
+                        "format": {
+                            "type": "json_schema",
+                            "schema": schema
+                        }
+                    }),
                 );
             }
             if !req.tools.is_empty() {
@@ -266,12 +351,18 @@ impl AnthropicMessagesModel {
                 return Ok(resp);
             }
             if is_retryable_status(status) && attempt < self.cfg.retry.max_retries {
-                if !self.cfg.retry.sleep_before_retry(attempt, cancel).await {
+                let retry_after = parse_retry_after(resp.headers());
+                if !self
+                    .cfg
+                    .retry
+                    .sleep_before_retry_with_hint(attempt, retry_after, cancel)
+                    .await
+                {
                     return Err(RagoError::Cancelled);
                 }
                 continue;
             }
-            return Err(scrub_http_status(status));
+            return Err(scrub_http_response("anthropic", resp).await);
         }
         Err(RagoError::provider(
             ProviderErrorCode::UpstreamUnavailable,
@@ -378,9 +469,10 @@ impl Model for AnthropicMessagesModel {
                 match kind {
                     "message_start" => {
                         if let Some(u) = val.pointer("/message/usage") {
-                            usage.prompt_tokens =
-                                u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-                            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+                            // #108: Include Anthropic prompt-caching tokens in prompt_tokens!
+                            usage.prompt_tokens = extract_anthropic_input_tokens(u);
+                            usage.total_tokens =
+                                usage.prompt_tokens.saturating_add(usage.completion_tokens);
                         }
                     }
                     "content_block_start" => {
@@ -420,6 +512,22 @@ impl Model for AnthropicMessagesModel {
                                         break;
                                     }
                                 }
+                                Some("signature_delta") => {
+                                    // #107: Preserve cryptographic thinking signature for multi-turn
+                                    // extended-thinking tool calls!
+                                    if let Some(sig) =
+                                        delta.get("signature").and_then(Value::as_str)
+                                        && !sig.is_empty()
+                                        && tx
+                                            .send(Ok(ModelStreamChunk::ThinkingSignature(
+                                                sig.to_string(),
+                                            )))
+                                            .await
+                                            .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
                                 Some("input_json_delta") => {
                                     if let Some(pj) =
                                         delta.get("partial_json").and_then(Value::as_str)
@@ -435,8 +543,20 @@ impl Model for AnthropicMessagesModel {
                         if let (Some(call_id), Some(name)) =
                             (active_tool_id.take(), active_tool_name.take())
                         {
-                            let arguments: Value = serde_json::from_str(&active_tool_json)
-                                .unwrap_or_else(|_| json!({}));
+                            // #109: Never silently replace malformed JSON tool arguments with `{}`!
+                            // Empty string means zero-argument tool (`{}`); invalid non-empty JSON
+                            // emits the recoverable sentinel so `Agent` sends an error ToolResult.
+                            let raw = active_tool_json.trim();
+                            let arguments: Value = if raw.is_empty() {
+                                json!({})
+                            } else {
+                                match serde_json::from_str::<Value>(raw) {
+                                    Ok(v) => v,
+                                    Err(e) => json!({
+                                        MALFORMED_TOOL_ARGS_KEY: format!("malformed JSON tool arguments: {e}")
+                                    }),
+                                }
+                            };
                             active_tool_json.clear();
                             if tx
                                 .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
@@ -459,11 +579,16 @@ impl Model for AnthropicMessagesModel {
                                 .send(Ok(ModelStreamChunk::FinishReason(sr.to_string())))
                                 .await;
                         }
-                        if let Some(u) = val.get("usage")
-                            && let Some(out) = u.get("output_tokens").and_then(Value::as_u64)
-                        {
-                            usage.completion_tokens = out;
-                            usage.total_tokens = usage.prompt_tokens + usage.completion_tokens;
+                        if let Some(u) = val.get("usage") {
+                            let delta_in = extract_anthropic_input_tokens(u);
+                            if delta_in > 0 {
+                                usage.prompt_tokens = delta_in;
+                            }
+                            if let Some(out) = u.get("output_tokens").and_then(Value::as_u64) {
+                                usage.completion_tokens = out;
+                            }
+                            usage.total_tokens =
+                                usage.prompt_tokens.saturating_add(usage.completion_tokens);
                         }
                     }
                     "message_stop" => {
@@ -506,7 +631,9 @@ fn encode_anthropic_message(msg: &Message) -> Option<Value> {
             ContentPart::Text { text } if !text.is_empty() => {
                 blocks.push(json!({ "type": "text", "text": text }));
             }
-            ContentPart::Thinking { text, signature } if !text.is_empty() => {
+            ContentPart::Thinking { text, signature }
+                if !text.is_empty() || signature.is_some() =>
+            {
                 let mut b = json!({ "type": "thinking", "thinking": text });
                 if let Some(sig) = signature
                     && let Some(obj) = b.as_object_mut()
@@ -641,8 +768,8 @@ fn parse_anthropic_response(raw: &Value) -> Result<ModelResponse, RagoError> {
     }
 
     let prompt_tokens = raw
-        .pointer("/usage/input_tokens")
-        .and_then(Value::as_u64)
+        .get("usage")
+        .map(extract_anthropic_input_tokens)
         .unwrap_or(0);
     let completion_tokens = raw
         .pointer("/usage/output_tokens")
@@ -664,4 +791,22 @@ fn parse_anthropic_response(raw: &Value) -> Result<ModelResponse, RagoError> {
         tool_calls,
         usage,
     })
+}
+
+/// Computes total Anthropic input tokens including `cache_creation_input_tokens` and
+/// `cache_read_input_tokens` so `BudgetTracker` and usage accounting never under-count (#108).
+fn extract_anthropic_input_tokens(usage_obj: &Value) -> u64 {
+    let base = usage_obj
+        .get("input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_create = usage_obj
+        .get("cache_creation_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = usage_obj
+        .get("cache_read_input_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    base.saturating_add(cache_create).saturating_add(cache_read)
 }
