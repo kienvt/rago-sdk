@@ -1,6 +1,3 @@
-use std::hash::Hasher;
-
-use ahash::AHasher;
 use async_trait::async_trait;
 use rago_core::{EmbeddingModel, RagoError};
 
@@ -55,10 +52,15 @@ impl LocalHashEmbedder {
     }
 }
 
+/// Cross-platform deterministic FNV-1a 64-bit hash so vectors remain stable
+/// across process restarts, OSes, and CPU architectures.
 fn hash_to_index(bytes: &[u8], dims: usize) -> usize {
-    let mut hasher = AHasher::default();
-    hasher.write(bytes);
-    (hasher.finish() as usize) % dims
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (hash as usize) % dims
 }
 
 #[async_trait]
