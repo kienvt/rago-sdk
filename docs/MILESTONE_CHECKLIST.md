@@ -1,6 +1,7 @@
 # Rago SDK — Milestone Execution Checklist & Verification Gates (M1–M6)
 
 > Tài liệu theo dõi tiến độ từng task cho **Antigravity AI Agent** và đội ngũ kỹ sư. Đánh dấu `[x]` chỉ sau khi **cổng nghiệm thu (Exit Gate)** tương ứng chạy xanh 100%.
+> *(Ghi chú từ sau `v0.4.0`: `apps/rago-cli` và các external gateway plugins Telegram/Zalo đã được tách sang repo **[kienvt/rago-studio](https://github.com/kienvt/rago-studio)**.)*
 
 ---
 

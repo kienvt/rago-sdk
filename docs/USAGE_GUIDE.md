@@ -2,7 +2,7 @@
 
 Tài liệu này hướng dẫn cách sử dụng Rago SDK cho 4 kịch bản chính:
 1. [Nhúng Pure Headless SDK vào ứng dụng Rust](#1-sử-dụng-rago-như-pure-headless-rust-sdk)
-2. [Sử dụng Coding-Agent CLI & TUI (`apps/rago-cli`)](#2-sử-dụng-coding-agent-cli--tui-appsrago-cli)
+2. [Hệ sinh thái Ứng dụng: Coding-Agent CLI & Gateways (`RAGO Studio`)](#2-hệ-sinh-thái-ứng-dụng-coding-agent-cli--gateways-rago-studio)
 3. [Tích hợp Multi-Agent, StateGraph, Pre-Filtered RAG & External Gateways](#3-multi-agent-stategraph-rag--external-gateways)
 4. [Kích hoạt Enterprise & Gov-VN Compliance (Dual Toggle)](#4-kích-hoạt-enterprise--gov-vn-compliance-packs)
 
@@ -141,87 +141,19 @@ cargo run -p rago-examples --bin p1_sdk_upgrade_demo
 
 ---
 
-## 2. Sử dụng Coding-Agent CLI & TUI (`apps/rago-cli`)
+## 2. Hệ sinh thái Ứng dụng: Coding-Agent CLI & Gateways (`RAGO Studio`)
 
-`apps/rago-cli` là ứng dụng **Standalone Coding-Agent Harness** nằm tách biệt hoàn toàn khỏi lõi SDK.
+Ứng dụng Coding-Agent CLI/TUI (`apps/rago-cli`) và các External Chat Gateway Plugins (`rago-gateway-telegram`, `rago-gateway-zalo`) đã được tách sang repo sản phẩm riêng **[kienvt/rago-studio](https://github.com/kienvt/rago-studio)** (tiêu thụ trực tiếp `rago-sdk` như một dependency độc lập).
 
-### 2.1 Cài đặt & Khởi chạy
 ```bash
-# Cài lệnh `rago` vào ~/.cargo/bin
+# Cài đặt Rago CLI từ repo RAGO Studio:
+git clone https://github.com/kienvt/rago-studio.git
+cd rago-studio
 cargo install --path apps/rago-cli
-
-# Kiểm tra sức khỏe môi trường (API key, OS Sandbox, config layers)
-rago doctor
-rago debug-config
+rago setup
 ```
 
-### 2.2 Kết nối các nhà cung cấp LLM
-| Nhà cung cấp | Lệnh chạy nhanh |
-| --- | --- |
-| **OpenAI** (`/v1/responses`) | `export OPENAI_API_KEY="sk-..." && rago --model gpt-4o-mini` |
-| **Ollama (Local)** | `rago --provider openai-compat --base-url http://localhost:11434/v1 --model qwen2.5-coder:14b` |
-| **LM Studio (Local)** | `rago --provider openai-compat --base-url http://localhost:1234/v1 --model <model_id>` |
-| **OpenRouter** | `export OPENROUTER_API_KEY="sk-or-..." && rago --provider openai-compat --base-url https://openrouter.ai/api/v1 --api-key-env OPENROUTER_API_KEY --model anthropic/claude-sonnet-4` |
-| **DeepSeek** | `export DEEPSEEK_API_KEY="sk-..." && rago --provider openai-compat --base-url https://api.deepseek.com/v1 --api-key-env DEEPSEEK_API_KEY --model deepseek-chat` |
-| **vLLM / SGLang On-Prem** | `rago --provider openai-compat --base-url https://vllm.internal.corp/v1 --model Qwen/Qwen2.5-72B-Instruct` |
-| **Chạy 1 lượt Headless** | `rago --model gpt-4o-mini run "Tìm và sửa cảnh báo clippy trong repo"` |
-| **Offline Demo (không cần key)** | `rago --mock` hoặc `rago --demo-headless` |
-
-### 2.3 Cấu hình Phân tầng 4 Lớp (`config.toml`)
-Thứ tự ưu tiên tăng dần (sau ghi đè trước):
-1. Built-in defaults
-2. `~/.rago/config.toml` (Global user config)
-3. `.rago/config.toml` (Project shared config — commit vào git)
-4. `.rago/config.local.toml` (Local developer override — nằm trong `.gitignore`)
-5. Biến môi trường (`RAGO_PROVIDER`, `RAGO_MODEL`, `RAGO_BASE_URL`, `RAGO_API_KEY_ENV`, `RAGO_MODE`, `RAGO_SANDBOX`) & CLI flags (`--provider`, `--model`, `--base-url`, `--api-key-env`).
-
-Ví dụ `~/.rago/config.toml` (tuyệt đối chỉ lưu tên biến môi trường trong `api_key_env`, không bao giờ lưu API key thô):
-```toml
-[model]
-provider = "openai"
-model_id = "gpt-4o-mini"
-reasoning_effort = "medium"
-output_style = "concise"
-
-[[model.profiles]]
-provider = "openai-compat"
-model_id = "qwen2.5-coder:14b"
-label = "Local Ollama"
-base_url = "http://localhost:11434/v1"
-
-[[model.profiles]]
-provider = "openai-compat"
-model_id = "deepseek-chat"
-label = "DeepSeek Cloud"
-base_url = "https://api.deepseek.com/v1"
-api_key_env = "DEEPSEEK_API_KEY"
-
-[modes]
-workflow_mode = "build"          # plan | build | review | ask
-approval_policy = "on_request"   # on_request | auto_edit | dont_ask | never
-sandbox_mode = "workspace_write" # read_only | workspace_write | full_access
-network_access = false
-
-[ui]
-theme = "dark"
-editor_keymap = "emacs"          # emacs | vim
-```
-
-### 2.4 Phím tắt & Slash Commands chính trong TUI (49 lệnh + Custom TOML)
-- **Đổi Mode nhanh:** `Shift+Tab` (xoay `BUILD` / `PLAN` / `REVIEW` / `ASK`), `Tab` (đổi focus panel), `Esc Esc` (mở Rewind rollback cả messages lẫn file snapshot trên disk).
-- **Đính kèm & Shell:** `@path/to/file.rs#L10-L45` (đính kèm đúng khoảng dòng tiết kiệm token), `!git status` (chạy shell trực tiếp trong OS Sandbox).
-- **HITL Modal:** `[Y]` Allow Once · `[A]` Allow Session · `[N]` Deny · `[E]` Deny + Feedback (gửi góp ý trực tiếp cho AI sửa phương án).
-- **Lệnh hay dùng:**
-  - Phiên & Rollback: `/new`, `/clear`, `/sessions`, `/resume`, `/fork`, `/rewind`, `/undo`, `/redo`, `/export`, `/quit`
-  - Ngữ cảnh & Token: `/context`, `/compact`, `/cost`, `/usage`, `/btw <câu hỏi phụ>`, `/add-dir <dir>`
-  - Model & Provider: `/model`, `/model add <provider> <model> [base_url] [api_key_env]`, `/connect`, `/effort`, `/fast`, `/output-style`
-  - Bảo mật & Chế độ: `/mode`, `/plan`, `/build`, `/permissions`, `/sandbox`, `/taint`, `/budget`, `/audit`
-  - Cấu hình & Chẩn đoán: `/config`, `/debug-config`, `/doctor`, `/theme`, `/vim`, `/diff`, `/review`, `/security-review`, `/todos`, `/init`, `/memory`, `/mcp`, `/skills`
-- **Custom Slash Commands:** tạo file `.rago/commands/<ten-lenh>.toml`:
-  ```toml
-  description = "Review bảo mật nhanh cho git diff hiện tại"
-  prompt = "Hãy đọc diff hiện tại và kiểm tra lỗi unwrap/panic, path traversal, và rò rỉ PII."
-  ```
+Xem hướng dẫn chi tiết toàn bộ Setup Wizard, Init Wizard, 6 trục Mode và 49 Slash Commands tại `docs/CLI_GUIDE.md` trong repo **[RAGO Studio](https://github.com/kienvt/rago-studio)**.
 
 ---
 
@@ -238,11 +170,10 @@ editor_keymap = "emacs"          # emacs | vim
 - **TOC & Dual-Layer Graph KB:** `CompositeTocExtractor` (VN Legal `Phần/Chương/Mục/Điều/Khoản`, Markdown, Numbered, HTML), `CrossDocCitationExtractor` (tự tạo & tự nối `StubTarget` cho `IMPLEMENTS`/`AMENDS`/`REPLACES`), ACL-aware K-hop traversal & 4 Agentic Tools (`knowledge_tools(engine)`).
 - Xem cẩm nang chi tiết tại [docs/KNOWLEDGE_AND_GRAPH_GUIDE.md](KNOWLEDGE_AND_GRAPH_GUIDE.md) và ví dụ offline tại [examples/p2_hybrid_graph_rag_demo.rs](../examples/p2_hybrid_graph_rag_demo.rs).
 
-### 3.3 External Chat Gateways (`rago-gateway-sdk` + `plugins-examples/`)
+### 3.3 External Chat Gateways (`rago-gateway-sdk`)
 - Core SDK không phụ thuộc Telegram/Zalo. Implement trait `GatewayPlugin` trong crate ngoài và chạy qua `GatewayHost`:
-  - [plugins-examples/rago-gateway-telegram](../plugins-examples/rago-gateway-telegram/src/lib.rs) (Inline Keyboard HITL + 4096-char split + 429 retry).
-  - [plugins-examples/rago-gateway-zalo](../plugins-examples/rago-gateway-zalo/src/lib.rs) (Zalo OA v3 + SHA-256 MAC verify + button template HITL + 2000-char split).
-  - Demo đa kênh: `cargo run -p rago-examples --bin m5_gateway_host_demo`.
+  - Reference plugins chính thức (`rago-gateway-telegram` & `rago-gateway-zalo`) nằm tại repo **[kienvt/rago-studio](https://github.com/kienvt/rago-studio)** (`gateways/`).
+  - Demo đa kênh thuần SDK: `cargo run -p rago-examples --bin m5_gateway_host_demo`.
 
 ---
 

@@ -1,6 +1,7 @@
 # Rago SDK (Rust) — Kế hoạch Thiết kế Kỹ thuật & Triển khai Chi tiết
 
 > **Tài liệu nguồn:** [rago_sdk_architecture_design.md](../rago_sdk_architecture_design.md)
+> **Ghi chú kiến trúc (từ sau `v0.4.0`):** `apps/rago-cli` và các external gateway plugins (`rago-gateway-telegram`, `rago-gateway-zalo`) đã được tách sang repo sản phẩm riêng **[kienvt/rago-studio](https://github.com/kienvt/rago-studio)** để giữ `rago-sdk` thuần túy là SDK lõi.
 > **Mục tiêu:** Chuyển hóa tài liệu kiến trúc tổng thể thành bản thiết kế kỹ thuật chi tiết (Workspace layout, Trait contracts, Feature matrix, Data schema, Security invariants, 6-Milestone WBS) để **Antigravity AI Agent** có thể triển khai từng bước nhất quán, không lệch kiến trúc.
 
 ---

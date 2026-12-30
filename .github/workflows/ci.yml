@@ -37,7 +37,10 @@ jobs:
       - name: Verify 3-profile feature isolation (standard / enterprise / gov-vn)
         run: bash .agents/plugins/rago-rust-engineering/skills/rust-workspace-architect/scripts/check_feature_matrix.sh
 
-      - name: Test standalone rago-cli
+      - name: Clippy & test optional SDK features (provider, knowledge, storage)
         run: |
-          cargo clippy --manifest-path apps/rago-cli/Cargo.toml --all-targets -- -D warnings
-          cargo test --manifest-path apps/rago-cli/Cargo.toml
+          cargo clippy -p rago-provider --all-features --all-targets -- -D warnings
+          cargo clippy -p rago-knowledge --all-features --all-targets -- -D warnings
+          cargo clippy -p rago-storage --all-features --all-targets -- -D warnings
+          cargo test -p rago-provider --all-features
+          cargo test -p rago-knowledge --all-features

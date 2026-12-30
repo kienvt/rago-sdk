@@ -203,7 +203,7 @@ pub struct ApprovalPrompt {
 }
 
 /// Transport-agnostic contract implemented ONLY by external gateway plugins
-/// (e.g., `plugins-examples/rago-gateway-telegram`, `plugins-examples/rago-gateway-zalo`).
+/// (e.g., `rago-gateway-telegram`, `rago-gateway-zalo` in `kienvt/rago-studio`).
 /// Core SDK crates NEVER import chat platform dependencies.
 #[async_trait]
 pub trait GatewayPlugin: Send + Sync {

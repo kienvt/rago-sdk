@@ -33,17 +33,12 @@ cargo run -p rago-examples --bin m4_autonomy_demo
 cargo run -p rago-examples --bin m4_rag_knowledge_demo
 ```
 
-### Milestone 5 — Headless `GatewayHost` Demo & Standalone Coding-Agent Harness (`apps/rago-cli`)
+### Milestone 5 — Headless `GatewayHost` Demo (`rago-gateway-sdk`)
 ```bash
-# 1. Pure Headless SDK Multi-Channel GatewayHost Demo (cùng 1 AgentSpec cho Telegram + Zalo OA)
+# Pure Headless SDK Multi-Channel GatewayHost Demo (cùng 1 AgentSpec cho Telegram + Zalo OA)
 cargo run -p rago-examples --bin m5_gateway_host_demo
-
-# 2. Standalone Coding-Agent Harness (`apps/rago-cli` — tách rời hoàn toàn khỏi SDK lõi)
-cargo run --manifest-path apps/rago-cli/Cargo.toml -- doctor
-cargo run --manifest-path apps/rago-cli/Cargo.toml -- debug-config
-cargo run --manifest-path apps/rago-cli/Cargo.toml -- --demo-headless
-cargo run --manifest-path apps/rago-cli/Cargo.toml
 ```
+*(Ứng dụng Coding-Agent CLI/TUI `rago` và các external gateway plugins Telegram/Zalo đã được tách sang repo sản phẩm riêng: **[RAGO Studio](https://github.com/kienvt/rago-studio)**.)*
 
 ### Milestone 6 — Enterprise & Gov-VN Compliance Pack + `rago-server` Control Plane
 ```bash

@@ -28,9 +28,6 @@ case "$MILESTONE" in
     ;;
   m5|M5)
     cargo test -p rago-gateway-sdk
-    cargo test --manifest-path apps/rago-cli/Cargo.toml
-    cargo test --manifest-path plugins-examples/rago-gateway-telegram/Cargo.toml
-    cargo test --manifest-path plugins-examples/rago-gateway-zalo/Cargo.toml
     if cargo tree -p rago --no-default-features --features standard | grep -Eiq "ratatui|crossterm|teloxide|telegram|zalo|rago-enterprise|rago-gov-vn"; then
       echo "FAIL: Pure headless rago SDK must not depend on TUI, chat platform, or Enterprise/Gov crates!" >&2
       exit 1
@@ -40,9 +37,6 @@ case "$MILESTONE" in
     ./.agents/plugins/rago-rust-engineering/skills/rust-workspace-architect/scripts/check_feature_matrix.sh
     cargo clippy --workspace --all-targets --all-features -- -D warnings
     cargo test --workspace --all-features
-    cargo test --manifest-path apps/rago-cli/Cargo.toml
-    cargo test --manifest-path plugins-examples/rago-gateway-telegram/Cargo.toml
-    cargo test --manifest-path plugins-examples/rago-gateway-zalo/Cargo.toml
     ;;
   *)
     echo "Usage: $0 [m1|m2|m3|m4|m5|m6|all]" >&2

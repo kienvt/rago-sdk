@@ -8,7 +8,7 @@ Tài liệu này hướng dẫn triển khai Rago SDK & `rago-server` từ môi 
 
 | Mô hình | Binary / Crate | Lưu trữ | Vector DB | Sandbox | Mạng LLM |
 | --- | --- | --- | --- | --- | --- |
-| **Single-Node / Dev / CLI** | `apps/rago-cli` (`rago`) | SQLite WAL (`.rago/rago.db`) | In-Memory | macOS `Seatbelt` / Linux `Bubblewrap` | OpenAI hoặc Ollama local |
+| **Single-Node / Dev / Embedded** | Nhúng `rago` (`standard`) hoặc `rago` CLI ([RAGO Studio](https://github.com/kienvt/rago-studio)) | SQLite WAL (`.rago/rago.db`) | In-Memory / SQLite Hybrid | macOS `Seatbelt` / Linux `Bubblewrap` | OpenAI hoặc Ollama local |
 | **Enterprise Hybrid Cloud/On-Prem** | `rago-server --features enterprise,postgres` | PostgreSQL 16+ | `pgvector` hoặc `Qdrant` (gRPC) | `DockerSandbox` (read-only rootfs, cgroups) | Hybrid: OpenAI (Cấp 1–2) + vLLM/SGLang On-Prem (Cấp 3+) |
 | **Gov-VN Sovereign / Air-Gapped** | `rago-server --features gov-vn,postgres` | PostgreSQL 16+ (mã hóa đĩa/TDE + phân vùng Cấp 3+) | Qdrant On-Prem / PgVector On-Prem | `DockerSandbox` (`air_gapped_only = true`, `--network=none`) | 100% On-Prem vLLM/SGLang/Ollama trong allowlist nội bộ |
 
@@ -170,13 +170,11 @@ admin_docs = true               # Lọc chỉ lấy văn bản effective_status 
    - Từ chối fail-closed (`403 PolicyDenied`) nếu endpoint trỏ ra domain công cộng hoặc chưa nằm trong allowlist.
 
 ### 3.4 Triển khai External Gateway Plugins (Telegram / Zalo OA / eOffice)
-Mỗi gateway plugin là một binary độc lập chạy ở DMZ hoặc kết nối ngược vào `rago-server`:
+Mỗi gateway plugin là một binary độc lập (mã nguồn tham chiếu tại repo **[kienvt/rago-studio](https://github.com/kienvt/rago-studio)**) chạy ở DMZ hoặc kết nối ngược vào `rago-server`:
 ```bash
-# Ví dụ build & chạy plugin Telegram rời ngoài Core
-cargo build --manifest-path plugins-examples/rago-gateway-telegram/Cargo.toml --release
-
-# Ví dụ build & chạy plugin Zalo OA rời ngoài Core
-cargo build --manifest-path plugins-examples/rago-gateway-zalo/Cargo.toml --release
+# Trong repo https://github.com/kienvt/rago-studio:
+cargo build -p rago-gateway-telegram --release
+cargo build -p rago-gateway-zalo --release
 ```
 
 ---

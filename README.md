@@ -23,27 +23,29 @@ flowchart TB
         CORE --> PROV & GUARD & SEC & STOR & HARN --> AGENT --> EXT
     end
 
-    subgraph L2["Layer 2: Standalone Coding-Agent Harness App (apps/rago-cli)"]
-        CLI["rago CLI & TUI (ratatui, 6 Mode Axes, 49 Slash Commands, 4-Layer config.toml, @file#L, !shell, HITL, Rewind)"]
-    end
-
-    subgraph L3["Layer 3: External Platform & Compliance Packs"]
-        SRV["rago-server (axum REST/SSE, utoipa OpenAPI, ArcSwap Hot-Reload, OTLP, Webhook Bridge)"]
+    subgraph L2["Layer 2: Platform Runtime & Compliance Packs (Feature-Gated)"]
+        SRV["rago-server (axum REST/SSE, AG-UI 1.0, utoipa OpenAPI, ArcSwap Hot-Reload, OTLP, Webhook Bridge)"]
         ENT["rago-enterprise (Hybrid/Air-Gap, OIDC/SAML/LDAP, Doc-ACL, Multi-HITL, blake3 Audit/SIEM)"]
         GOV["rago-gov-vn (Luật AI 134/2025, Luật ANDL 39/2026 HWM, Luật BVDLCN 91/2025 PII+Erasure, VN Admin Docs)"]
-        GW["plugins-examples/rago-gateway-{telegram,zalo} (Standalone ngoài Core)"]
     end
 
-    CLI --> L1
+    subgraph L3["External Ecosystem Repo: RAGO Studio (github.com/kienvt/rago-studio)"]
+        CLI["apps/rago-cli (Coding-Agent CLI & TUI Harness)"]
+        GW["gateways/rago-gateway-{telegram,zalo} (External GatewayPlugin)"]
+        UI["design/stitch (RAGO Studio Web/Desktop & Mobile UI)"]
+    end
+
     SRV --> L1
     ENT -. "5 Hook Traits + Dual Toggle" .-> CORE
     GOV -. "5 Hook Traits + Dual Toggle" .-> CORE
+    CLI --> L1
     GW --> EXT
+    UI -. "AG-UI 1.0 SSE / REST" .-> SRV
 ```
 
 ### 4 Bất biến Kiến trúc
 1. **Microkernel + Zero-Overhead Hooks:** `rago-core` không phụ thuộc bất kỳ crate workspace nào. Toàn bộ Enterprise & Gov-VN gắn qua 5 trait có sẵn bản `NoOp` (`ModelRouterHook`, `RagFilterHook`, `ComplianceHook`, `AuditExporter`, `PiiDetectorPlugin`) và kiểm soát kép **Cargo feature flag + `platform.toml` runtime toggle**. Profile `standard` **không link** `ratatui`, `crossterm`, Telegram/Zalo, `rago-enterprise`, `rago-gov-vn`, `rago-server`, `bollard` hay `ort`.
-2. **Transport-Agnostic Core & Decoupled Gateways:** Core không bao giờ import SDK Telegram/Zalo/Slack/Teams. Mọi kênh chat sống tách biệt tại `plugins-examples/rago-gateway-*` qua `rago-gateway-sdk` hoặc kết nối qua Webhook Bridge của `rago-server`.
+2. **Transport-Agnostic Core & Decoupled Gateways:** Core không bao giờ import SDK Telegram/Zalo/Slack/Teams. Mọi kênh chat sống tách biệt tại **[RAGO Studio](https://github.com/kienvt/rago-studio)** (`gateways/rago-gateway-*`) qua trait `rago-gateway-sdk` hoặc kết nối qua Webhook Bridge của `rago-server`.
 3. **Security & Guardian by Design:** Mọi input/output (kể cả SSE streaming tiếng Việt/emoji) đi qua `rago-guardian` (`MaskVault` bọc `zeroize`, holdback tôn trọng ranh giới UTF-8, `CanaryGuard`, `NgramLeakGuard`, `ModelIdentityScrubber`); mọi tool đi qua `PolicyGate` (`Deny > Ask > Allow`), `TaintTracker`, `BudgetTracker`, `CircuitBreaker`, `WorkspaceJail`, và OS Sandbox.
 4. **Provider-Agnostic, OpenAI-First, Sovereign-Ready:** Mặc định OpenAI Responses API (`/v1/responses` + `/v1/embeddings`) và hỗ trợ trọn vẹn `openai-compat` (Ollama, vLLM, SGLang, LM Studio, OpenRouter, DeepSeek, LiteLLM, Azure) cho Hybrid & 100% Air-Gapped.
 
@@ -66,29 +68,14 @@ Các feature mở rộng độc lập khác: `server` (`rago-server`), `ml-guard
 ### Yêu cầu môi trường
 - Rust toolchain `>= 1.85` (khuyến nghị bản mới nhất hỗ trợ Edition 2024; cài nhanh qua `./scripts/bootstrap_dev_env.sh`).
 
-### 1. Chạy thử Coding-Agent CLI (`apps/rago-cli`) với LLM thật
-```bash
-# Cài binary `rago` (hoặc dùng trực tiếp cargo run)
-cargo install --path apps/rago-cli
-
-# Chạy lần đầu (tự mở Provider Setup Wizard & Workspace Trust Gate):
-rago
-
-# Mở lại màn hình Setup Provider hoặc Khởi tạo Dự án bất cứ lúc nào:
-rago setup
-rago init
-
-# Hoặc truyền trực tiếp provider/model qua CLI flags:
-export OPENAI_API_KEY="sk-..."
-rago --model gpt-4o-mini
-
-# Dùng Ollama local (miễn phí, không cần API key):
-rago --provider openai-compat --base-url http://localhost:11434/v1 --model qwen2.5-coder:14b
-
-# Chạy 1 câu hỏi headless streaming + gọi workspace tools:
-rago --model gpt-4o-mini run "Giải thích cấu trúc Cargo workspace của repo này"
+### 1. Nhúng `rago` SDK vào dự án Rust
+```toml
+[dependencies]
+# Profile Standard (nhẹ, 0 TUI / 0 Server / 0 Enterprise / 0 Gov-VN)
+rago = { git = "https://github.com/kienvt/rago-sdk.git", tag = "v0.4.0", default-features = false, features = ["standard"] }
 ```
-👉 Xem hướng dẫn chi tiết toàn bộ màn hình Setup, Init, 6 trục Mode và 50 Slash Commands tại **[docs/CLI_GUIDE.md](docs/CLI_GUIDE.md)**.
+
+*(Muốn dùng ứng dụng Coding-Agent CLI/TUI `rago` hoặc Gateway Plugins Telegram/Zalo? Xem repo sản phẩm tách rời **[RAGO Studio](https://github.com/kienvt/rago-studio)**.)*
 
 ### 2. Khởi chạy AI Platform Control Plane (`rago-server`)
 ```bash
@@ -145,15 +132,24 @@ cargo run -p rago-examples --bin p3_ecosystem_agui_acp_eval_demo
 | `crates/rago-enterprise` | `enterprise-routing`, `enterprise-iam`, `enterprise-audit` (Dual Toggle) |
 | `crates/rago-gov-vn` | `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs` (Dual Toggle) |
 | `crates/rago-server` | `axum 0.8` REST/SSE Control Plane (`POST /v1/ag-ui` CopilotKit SSE, `/cancel`, `/sessions/{id}/messages`, `/knowledge/{ingest,docs/{id}/toc,search,graph/query}`, TTL eviction), `utoipa` OpenAPI, `ArcSwap` hot-reload, OTLP, Webhook Bridge |
-| `apps/rago-cli` | Standalone Coding-Agent CLI & TUI Harness (`rago`) tách rời hoàn toàn khỏi SDK lõi |
-| `plugins-examples/` | External Gateway Plugins mẫu độc lập (`rago-gateway-telegram`, `rago-gateway-zalo`) |
+| `sdks/python` | Python async/sync client SDK kết nối `rago-server` REST/SSE & AG-UI |
+| `examples/` | Bộ ví dụ chạy thử thuần SDK (offline, không cần API key) |
 | `configs/` | Cấu hình mẫu: `agent.example.yaml`, `policy.example.toml`, `platform.enterprise.toml`, `platform.gov-vn.toml` |
+
+---
+
+## Hệ sinh thái & Ứng dụng (**[RAGO Studio](https://github.com/kienvt/rago-studio)**)
+
+Để giữ `rago-sdk` thuần túy là một SDK lõi gọn nhẹ, các thành phần hướng người dùng cuối được phát triển tại repo riêng **[kienvt/rago-studio](https://github.com/kienvt/rago-studio)**:
+- **Rago CLI & TUI (`apps/rago-cli`)**: Coding-Agent Harness chạy trên terminal (`ratatui`, 49 slash commands, Setup/Init Wizards, HITL Diff Modal).
+- **Gateway Plugins (`gateways/rago-gateway-telegram`, `gateways/rago-gateway-zalo`)**: Connector chat implement `rago-gateway-sdk`.
+- **RAGO Studio UI (`design/stitch`)**: Thiết kế & đặc tả giao diện Web/Desktop/Mobile kết nối `rago-server` qua AG-UI 1.0.
 
 ---
 
 ## Tài liệu Chuyên sâu
 
-- **[Hướng dẫn Coding-Agent CLI & TUI (Setup Wizard, Trust Gate, Project Init, 50 Commands)](docs/CLI_GUIDE.md)**
+- **[Hướng dẫn Coding-Agent CLI & Gateway Plugins (tại RAGO Studio)](https://github.com/kienvt/rago-studio)**
 - **[Hướng dẫn Hybrid RAG, Document TOC & Dual-Layer Graph KB](docs/KNOWLEDGE_AND_GRAPH_GUIDE.md)**
 - **[Hướng dẫn Multi-Provider (Anthropic & Gemini), AG-UI (CopilotKit), ACP & Eval Harness](docs/PROTOCOLS_AND_EVAL_GUIDE.md)**
 - **[Hướng dẫn Sử dụng SDK, Multi-Agent, RAG, Enterprise & Gov-VN](docs/USAGE_GUIDE.md)**
