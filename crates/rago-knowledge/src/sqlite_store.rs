@@ -176,7 +176,6 @@ impl SqliteHybridStore {
                 effective_to TEXT,
                 updated_at TEXT NOT NULL
             )",
-            "CREATE INDEX IF NOT EXISTS idx_kb_sync_subject ON kb_sync_ledger(tenant_id, subject_id)",
         ];
 
         for stmt in statements {
@@ -184,7 +183,8 @@ impl SqliteHybridStore {
                 RagoError::Storage(format!("sqlite hybrid schema init failed: {e}"))
             })?;
         }
-        // Idempotent schema upgrades for existing SQLite databases (S15, S16).
+        // Idempotent schema upgrades for existing v0.1.0 SQLite databases (S15, S16, #62).
+        // MUST execute BEFORE creating indexes that reference newly added columns (`tenant_id`, `subject_id`)!
         for alter in [
             "ALTER TABLE kb_sync_ledger ADD COLUMN metadata_hash TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE kb_sync_ledger ADD COLUMN tenant_id TEXT",
@@ -192,6 +192,12 @@ impl SqliteHybridStore {
         ] {
             let _ = sqlx::query(alter).execute(&self.pool).await;
         }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_kb_sync_subject ON kb_sync_ledger(tenant_id, subject_id)",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("sqlite sync index init failed: {e}")))?;
         Ok(())
     }
 }

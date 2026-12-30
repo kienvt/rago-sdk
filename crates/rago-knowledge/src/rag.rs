@@ -2,15 +2,16 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rago_core::{
-    DataClassification, EmbeddingModel, KnowledgeQuery, KnowledgeRetriever, NoOpRagFilter,
-    RagFilterHook, RagoError, RetrievedContext, RunContext, RunInput, TaintLevel, Tool,
-    ToolCapability, ToolDefinition, ToolOutput,
+    DataClassification, EmbeddingModel, KnowledgeQuery, KnowledgeRetriever, RagFilterHook,
+    RagoError, RetrievedContext, RunContext, RunInput, TaintLevel, Tool, ToolCapability,
+    ToolDefinition, ToolOutput,
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::chunker::{Document, StructuralChunker};
+use crate::engine::DefaultTenantRagFilter;
 use crate::store::{SearchHit, VectorRecord, VectorStore};
 
 /// Unified Knowledge Base coordinating structural chunking, embeddings, `VectorStore`,
@@ -24,11 +25,13 @@ pub struct KnowledgeBase {
 }
 
 impl KnowledgeBase {
+    /// Creates a new `KnowledgeBase` with fail-closed [`DefaultTenantRagFilter`] enabled by default (S23).
+    /// Call `.with_filter_hook(...)` to customize or explicitly opt out for single-tenant/unit tests.
     pub fn new(store: Arc<dyn VectorStore>, embedder: Arc<dyn EmbeddingModel>) -> Self {
         Self {
             store,
             embedder,
-            filter_hook: Arc::new(NoOpRagFilter),
+            filter_hook: Arc::new(DefaultTenantRagFilter),
             chunker: StructuralChunker::default(),
         }
     }
@@ -44,8 +47,15 @@ impl KnowledgeBase {
     }
 
     /// Chunks, embeds, and upserts a `Document` into the configured `VectorStore`.
+    /// Automatically stamps `"tenant_id": "default"` when omitted so single-tenant callers
+    /// work seamlessly with [`DefaultTenantRagFilter`] (S23).
     pub async fn ingest_document(&self, doc: &Document) -> Result<usize, RagoError> {
-        let chunks = self.chunker.chunk(doc);
+        let mut normalized_doc = doc.clone();
+        normalized_doc
+            .metadata
+            .entry("tenant_id".to_string())
+            .or_insert_with(|| json!("default"));
+        let chunks = self.chunker.chunk(&normalized_doc);
         if chunks.is_empty() {
             return Ok(0);
         }

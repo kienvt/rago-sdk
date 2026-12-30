@@ -563,6 +563,8 @@ mod sqlite_graph {
                     node_id TEXT PRIMARY KEY,
                     kind TEXT NOT NULL,
                     label TEXT NOT NULL,
+                    label_lower TEXT NOT NULL DEFAULT '',
+                    search_text TEXT NOT NULL DEFAULT '',
                     canonical_key TEXT,
                     doc_id TEXT,
                     summary TEXT,
@@ -608,6 +610,18 @@ mod sqlite_graph {
                     .await
                     .map_err(|e| RagoError::Storage(format!("sqlite graph schema failed: {e}")))?;
             }
+            // Idempotent Unicode search column migrations for existing databases (#62, #64).
+            for alter in [
+                "ALTER TABLE kg_nodes ADD COLUMN label_lower TEXT NOT NULL DEFAULT ''",
+                "ALTER TABLE kg_nodes ADD COLUMN search_text TEXT NOT NULL DEFAULT ''",
+            ] {
+                let _ = sqlx::query(alter).execute(&self.pool).await;
+            }
+            let _ = sqlx::query(
+                "CREATE INDEX IF NOT EXISTS idx_kg_nodes_label_lower ON kg_nodes(label_lower)",
+            )
+            .execute(&self.pool)
+            .await;
             Ok(())
         }
     }
@@ -626,6 +640,13 @@ mod sqlite_graph {
                 let tenant_id = node.metadata.get("tenant_id").and_then(val_opt_str);
                 let subject_id = node.metadata.get("subject_id").and_then(val_opt_str);
                 let meta_json = serde_json::to_string(&node.metadata)?;
+                let label_lower = node.label.to_lowercase();
+                let search_text = format!(
+                    "{} {} {}",
+                    label_lower,
+                    node.canonical_key.as_deref().unwrap_or("").to_lowercase(),
+                    node.summary.as_deref().unwrap_or("").to_lowercase()
+                );
 
                 if node.kind == GraphNodeKind::StubTarget {
                     if let Some(ref key) = node.canonical_key {
@@ -642,12 +663,14 @@ mod sqlite_graph {
                         }
                     }
                     sqlx::query(
-                        "INSERT OR IGNORE INTO kg_nodes (node_id, kind, label, canonical_key, doc_id, summary, tenant_id, subject_id, metadata_json)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        "INSERT OR IGNORE INTO kg_nodes (node_id, kind, label, label_lower, search_text, canonical_key, doc_id, summary, tenant_id, subject_id, metadata_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     )
                     .bind(&node.node_id)
                     .bind(node.kind.as_str())
                     .bind(&node.label)
+                    .bind(&label_lower)
+                    .bind(&search_text)
                     .bind(&node.canonical_key)
                     .bind(&node.doc_id)
                     .bind(&node.summary)
@@ -712,12 +735,17 @@ mod sqlite_graph {
 
                     if node.kind == GraphNodeKind::Entity {
                         sqlx::query(
-                            "INSERT OR IGNORE INTO kg_nodes (node_id, kind, label, canonical_key, doc_id, summary, tenant_id, subject_id, metadata_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                            "INSERT INTO kg_nodes (node_id, kind, label, label_lower, search_text, canonical_key, doc_id, summary, tenant_id, subject_id, metadata_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+                             ON CONFLICT(node_id) DO UPDATE SET
+                                label_lower = CASE WHEN kg_nodes.label_lower = '' THEN excluded.label_lower ELSE kg_nodes.label_lower END,
+                                search_text = CASE WHEN kg_nodes.search_text = '' THEN excluded.search_text ELSE kg_nodes.search_text END",
                         )
                         .bind(&node.node_id)
                         .bind(node.kind.as_str())
                         .bind(&node.label)
+                        .bind(&label_lower)
+                        .bind(&search_text)
                         .bind(&node.canonical_key)
                         .bind(&node.doc_id)
                         .bind(&node.summary)
@@ -729,11 +757,13 @@ mod sqlite_graph {
                         .map_err(|e| RagoError::Storage(format!("sqlite entity node upsert failed: {e}")))?;
                     } else {
                         sqlx::query(
-                            "INSERT INTO kg_nodes (node_id, kind, label, canonical_key, doc_id, summary, tenant_id, subject_id, metadata_json)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                            "INSERT INTO kg_nodes (node_id, kind, label, label_lower, search_text, canonical_key, doc_id, summary, tenant_id, subject_id, metadata_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
                              ON CONFLICT(node_id) DO UPDATE SET
                                 kind = excluded.kind,
                                 label = excluded.label,
+                                label_lower = excluded.label_lower,
+                                search_text = excluded.search_text,
                                 canonical_key = excluded.canonical_key,
                                 doc_id = excluded.doc_id,
                                 summary = excluded.summary,
@@ -744,6 +774,8 @@ mod sqlite_graph {
                         .bind(&node.node_id)
                         .bind(node.kind.as_str())
                         .bind(&node.label)
+                        .bind(&label_lower)
+                        .bind(&search_text)
                         .bind(&node.canonical_key)
                         .bind(&node.doc_id)
                         .bind(&node.summary)
@@ -828,20 +860,40 @@ mod sqlite_graph {
                 next_idx += 1;
             }
 
-            let (seed_acl_sql, seed_acl_binds) =
+            // S26: Multi-source ACL predicate: whenever `kg_node_sources` has rows for a node,
+            // access MUST be authorized strictly by those live sources (never stale `kg_nodes.metadata_json`).
+            let (seed_node_sql, seed_node_binds) =
                 compile_sqlite_filter(filter, "n.metadata_json", next_idx)?;
-            next_idx += seed_acl_binds.len();
-            bindings.extend(seed_acl_binds);
+            next_idx += seed_node_binds.len();
+            bindings.extend(seed_node_binds);
+            let (seed_src_sql, seed_src_binds) =
+                compile_sqlite_filter(filter, "s.metadata_json", next_idx)?;
+            next_idx += seed_src_binds.len();
+            bindings.extend(seed_src_binds);
+            let seed_acl_sql = format!(
+                "(CASE WHEN EXISTS (SELECT 1 FROM kg_node_sources s0 WHERE s0.node_id = n.node_id) \
+                  THEN EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = n.node_id AND ({seed_src_sql})) \
+                  ELSE ({seed_node_sql}) END)"
+            );
 
             let (edge_acl_sql, edge_acl_binds) =
                 compile_sqlite_filter(filter, "e.metadata_json", next_idx)?;
             next_idx += edge_acl_binds.len();
             bindings.extend(edge_acl_binds);
 
-            let (next_acl_sql, next_acl_binds) =
+            let (next_node_sql, next_node_binds) =
                 compile_sqlite_filter(filter, "n2.metadata_json", next_idx)?;
-            next_idx += next_acl_binds.len();
-            bindings.extend(next_acl_binds);
+            next_idx += next_node_binds.len();
+            bindings.extend(next_node_binds);
+            let (next_src_sql, next_src_binds) =
+                compile_sqlite_filter(filter, "s2.metadata_json", next_idx)?;
+            next_idx += next_src_binds.len();
+            bindings.extend(next_src_binds);
+            let next_acl_sql = format!(
+                "(CASE WHEN EXISTS (SELECT 1 FROM kg_node_sources s0 WHERE s0.node_id = n2.node_id) \
+                  THEN EXISTS (SELECT 1 FROM kg_node_sources s2 WHERE s2.node_id = n2.node_id AND ({next_src_sql})) \
+                  ELSE ({next_node_sql}) END)"
+            );
 
             let rel_clause = if let Some(rels) = relations {
                 if rels.is_empty() {
@@ -907,9 +959,7 @@ mod sqlite_graph {
             let mut node_id_set = BTreeSet::new();
             for row in node_rows {
                 let node = parse_sqlite_node(&row)?;
-                if matches_metadata_filter(&node.metadata, filter)
-                    && node_id_set.insert(node.node_id.clone())
-                {
+                if node_id_set.insert(node.node_id.clone()) {
                     nodes.push(node);
                 }
             }
@@ -988,8 +1038,13 @@ mod sqlite_graph {
                 .filter(|t| is_significant_query_token(t))
                 .collect();
 
-            // #44 & #45: Pre-filter candidate nodes inside SQLite using bounded LIKE clauses
-            // (and multi-source `kg_node_sources` ACL check) instead of loading every node into RAM!
+            // #44, #45, S26 & #64:
+            // - Strict multi-source ACL: when `kg_node_sources` exists for a node, ONLY live
+            //   source metadata authorizes access (stale `kg_nodes.metadata_json` is ignored — S26).
+            // - Unicode-safe Vietnamese case-insensitive search via Rust-lowercased `label_lower`
+            //   and `search_text` columns (fixing SQLite ASCII-only `LOWER()` — #64).
+            // - Rank exact/prefix matches in SQL BEFORE applying `LIMIT` so exact matches are
+            //   never truncated behind hundreds of fuzzy matches (#64).
             let (acl_node_sql, acl_node_binds) =
                 compile_sqlite_filter(filter, "kg_nodes.metadata_json", 1)?;
             let next_after_node = acl_node_binds.len() + 1;
@@ -1004,7 +1059,7 @@ mod sqlite_graph {
                 next_param += 1;
                 like_terms.push(format!("%{tok}%"));
                 like_clauses.push(format!(
-                    "(LOWER(kg_nodes.label) LIKE ?{p} OR LOWER(COALESCE(kg_nodes.canonical_key, '')) LIKE ?{p} OR LOWER(COALESCE(kg_nodes.summary, '')) LIKE ?{p})"
+                    "(kg_nodes.search_text LIKE ?{p} OR (kg_nodes.search_text = '' AND (LOWER(kg_nodes.label) LIKE ?{p} OR LOWER(COALESCE(kg_nodes.canonical_key, '')) LIKE ?{p} OR LOWER(COALESCE(kg_nodes.summary, '')) LIKE ?{p})))"
                 ));
             }
             if like_clauses.is_empty() {
@@ -1012,23 +1067,40 @@ mod sqlite_graph {
                 next_param += 1;
                 like_terms.push(format!("%{q_lower}%"));
                 like_clauses.push(format!(
-                    "(LOWER(kg_nodes.label) LIKE ?{p} OR LOWER(COALESCE(kg_nodes.canonical_key, '')) LIKE ?{p})"
+                    "(kg_nodes.search_text LIKE ?{p} OR (kg_nodes.search_text = '' AND (LOWER(kg_nodes.label) LIKE ?{p} OR LOWER(COALESCE(kg_nodes.canonical_key, '')) LIKE ?{p})))"
                 ));
             }
-            let candidate_cap = i64::try_from((limit * 8).max(64)).unwrap_or(256);
+            let exact_param = next_param;
+            next_param += 1;
+            let prefix_param = next_param;
+            next_param += 1;
+            let full_contains_param = next_param;
+            next_param += 1;
+            let candidate_cap = i64::try_from((limit * 16).max(256)).unwrap_or(512);
             let limit_param = next_param;
             let sql = format!(
                 "SELECT kg_nodes.node_id, kg_nodes.kind, kg_nodes.label, kg_nodes.canonical_key,
                         kg_nodes.doc_id, kg_nodes.summary, kg_nodes.metadata_json
                  FROM kg_nodes
                  WHERE (
-                     ({acl_node_sql})
-                     OR EXISTS (
-                         SELECT 1 FROM kg_node_sources s
-                         WHERE s.node_id = kg_nodes.node_id AND ({acl_src_sql})
-                     )
+                     CASE
+                         WHEN EXISTS (SELECT 1 FROM kg_node_sources s0 WHERE s0.node_id = kg_nodes.node_id)
+                         THEN EXISTS (
+                             SELECT 1 FROM kg_node_sources s
+                             WHERE s.node_id = kg_nodes.node_id AND ({acl_src_sql})
+                         )
+                         ELSE ({acl_node_sql})
+                     END
                  )
                  AND ({})
+                 ORDER BY
+                     CASE
+                         WHEN kg_nodes.label_lower = ?{exact_param} THEN 0
+                         WHEN kg_nodes.label_lower LIKE ?{prefix_param} THEN 1
+                         WHEN kg_nodes.search_text LIKE ?{full_contains_param} THEN 2
+                         ELSE 3
+                     END,
+                     LENGTH(kg_nodes.label) ASC
                  LIMIT ?{limit_param}",
                 like_clauses.join(" OR ")
             );
@@ -1042,7 +1114,11 @@ mod sqlite_graph {
             for term in like_terms {
                 q = q.bind(term);
             }
-            q = q.bind(candidate_cap);
+            q = q
+                .bind(q_lower.clone())
+                .bind(format!("{q_lower}%"))
+                .bind(format!("%{q_lower}%"))
+                .bind(candidate_cap);
 
             let rows = q
                 .fetch_all(&self.pool)
@@ -1071,23 +1147,39 @@ mod sqlite_graph {
             node_id: &str,
             filter: &MetadataFilter,
         ) -> Result<Option<GraphNode>, RagoError> {
-            let row = sqlx::query(
-                "SELECT node_id, kind, label, canonical_key, doc_id, summary, metadata_json
-                 FROM kg_nodes WHERE node_id = ?1",
-            )
-            .bind(node_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let Some(row) = row else {
+            let (acl_node_sql, acl_node_binds) =
+                compile_sqlite_filter(filter, "kg_nodes.metadata_json", 2)?;
+            let next_after = acl_node_binds.len() + 2;
+            let (acl_src_sql, acl_src_binds) =
+                compile_sqlite_filter(filter, "s.metadata_json", next_after)?;
+            let sql = format!(
+                "SELECT kg_nodes.node_id, kg_nodes.kind, kg_nodes.label, kg_nodes.canonical_key,
+                        kg_nodes.doc_id, kg_nodes.summary, kg_nodes.metadata_json
+                 FROM kg_nodes
+                 WHERE kg_nodes.node_id = ?1
+                   AND (
+                       CASE
+                           WHEN EXISTS (SELECT 1 FROM kg_node_sources s0 WHERE s0.node_id = kg_nodes.node_id)
+                           THEN EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = kg_nodes.node_id AND ({acl_src_sql}))
+                           ELSE ({acl_node_sql})
+                       END
+                   )"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql)).bind(node_id);
+            for b in acl_node_binds.into_iter().chain(acl_src_binds) {
+                q = match b {
+                    SqliteBind::Text(s) => q.bind(s),
+                    SqliteBind::Int(i) => q.bind(i),
+                };
+            }
+            let Some(row) = q
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| RagoError::Storage(e.to_string()))?
+            else {
                 return Ok(None);
             };
-            let node = parse_sqlite_node(&row)?;
-            if matches_metadata_filter(&node.metadata, filter) {
-                Ok(Some(node))
-            } else {
-                Ok(None)
-            }
+            Ok(Some(parse_sqlite_node(&row)?))
         }
 
         async fn shortest_path(
@@ -1108,14 +1200,22 @@ mod sqlite_graph {
         }
 
         async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
-            // #45: Remove only this document's source link; delete shared entity nodes ONLY
-            // when zero referencing sources remain!
+            // #45 & S26: Collect every node referenced by `doc_id` before removing its source link,
+            // then delete any node that now has ZERO remaining source links!
+            let affected_ids: Vec<String> =
+                sqlx::query_scalar("SELECT node_id FROM kg_node_sources WHERE doc_id = ?1")
+                    .bind(doc_id)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+
             let _ = sqlx::query("DELETE FROM kg_node_sources WHERE doc_id = ?1")
                 .bind(doc_id)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let n = sqlx::query(
+
+            let mut n = sqlx::query(
                 "DELETE FROM kg_nodes
                  WHERE doc_id = ?1
                  AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = kg_nodes.node_id)",
@@ -1125,6 +1225,20 @@ mod sqlite_graph {
             .await
             .map_err(|e| RagoError::Storage(e.to_string()))?
             .rows_affected();
+
+            for nid in affected_ids {
+                n += sqlx::query(
+                    "DELETE FROM kg_nodes
+                     WHERE node_id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = kg_nodes.node_id)",
+                )
+                .bind(&nid)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| RagoError::Storage(e.to_string()))?
+                .rows_affected();
+            }
+
             let e = sqlx::query("DELETE FROM kg_edges WHERE doc_id = ?1")
                 .bind(doc_id)
                 .execute(&self.pool)
@@ -1139,13 +1253,48 @@ mod sqlite_graph {
             tenant_id: &str,
             subject_id: &str,
         ) -> Result<u64, RagoError> {
-            let n = sqlx::query("DELETE FROM kg_nodes WHERE tenant_id = ?1 AND subject_id = ?2")
-                .bind(tenant_id)
-                .bind(subject_id)
+            let affected_ids: Vec<String> = sqlx::query_scalar(
+                "SELECT node_id FROM kg_node_sources WHERE tenant_id = ?1 AND subject_id = ?2",
+            )
+            .bind(tenant_id)
+            .bind(subject_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+            let _ =
+                sqlx::query("DELETE FROM kg_node_sources WHERE tenant_id = ?1 AND subject_id = ?2")
+                    .bind(tenant_id)
+                    .bind(subject_id)
+                    .execute(&self.pool)
+                    .await
+                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+            let mut n = sqlx::query(
+                "DELETE FROM kg_nodes
+                 WHERE tenant_id = ?1 AND subject_id = ?2
+                 AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = kg_nodes.node_id)",
+            )
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(e.to_string()))?
+            .rows_affected();
+
+            for nid in affected_ids {
+                n += sqlx::query(
+                    "DELETE FROM kg_nodes
+                     WHERE node_id = ?1
+                     AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = kg_nodes.node_id)",
+                )
+                .bind(&nid)
                 .execute(&self.pool)
                 .await
                 .map_err(|e| RagoError::Storage(e.to_string()))?
                 .rows_affected();
+            }
+
             let e = sqlx::query("DELETE FROM kg_edges WHERE tenant_id = ?1 AND subject_id = ?2")
                 .bind(tenant_id)
                 .bind(subject_id)
@@ -1258,6 +1407,13 @@ mod pg_graph {
                     metadata JSONB NOT NULL DEFAULT '{}'::jsonb
                 )",
                 "CREATE INDEX IF NOT EXISTS idx_pg_kg_nodes_canon ON kg_nodes(LOWER(canonical_key))",
+                "CREATE TABLE IF NOT EXISTS kg_node_sources (
+                    node_id TEXT NOT NULL,
+                    doc_id TEXT NOT NULL,
+                    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+                    PRIMARY KEY (node_id, doc_id)
+                )",
+                "CREATE INDEX IF NOT EXISTS idx_pg_kg_node_sources_doc ON kg_node_sources(doc_id)",
                 "CREATE TABLE IF NOT EXISTS kg_edges (
                     edge_id TEXT PRIMARY KEY,
                     from_id TEXT NOT NULL,
@@ -1347,24 +1503,58 @@ mod pg_graph {
                             }
                         }
                     }
-                    sqlx::query(
-                        "INSERT INTO kg_nodes (node_id, kind, label, canonical_key, doc_id, summary, metadata)
-                         VALUES ($1, $2, $3, $4, $5, $6, $7)
-                         ON CONFLICT (node_id) DO UPDATE SET
-                            kind = EXCLUDED.kind, label = EXCLUDED.label,
-                            canonical_key = EXCLUDED.canonical_key, doc_id = EXCLUDED.doc_id,
-                            summary = EXCLUDED.summary, metadata = EXCLUDED.metadata",
-                    )
-                    .bind(&node.node_id)
-                    .bind(node.kind.as_str())
-                    .bind(&node.label)
-                    .bind(&node.canonical_key)
-                    .bind(&node.doc_id)
-                    .bind(&node.summary)
-                    .bind(meta)
-                    .execute(&self.pool)
-                    .await
-                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+                    // #63 & S26: Persist per-document source metadata in `kg_node_sources` so shared
+                    // entities preserve independent ACLs across documents and survive single-doc delete.
+                    if let Some(ref src_doc_id) = node.doc_id {
+                        sqlx::query(
+                            "INSERT INTO kg_node_sources (node_id, doc_id, metadata)
+                             VALUES ($1, $2, $3)
+                             ON CONFLICT (node_id, doc_id) DO UPDATE SET
+                                metadata = EXCLUDED.metadata",
+                        )
+                        .bind(&node.node_id)
+                        .bind(src_doc_id)
+                        .bind(&meta)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| RagoError::Storage(e.to_string()))?;
+                    }
+                    if node.kind == GraphNodeKind::Entity {
+                        sqlx::query(
+                            "INSERT INTO kg_nodes (node_id, kind, label, canonical_key, doc_id, summary, metadata)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                             ON CONFLICT (node_id) DO NOTHING",
+                        )
+                        .bind(&node.node_id)
+                        .bind(node.kind.as_str())
+                        .bind(&node.label)
+                        .bind(&node.canonical_key)
+                        .bind(&node.doc_id)
+                        .bind(&node.summary)
+                        .bind(meta)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| RagoError::Storage(e.to_string()))?;
+                    } else {
+                        sqlx::query(
+                            "INSERT INTO kg_nodes (node_id, kind, label, canonical_key, doc_id, summary, metadata)
+                             VALUES ($1, $2, $3, $4, $5, $6, $7)
+                             ON CONFLICT (node_id) DO UPDATE SET
+                                kind = EXCLUDED.kind, label = EXCLUDED.label,
+                                canonical_key = EXCLUDED.canonical_key, doc_id = EXCLUDED.doc_id,
+                                summary = EXCLUDED.summary, metadata = EXCLUDED.metadata",
+                        )
+                        .bind(&node.node_id)
+                        .bind(node.kind.as_str())
+                        .bind(&node.label)
+                        .bind(&node.canonical_key)
+                        .bind(&node.doc_id)
+                        .bind(&node.summary)
+                        .bind(meta)
+                        .execute(&self.pool)
+                        .await
+                        .map_err(|e| RagoError::Storage(e.to_string()))?;
+                    }
                 }
             }
 
@@ -1413,10 +1603,11 @@ mod pg_graph {
                 return Ok(GraphSubgraph::default());
             }
             // $1 = seed_ids, $2 = max_hops, $3 = limit, $4.. = compiled filter
+            // #63 & S26: Enforce authoritative multi-source ACL via `kg_node_sources` on every hop.
             let compiled = compile_pg_filter(filter, 4)?;
-            let seed_acl = compiled.sql_clause.replace("metadata->>", "n.metadata->>");
-            let edge_acl = compiled.sql_clause.replace("metadata->>", "e.metadata->>");
-            let next_acl = compiled.sql_clause.replace("metadata->>", "n2.metadata->>");
+            let seed_acl = pg_multi_source_node_acl(&compiled.sql_clause, "n", "s1");
+            let edge_acl = qualify_pg_metadata(&compiled.sql_clause, "e");
+            let next_acl = pg_multi_source_node_acl(&compiled.sql_clause, "n2", "s2");
 
             let sql = format!(
                 "WITH RECURSIVE walk(node_id, depth) AS (
@@ -1455,10 +1646,8 @@ mod pg_graph {
             let mut ids = Vec::new();
             for row in rows {
                 let node = parse_pg_node(&row)?;
-                if matches_metadata_filter(&node.metadata, filter) {
-                    ids.push(node.node_id.clone());
-                    nodes.push(node);
-                }
+                ids.push(node.node_id.clone());
+                nodes.push(node);
             }
             if ids.is_empty() {
                 return Ok(GraphSubgraph::default());
@@ -1500,9 +1689,11 @@ mod pg_graph {
                 return Ok(Vec::new());
             }
             let compiled = compile_pg_filter(filter, 1)?;
+            let acl_sql = pg_multi_source_node_acl(&compiled.sql_clause, "n", "s");
             let sql = format!(
-                "SELECT node_id, kind, label, canonical_key, doc_id, summary, metadata FROM kg_nodes WHERE {}",
-                compiled.sql_clause
+                "SELECT n.node_id, n.kind, n.label, n.canonical_key, n.doc_id, n.summary, n.metadata
+                 FROM kg_nodes n
+                 WHERE {acl_sql}"
             );
             let mut q = sqlx::query(AssertSqlSafe(sql));
             for b in compiled.bindings {
@@ -1528,9 +1719,6 @@ mod pg_graph {
                 {
                     continue;
                 }
-                if !matches_metadata_filter(&node.metadata, filter) {
-                    continue;
-                }
                 let score = score_node_match(&node, &q_lower, &q_tokens);
                 if score > 0.0 {
                     scored.push((score, node));
@@ -1545,18 +1733,29 @@ mod pg_graph {
             node_id: &str,
             filter: &MetadataFilter,
         ) -> Result<Option<GraphNode>, RagoError> {
-            let row = sqlx::query(
-                "SELECT node_id, kind, label, canonical_key, doc_id, summary, metadata FROM kg_nodes WHERE node_id = $1",
-            )
-            .bind(node_id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let Some(row) = row else {
+            let compiled = compile_pg_filter(filter, 2)?;
+            let acl_sql = pg_multi_source_node_acl(&compiled.sql_clause, "n", "s");
+            let sql = format!(
+                "SELECT n.node_id, n.kind, n.label, n.canonical_key, n.doc_id, n.summary, n.metadata
+                 FROM kg_nodes n
+                 WHERE n.node_id = $1 AND ({acl_sql})"
+            );
+            let mut q = sqlx::query(AssertSqlSafe(sql)).bind(node_id);
+            for b in compiled.bindings {
+                q = match b {
+                    PgBindValue::Text(s) => q.bind(s),
+                    PgBindValue::TextArray(a) => q.bind(a),
+                    PgBindValue::Int(i) => q.bind(i),
+                };
+            }
+            let Some(row) = q
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|e| RagoError::Storage(e.to_string()))?
+            else {
                 return Ok(None);
             };
-            let node = parse_pg_node(&row)?;
-            Ok(matches_metadata_filter(&node.metadata, filter).then_some(node))
+            Ok(Some(parse_pg_node(&row)?))
         }
 
         async fn shortest_path(
@@ -1575,12 +1774,27 @@ mod pg_graph {
         }
 
         async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
-            let n = sqlx::query("DELETE FROM kg_nodes WHERE doc_id = $1")
-                .bind(doc_id)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| RagoError::Storage(e.to_string()))?
-                .rows_affected();
+            // #63: Remove only this document's source link; delete shared entity nodes ONLY
+            // when zero referencing source documents remain!
+            let affected_ids: Vec<String> = sqlx::query_scalar(
+                "DELETE FROM kg_node_sources WHERE doc_id = $1 RETURNING node_id",
+            )
+            .bind(doc_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+            let n = sqlx::query(
+                "DELETE FROM kg_nodes n
+                 WHERE (n.doc_id = $1 OR n.node_id = ANY($2))
+                   AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = n.node_id)",
+            )
+            .bind(doc_id)
+            .bind(&affected_ids)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(e.to_string()))?
+            .rows_affected();
             let e = sqlx::query("DELETE FROM kg_edges WHERE doc_id = $1")
                 .bind(doc_id)
                 .execute(&self.pool)
@@ -1595,11 +1809,26 @@ mod pg_graph {
             tenant_id: &str,
             subject_id: &str,
         ) -> Result<u64, RagoError> {
-            let n = sqlx::query(
-                "DELETE FROM kg_nodes WHERE metadata->>'tenant_id' = $1 AND metadata->>'subject_id' = $2",
+            let affected_ids: Vec<String> = sqlx::query_scalar(
+                "DELETE FROM kg_node_sources
+                 WHERE metadata->>'tenant_id' = $1 AND metadata->>'subject_id' = $2
+                 RETURNING node_id",
             )
             .bind(tenant_id)
             .bind(subject_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(e.to_string()))?;
+
+            let n = sqlx::query(
+                "DELETE FROM kg_nodes n
+                 WHERE ((n.metadata->>'tenant_id' = $1 AND n.metadata->>'subject_id' = $2)
+                        OR n.node_id = ANY($3))
+                   AND NOT EXISTS (SELECT 1 FROM kg_node_sources s WHERE s.node_id = n.node_id)",
+            )
+            .bind(tenant_id)
+            .bind(subject_id)
+            .bind(&affected_ids)
             .execute(&self.pool)
             .await
             .map_err(|e| RagoError::Storage(e.to_string()))?
@@ -1615,6 +1844,26 @@ mod pg_graph {
             .rows_affected();
             Ok(n + e)
         }
+    }
+
+    pub(crate) fn qualify_pg_metadata(clause: &str, alias: &str) -> String {
+        // Single-pass replacement: `"metadata->"` is a prefix of both `"metadata->"` and
+        // `"metadata->>"`, avoiding any double-prefixing!
+        clause.replace("metadata->", &format!("{alias}.metadata->"))
+    }
+
+    pub(crate) fn pg_multi_source_node_acl(
+        clause: &str,
+        node_alias: &str,
+        src_alias: &str,
+    ) -> String {
+        let node_acl = qualify_pg_metadata(clause, node_alias);
+        let src_acl = qualify_pg_metadata(clause, src_alias);
+        format!(
+            "(CASE WHEN EXISTS (SELECT 1 FROM kg_node_sources {src_alias}_chk WHERE {src_alias}_chk.node_id = {node_alias}.node_id) \
+              THEN EXISTS (SELECT 1 FROM kg_node_sources {src_alias} WHERE {src_alias}.node_id = {node_alias}.node_id AND ({src_acl})) \
+              ELSE ({node_acl}) END)"
+        )
     }
 
     fn parse_pg_node(row: &sqlx::postgres::PgRow) -> Result<GraphNode, RagoError> {
@@ -1672,3 +1921,34 @@ mod pg_graph {
 
 #[cfg(feature = "pgvector")]
 pub use pg_graph::PostgresGraphStore;
+
+#[cfg(all(test, feature = "pgvector"))]
+mod pg_graph_tests {
+    use super::pg_graph::{pg_multi_source_node_acl, qualify_pg_metadata};
+    use crate::pgvector::compile_pg_filter;
+    use rago_core::MetadataFilter;
+
+    #[test]
+    fn issue63_pg_multi_source_acl_qualifies_both_scalar_and_array_without_double_prefix() {
+        let filter = MetadataFilter::And(vec![
+            MetadataFilter::Equals {
+                field: "tenant_id".to_string(),
+                value: "t1".to_string(),
+            },
+            MetadataFilter::In {
+                field: "departments".to_string(),
+                values: vec!["legal".to_string()],
+            },
+        ]);
+        let compiled = compile_pg_filter(&filter, 1).unwrap();
+        let qualified = qualify_pg_metadata(&compiled.sql_clause, "s");
+        assert!(qualified.contains("s.metadata->>'tenant_id'"));
+        assert!(qualified.contains("s.metadata->'departments' ?|"));
+        assert!(!qualified.contains("s.s.metadata"));
+
+        let acl = pg_multi_source_node_acl(&compiled.sql_clause, "n", "s");
+        assert!(acl.contains("CASE WHEN EXISTS (SELECT 1 FROM kg_node_sources s_chk"));
+        assert!(acl.contains("s.metadata->>'tenant_id'"));
+        assert!(acl.contains("n.metadata->>'tenant_id'"));
+    }
+}
