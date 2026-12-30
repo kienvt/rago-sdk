@@ -313,6 +313,15 @@ impl SharedTaskBoard {
         *self.last_run_id.write().await = Some(run_id.to_string());
     }
 
+    /// Restores a previously persisted `TaskBoard` snapshot (preserving `Done`/`Claimed`/`Pending`
+    /// statuses and outputs) for resuming a paused `TeamMode::Tasks` checkpoint (#70).
+    pub async fn restore_run(&self, run_id: &str, items: Vec<TaskItem>) -> Result<(), RagoError> {
+        let board = TaskBoard::new(items)?;
+        self.runs.write().await.insert(run_id.to_string(), board);
+        *self.last_run_id.write().await = Some(run_id.to_string());
+        Ok(())
+    }
+
     fn resolve_run_key(ctx: &RunContext) -> String {
         ctx.metadata
             .get(TEAM_RUN_ID_KEY)

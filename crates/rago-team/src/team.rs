@@ -108,6 +108,13 @@ struct PlannedAssignment {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct PausedTaskInfo {
+    task_id: String,
+    member_id: String,
+    paused: PausedChildInfo,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TeamCheckpointState {
     mode: String,
     original_input: RunInput,
@@ -118,6 +125,18 @@ struct TeamCheckpointState {
     pending_pauses: Vec<(String, PausedChildInfo)>,
     completed_reports: Vec<(String, String)>,
     remaining_assignments: Vec<PlannedAssignment>,
+    /// Persisted DAG board state when `mode == "tasks"` paused for HITL approval (#70).
+    #[serde(default)]
+    paused_task_id: Option<String>,
+    #[serde(default)]
+    task_board_items: Vec<TaskItem>,
+    #[serde(default)]
+    pending_task_pauses: Vec<PausedTaskInfo>,
+    #[serde(default)]
+    partial_errors: BTreeMap<String, String>,
+    /// Accumulated USD cost prior to this pause so resumed runs report full `rago.cost_usd` (#71).
+    #[serde(default)]
+    cost_usd_used: f64,
     total_usage: TokenUsage,
     total_turns: u32,
     effective_taint: TaintLevel,
@@ -313,14 +332,23 @@ impl Team {
             .resume_approval_stream(ctx, checkpoint_id, decision_str, feedback)
             .await?;
         let mut final_output = None;
+        let mut paused_cp = None;
         while let Some(evt) = stream.next().await {
-            if let RunEvent::RunCompleted { output } = evt? {
-                final_output = Some(output);
+            match evt? {
+                RunEvent::RunCompleted { output } => final_output = Some(output),
+                RunEvent::RunPaused { checkpoint_id } => paused_cp = Some(checkpoint_id),
+                _ => {}
             }
         }
-        final_output.ok_or_else(|| {
-            RagoError::Internal("resumed team stream ended without RunCompleted event".to_string())
-        })
+        if let Some(output) = final_output {
+            return Ok(output);
+        }
+        if let Some(checkpoint_id) = paused_cp {
+            return Err(RagoError::ApprovalRequired { checkpoint_id });
+        }
+        Err(RagoError::Internal(
+            "resumed team stream ended without RunCompleted or RunPaused event".to_string(),
+        ))
     }
 
     /// Transfers active execution ownership directly to a target member under least-privilege bounds.
@@ -399,14 +427,23 @@ impl Member for Team {
     async fn run(&self, ctx: RunContext, input: RunInput) -> Result<RunOutput, RagoError> {
         let mut stream = self.run_stream(ctx, input).await?;
         let mut final_output: Option<RunOutput> = None;
+        let mut paused_cp: Option<String> = None;
         while let Some(evt) = stream.next().await {
-            if let RunEvent::RunCompleted { output } = evt? {
-                final_output = Some(output);
+            match evt? {
+                RunEvent::RunCompleted { output } => final_output = Some(output),
+                RunEvent::RunPaused { checkpoint_id } => paused_cp = Some(checkpoint_id),
+                _ => {}
             }
         }
-        final_output.ok_or_else(|| {
-            RagoError::Internal("team stream ended without RunCompleted event".to_string())
-        })
+        if let Some(output) = final_output {
+            return Ok(output);
+        }
+        if let Some(checkpoint_id) = paused_cp {
+            return Err(RagoError::ApprovalRequired { checkpoint_id });
+        }
+        Err(RagoError::Internal(
+            "team stream ended without RunCompleted or RunPaused event".to_string(),
+        ))
     }
 
     #[tracing::instrument(skip_all, fields(team_id = %self.id, mode = ?self.mode, run_id = %ctx.run_id))]
@@ -632,6 +669,7 @@ async fn execute_resumed_team(
         ChildMemberOutcome::Completed(out) => out,
         ChildMemberOutcome::Paused(paused) => {
             saved.child_checkpoint_id = paused.checkpoint_id.clone();
+            saved.cost_usd_used += team_budget.snapshot().cost_usd_used;
             let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &saved).await?;
             return emit_team_exec_result(
                 TeamExecResult::Paused {
@@ -655,12 +693,73 @@ async fn execute_resumed_team(
         let mut out = resumed_out;
         out.metadata
             .insert("rago.taint".to_string(), json!(saved.effective_taint));
+        out.metadata.insert(
+            "rago.cost_usd".to_string(),
+            json!(saved.cost_usd_used + team_budget.snapshot().cost_usd_used),
+        );
         let _ = tx
             .send(Ok(RunEvent::TextDelta {
                 text: out.text.clone(),
             }))
             .await;
         return emit_team_exec_result(TeamExecResult::Completed(out), tx).await;
+    }
+
+    // #70: Full DAG checkpoint resumption for `TeamMode::Tasks`!
+    // Restores the persisted `TaskBoard`, marks the resumed task `Done`, drains any sibling
+    // concurrently paused tasks in the same wave, and executes all remaining dependent waves.
+    if saved.mode == "tasks" {
+        let run_key = parent_ctx.run_id.clone();
+        let board = if let Some(shared) = &team.shared_task_board {
+            shared
+                .restore_run(&run_key, saved.task_board_items.clone())
+                .await?;
+            shared.clone()
+        } else {
+            let b = SharedTaskBoard::new(Vec::new())?;
+            b.restore_run(&run_key, saved.task_board_items.clone())
+                .await?;
+            b
+        };
+        if let Some(ref tid) = saved.paused_task_id {
+            board
+                .mark_done_for_run(&run_key, tid, resumed_out.text.clone())
+                .await;
+        }
+        if !saved.pending_task_pauses.is_empty() {
+            let next_pause = saved.pending_task_pauses.remove(0);
+            saved.task_board_items = board.items_for_run(&run_key).await;
+            saved.paused_task_id = Some(next_pause.task_id);
+            saved.paused_member_id = next_pause.member_id;
+            saved.child_checkpoint_id = next_pause.paused.checkpoint_id.clone();
+            saved.cost_usd_used += team_budget.snapshot().cost_usd_used;
+            let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &saved).await?;
+            return emit_team_exec_result(
+                TeamExecResult::Paused {
+                    checkpoint_id: team_cp_id,
+                    paused: next_pause.paused,
+                },
+                tx,
+            )
+            .await;
+        }
+
+        let res = run_tasks_waves(
+            team,
+            &parent_ctx,
+            &saved.original_input,
+            &board,
+            &run_key,
+            &team_budget,
+            saved.cost_usd_used,
+            saved.total_usage,
+            saved.total_turns,
+            saved.effective_taint,
+            saved.partial_errors,
+            tx,
+        )
+        .await?;
+        return emit_team_exec_result(res, tx).await;
     }
 
     saved
@@ -673,6 +772,7 @@ async fn execute_resumed_team(
         let (next_member_id, next_paused) = saved.pending_pauses.remove(0);
         saved.paused_member_id = next_member_id;
         saved.child_checkpoint_id = next_paused.checkpoint_id.clone();
+        saved.cost_usd_used += team_budget.snapshot().cost_usd_used;
         let team_cp_id = save_team_pause_checkpoint(team, &parent_ctx, &saved).await?;
         return emit_team_exec_result(
             TeamExecResult::Paused {
@@ -736,6 +836,11 @@ async fn execute_resumed_team(
                     pending_pauses: Vec::new(),
                     completed_reports: saved.completed_reports.clone(),
                     remaining_assignments: remaining[idx + 1..].to_vec(),
+                    paused_task_id: None,
+                    task_board_items: Vec::new(),
+                    pending_task_pauses: Vec::new(),
+                    partial_errors: BTreeMap::new(),
+                    cost_usd_used: saved.cost_usd_used + team_budget.snapshot().cost_usd_used,
                     total_usage: saved.total_usage,
                     total_turns: saved.total_turns,
                     effective_taint: saved.effective_taint,
@@ -803,6 +908,11 @@ async fn execute_resumed_team(
                     pending_pauses: Vec::new(),
                     completed_reports: saved.completed_reports,
                     remaining_assignments: Vec::new(),
+                    paused_task_id: None,
+                    task_board_items: Vec::new(),
+                    pending_task_pauses: Vec::new(),
+                    partial_errors: BTreeMap::new(),
+                    cost_usd_used: saved.cost_usd_used + team_budget.snapshot().cost_usd_used,
                     total_usage: saved.total_usage,
                     total_turns: saved.total_turns,
                     effective_taint: saved.effective_taint,
@@ -826,7 +936,7 @@ async fn execute_resumed_team(
     metadata.insert("rago.taint".to_string(), json!(saved.effective_taint));
     metadata.insert(
         "rago.cost_usd".to_string(),
-        json!(team_budget.snapshot().cost_usd_used),
+        json!(saved.cost_usd_used + team_budget.snapshot().cost_usd_used),
     );
     let _ = tx
         .send(Ok(RunEvent::TextDelta {
@@ -992,6 +1102,11 @@ async fn run_broadcast(
             pending_pauses: paused_members,
             completed_reports,
             remaining_assignments: Vec::new(),
+            paused_task_id: None,
+            task_board_items: Vec::new(),
+            pending_task_pauses: Vec::new(),
+            partial_errors: BTreeMap::new(),
+            cost_usd_used: team_budget.snapshot().cost_usd_used,
             total_usage,
             total_turns,
             effective_taint,
@@ -1012,6 +1127,10 @@ async fn run_broadcast(
 
     let mut metadata = BTreeMap::new();
     metadata.insert("rago.taint".to_string(), json!(effective_taint));
+    metadata.insert(
+        "rago.cost_usd".to_string(),
+        json!(team_budget.snapshot().cost_usd_used),
+    );
     if !partial_errors.is_empty() {
         metadata.insert("rago.partial_errors".to_string(), json!(partial_errors));
     }
@@ -1212,6 +1331,10 @@ async fn run_route(
             let eff_taint = parent_ctx.taint.max(extract_output_taint(&out));
             out.metadata
                 .insert("rago.taint".to_string(), json!(eff_taint));
+            out.metadata.insert(
+                "rago.cost_usd".to_string(),
+                json!(team_budget.snapshot().cost_usd_used),
+            );
             let _ = tx
                 .send(Ok(RunEvent::TextDelta {
                     text: out.text.clone(),
@@ -1228,6 +1351,11 @@ async fn run_route(
                 pending_pauses: Vec::new(),
                 completed_reports: Vec::new(),
                 remaining_assignments: Vec::new(),
+                paused_task_id: None,
+                task_board_items: Vec::new(),
+                pending_task_pauses: Vec::new(),
+                partial_errors: BTreeMap::new(),
+                cost_usd_used: team_budget.snapshot().cost_usd_used,
                 total_usage: TokenUsage::default(),
                 total_turns: 0,
                 effective_taint: parent_ctx.taint,
@@ -1355,6 +1483,11 @@ async fn run_coordinate(
                     pending_pauses: Vec::new(),
                     completed_reports,
                     remaining_assignments: assignments[idx + 1..].to_vec(),
+                    paused_task_id: None,
+                    task_board_items: Vec::new(),
+                    pending_task_pauses: Vec::new(),
+                    partial_errors: BTreeMap::new(),
+                    cost_usd_used: team_budget.snapshot().cost_usd_used,
                     total_usage,
                     total_turns,
                     effective_taint,
@@ -1423,6 +1556,11 @@ async fn run_coordinate(
                     pending_pauses: Vec::new(),
                     completed_reports,
                     remaining_assignments: Vec::new(),
+                    paused_task_id: None,
+                    task_board_items: Vec::new(),
+                    pending_task_pauses: Vec::new(),
+                    partial_errors: BTreeMap::new(),
+                    cost_usd_used: team_budget.snapshot().cost_usd_used,
                     total_usage,
                     total_turns,
                     effective_taint,
@@ -1446,6 +1584,10 @@ async fn run_coordinate(
 
     let mut metadata = BTreeMap::new();
     metadata.insert("rago.taint".to_string(), json!(effective_taint));
+    metadata.insert(
+        "rago.cost_usd".to_string(),
+        json!(team_budget.snapshot().cost_usd_used),
+    );
     if !partial_errors.is_empty() {
         metadata.insert("rago.partial_errors".to_string(), json!(partial_errors));
     }
@@ -1493,10 +1635,38 @@ async fn run_tasks(
         b
     };
 
-    let mut total_usage = TokenUsage::default();
-    let mut total_turns = 0u32;
-    let mut effective_taint = parent_ctx.taint;
-    let mut partial_errors: BTreeMap<String, String> = BTreeMap::new();
+    run_tasks_waves(
+        team,
+        parent_ctx,
+        input,
+        &board,
+        &run_key,
+        team_budget,
+        0.0,
+        TokenUsage::default(),
+        0,
+        parent_ctx.taint,
+        BTreeMap::new(),
+        tx,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_tasks_waves(
+    team: &Team,
+    parent_ctx: &RunContext,
+    input: &RunInput,
+    board: &SharedTaskBoard,
+    run_key: &str,
+    team_budget: &BudgetTracker,
+    prior_cost_usd: f64,
+    mut total_usage: TokenUsage,
+    mut total_turns: u32,
+    mut effective_taint: TaintLevel,
+    mut partial_errors: BTreeMap<String, String>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<TeamExecResult, RagoError> {
     let allow_partial = matches!(
         team.failure_policy,
         FailurePolicy::ContinuePartial
@@ -1506,8 +1676,8 @@ async fn run_tasks(
             }
     );
 
-    while !board.all_finished_for_run(&run_key).await {
-        let wave = board.ready_tasks_for_run(&run_key).await;
+    while !board.all_finished_for_run(run_key).await {
+        let wave = board.ready_tasks_for_run(run_key).await;
         if wave.is_empty() {
             if allow_partial && !partial_errors.is_empty() {
                 break;
@@ -1520,7 +1690,7 @@ async fn run_tasks(
         let fanout = wave.len().max(1);
         let mut futs = Vec::with_capacity(fanout);
         for (idx, task) in wave.into_iter().enumerate() {
-            board.mark_claimed_for_run(&run_key, &task.id).await;
+            board.mark_claimed_for_run(run_key, &task.id).await;
             let member = task
                 .assignee_id
                 .as_deref()
@@ -1541,7 +1711,7 @@ async fn run_tasks(
                 .metadata
                 .insert(crate::tasks::TEAM_RUN_ID_KEY.to_string(), json!(run_key));
 
-            let dep_ctx = board.dependency_context_for_run(&run_key, &task).await;
+            let dep_ctx = board.dependency_context_for_run(run_key, &task).await;
             let brief = if dep_ctx.is_empty() {
                 format!("Task [{}]: {}", task.id, task.description)
             } else {
@@ -1571,6 +1741,7 @@ async fn run_tasks(
         }
 
         let wave_results = join_all(futs).await;
+        let mut wave_pauses: Vec<PausedTaskInfo> = Vec::new();
         for (task_id, member_id, res) in wave_results {
             match res {
                 Ok(ChildMemberOutcome::Completed(out)) => {
@@ -1578,36 +1749,18 @@ async fn run_tasks(
                     total_usage.add_assign(out.usage);
                     total_turns = total_turns.saturating_add(out.turns);
                     effective_taint = effective_taint.max(extract_output_taint(&out));
-                    board.mark_done_for_run(&run_key, &task_id, out.text).await;
+                    board.mark_done_for_run(run_key, &task_id, out.text).await;
                 }
                 Ok(ChildMemberOutcome::Paused(paused)) => {
-                    let completed_reports: Vec<(String, String)> = board
-                        .items_for_run(&run_key)
-                        .await
-                        .into_iter()
-                        .filter_map(|t| t.output.map(|o| (t.id, o)))
-                        .collect();
-                    let state = TeamCheckpointState {
-                        mode: "tasks".to_string(),
-                        original_input: input.clone(),
-                        paused_member_id: member_id,
-                        child_checkpoint_id: paused.checkpoint_id.clone(),
-                        pending_pauses: Vec::new(),
-                        completed_reports,
-                        remaining_assignments: Vec::new(),
-                        total_usage,
-                        total_turns,
-                        effective_taint,
-                    };
-                    let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
-                    return Ok(TeamExecResult::Paused {
-                        checkpoint_id: cp_id,
+                    wave_pauses.push(PausedTaskInfo {
+                        task_id,
+                        member_id,
                         paused,
                     });
                 }
                 Err(err) => {
                     board
-                        .mark_failed_for_run(&run_key, &task_id, err.to_string())
+                        .mark_failed_for_run(run_key, &task_id, err.to_string())
                         .await;
                     if allow_partial {
                         partial_errors.insert(task_id, err.to_string());
@@ -1617,10 +1770,43 @@ async fn run_tasks(
                 }
             }
         }
+
+        // #70: Process ALL wave results first so sibling completions are persisted on the board,
+        // and preserve ALL concurrently paused tasks so none are dropped on resume!
+        if !wave_pauses.is_empty() {
+            let first = wave_pauses.remove(0);
+            let board_items = board.items_for_run(run_key).await;
+            let completed_reports: Vec<(String, String)> = board_items
+                .iter()
+                .filter_map(|t| t.output.as_ref().map(|o| (t.id.clone(), o.clone())))
+                .collect();
+            let state = TeamCheckpointState {
+                mode: "tasks".to_string(),
+                original_input: input.clone(),
+                paused_member_id: first.member_id,
+                child_checkpoint_id: first.paused.checkpoint_id.clone(),
+                pending_pauses: Vec::new(),
+                completed_reports,
+                remaining_assignments: Vec::new(),
+                paused_task_id: Some(first.task_id),
+                task_board_items: board_items,
+                pending_task_pauses: wave_pauses,
+                partial_errors,
+                cost_usd_used: prior_cost_usd + team_budget.snapshot().cost_usd_used,
+                total_usage,
+                total_turns,
+                effective_taint,
+            };
+            let cp_id = save_team_pause_checkpoint(team, parent_ctx, &state).await?;
+            return Ok(TeamExecResult::Paused {
+                checkpoint_id: cp_id,
+                paused: first.paused,
+            });
+        }
     }
 
     let summary = board
-        .items_for_run(&run_key)
+        .items_for_run(run_key)
         .await
         .into_iter()
         .map(|t| format!("[{}]: {}", t.id, t.output.unwrap_or_default()))
@@ -1635,6 +1821,10 @@ async fn run_tasks(
 
     let mut metadata = BTreeMap::new();
     metadata.insert("rago.taint".to_string(), json!(effective_taint));
+    metadata.insert(
+        "rago.cost_usd".to_string(),
+        json!(prior_cost_usd + team_budget.snapshot().cost_usd_used),
+    );
     if !partial_errors.is_empty() {
         metadata.insert("rago.partial_errors".to_string(), json!(partial_errors));
     }

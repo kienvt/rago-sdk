@@ -160,6 +160,16 @@ struct AgentCheckpointState {
     /// Present when this pause originated from a delegated child member returning `ApprovalRequired` (#59).
     #[serde(default)]
     delegated_pause: Option<DelegatedPauseState>,
+    /// Queue of additional delegated tool calls that paused concurrently in the same parallel
+    /// tool batch (#69), resumed sequentially so no paused child is ever dropped.
+    #[serde(default)]
+    pending_delegated_pauses: Vec<DelegatedPauseState>,
+    /// Persisted RAG context block captured before HITL pause so resumed turns stay grounded (#79).
+    #[serde(default)]
+    retrieved_context_block: Option<String>,
+    /// Persisted RAG citation anchors captured before HITL pause (#79).
+    #[serde(default)]
+    retrieved_citations: Vec<serde_json::Value>,
     approval_target_tool: String,
     approval_cache_key: String,
     /// Frozen least-privilege capabilities captured at pause time (S9).
@@ -475,6 +485,19 @@ impl Agent {
             ctx.metadata.insert(
                 "rago.compliance.force_hitl".to_string(),
                 serde_json::json!(true),
+            );
+        }
+        // #79: Restore retrieved RAG context & citations captured before HITL pause.
+        if let Some(ref block) = state.retrieved_context_block {
+            ctx.metadata.insert(
+                "rago.retrieved_context_block".to_string(),
+                serde_json::Value::String(block.clone()),
+            );
+        }
+        if !state.retrieved_citations.is_empty() {
+            ctx.metadata.insert(
+                "rago.retrieved_citations".to_string(),
+                serde_json::Value::Array(state.retrieved_citations.clone()),
             );
         }
 
@@ -1206,6 +1229,7 @@ async fn execute_resumed_loop(
                     guardian.as_ref(),
                     dp.call,
                     next_child_cp,
+                    state.pending_delegated_pauses,
                     pending,
                     &state.messages,
                     &budget,
@@ -1241,6 +1265,36 @@ async fn execute_resumed_loop(
                     tx,
                 )
                 .await?;
+                // #69: If additional parallel delegated tools paused in the same batch,
+                // promote the next paused child checkpoint before continuing pending calls or turns!
+                if !state.pending_delegated_pauses.is_empty() {
+                    let next_dp = state.pending_delegated_pauses.remove(0);
+                    save_delegated_pause_checkpoint(
+                        agent,
+                        ctx,
+                        guardian.as_ref(),
+                        next_dp.call,
+                        next_dp.child_checkpoint_id,
+                        state.pending_delegated_pauses,
+                        pending,
+                        &state.messages,
+                        &budget,
+                        state.total_usage,
+                        &state.structured_output,
+                        &state.response_format,
+                        &state.frontend_tools,
+                        &state.pending_frontend_calls,
+                        &audit_sink,
+                        loop_started,
+                        run_created_utc,
+                        &tools_used,
+                        &agent.spec.model.model_id,
+                        None,
+                        tx,
+                    )
+                    .await?;
+                    return Ok(());
+                }
                 if !pending.is_empty() {
                     let paused = evaluate_and_dispatch_tool_calls(
                         agent,
@@ -1310,7 +1364,7 @@ async fn execute_resumed_loop(
             ApprovalDecision::ApproveOnce | ApprovalDecision::ApproveSession => {
                 if let Some((approved_call, remaining_calls)) = pending.split_first() {
                     // Execute ONLY the approved tool first.
-                    let delegated_pause = execute_approved_tool_batch(
+                    let mut delegated_pauses = execute_approved_tool_batch(
                         agent,
                         ctx,
                         guardian.as_ref(),
@@ -1319,13 +1373,22 @@ async fn execute_resumed_loop(
                         tx,
                     )
                     .await?;
-                    if let Some((paused_call, child_cp_id)) = delegated_pause {
+                    if !delegated_pauses.is_empty() {
+                        let (paused_call, child_cp_id) = delegated_pauses.remove(0);
+                        let extra_pauses: Vec<DelegatedPauseState> = delegated_pauses
+                            .into_iter()
+                            .map(|(call, child_checkpoint_id)| DelegatedPauseState {
+                                call,
+                                child_checkpoint_id,
+                            })
+                            .collect();
                         save_delegated_pause_checkpoint(
                             agent,
                             ctx,
                             guardian.as_ref(),
                             paused_call,
                             child_cp_id,
+                            extra_pauses,
                             remaining_calls.to_vec(),
                             &state.messages,
                             &budget,
@@ -2108,7 +2171,7 @@ async fn evaluate_and_dispatch_tool_calls(
 
         if !allowed_calls.is_empty() {
             let mut temp_msgs = Vec::new();
-            let delegated_pause = execute_approved_tool_batch(
+            let mut delegated_pauses = execute_approved_tool_batch(
                 agent,
                 ctx,
                 guardian,
@@ -2137,7 +2200,7 @@ async fn evaluate_and_dispatch_tool_calls(
                     }
                 }
             }
-            if let Some((paused_call, child_cp_id)) = delegated_pause {
+            if !delegated_pauses.is_empty() {
                 for (cid, out) in prefix_results {
                     let msg = Message::tool_result(cid, out.content, out.is_error);
                     if let Some(store) = &agent.storage {
@@ -2145,12 +2208,21 @@ async fn evaluate_and_dispatch_tool_calls(
                     }
                     messages.push(msg);
                 }
+                let (paused_call, child_cp_id) = delegated_pauses.remove(0);
+                let extra_pauses: Vec<DelegatedPauseState> = delegated_pauses
+                    .into_iter()
+                    .map(|(call, child_checkpoint_id)| DelegatedPauseState {
+                        call,
+                        child_checkpoint_id,
+                    })
+                    .collect();
                 save_delegated_pause_checkpoint(
                     agent,
                     ctx,
                     guardian,
                     paused_call,
                     child_cp_id,
+                    extra_pauses,
                     tool_calls[ask_idx..].to_vec(),
                     messages,
                     budget,
@@ -2183,6 +2255,7 @@ async fn evaluate_and_dispatch_tool_calls(
         if let Some(g) = guardian {
             agent.persist_session_vault(ctx, g).await;
         }
+        let (retrieved_context_block, retrieved_citations) = extract_retrieved_rag_state(ctx);
         let cp_state = AgentCheckpointState {
             messages: messages.clone(),
             pending_tool_calls: pending_calls,
@@ -2194,6 +2267,9 @@ async fn evaluate_and_dispatch_tool_calls(
             frontend_tools: frontend_tools.to_vec(),
             pending_frontend_calls: pending_frontend_calls.to_vec(),
             delegated_pause: None,
+            pending_delegated_pauses: Vec::new(),
+            retrieved_context_block,
+            retrieved_citations,
             approval_target_tool: target_tool.clone(),
             approval_cache_key: cache_key,
             allowed_capabilities: ctx.allowed_capabilities.clone(),
@@ -2311,9 +2387,17 @@ async fn evaluate_and_dispatch_tool_calls(
     while chunk_start < allowed_calls.len() {
         let chunk_end = (chunk_start + max_parallel).min(allowed_calls.len());
         let batch = &allowed_calls[chunk_start..chunk_end];
-        if let Some((paused_call, child_cp_id)) =
-            execute_approved_tool_batch(agent, ctx, guardian, batch, messages, tx).await?
-        {
+        let mut delegated_pauses =
+            execute_approved_tool_batch(agent, ctx, guardian, batch, messages, tx).await?;
+        if !delegated_pauses.is_empty() {
+            let (paused_call, child_cp_id) = delegated_pauses.remove(0);
+            let extra_pauses: Vec<DelegatedPauseState> = delegated_pauses
+                .into_iter()
+                .map(|(call, child_checkpoint_id)| DelegatedPauseState {
+                    call,
+                    child_checkpoint_id,
+                })
+                .collect();
             let remaining = allowed_calls[chunk_end..].to_vec();
             save_delegated_pause_checkpoint(
                 agent,
@@ -2321,6 +2405,7 @@ async fn evaluate_and_dispatch_tool_calls(
                 guardian,
                 paused_call,
                 child_cp_id,
+                extra_pauses,
                 remaining,
                 messages,
                 budget,
@@ -2346,6 +2431,21 @@ async fn evaluate_and_dispatch_tool_calls(
     Ok(false)
 }
 
+fn extract_retrieved_rag_state(ctx: &RunContext) -> (Option<String>, Vec<serde_json::Value>) {
+    let block = ctx
+        .metadata
+        .get("rago.retrieved_context_block")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    let citations = ctx
+        .metadata
+        .get("rago.retrieved_citations")
+        .and_then(serde_json::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    (block, citations)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn save_delegated_pause_checkpoint(
     agent: &Agent,
@@ -2353,6 +2453,7 @@ async fn save_delegated_pause_checkpoint(
     guardian: Option<&GuardedSession>,
     paused_call: ToolCallRequest,
     child_checkpoint_id: String,
+    pending_delegated_pauses: Vec<DelegatedPauseState>,
     remaining_calls: Vec<ToolCallRequest>,
     messages: &[Message],
     budget: &BudgetTracker,
@@ -2385,6 +2486,7 @@ async fn save_delegated_pause_checkpoint(
     if let Some(g) = guardian {
         agent.persist_session_vault(ctx, g).await;
     }
+    let (retrieved_context_block, retrieved_citations) = extract_retrieved_rag_state(ctx);
     let cp_state = AgentCheckpointState {
         messages: messages.to_vec(),
         pending_tool_calls: remaining_calls,
@@ -2399,6 +2501,9 @@ async fn save_delegated_pause_checkpoint(
             call: paused_call,
             child_checkpoint_id: child_checkpoint_id.clone(),
         }),
+        pending_delegated_pauses,
+        retrieved_context_block,
+        retrieved_citations,
         approval_target_tool: target_tool.clone(),
         approval_cache_key: format!("delegated:{target_tool}:{child_checkpoint_id}"),
         allowed_capabilities: ctx.allowed_capabilities.clone(),
@@ -2532,7 +2637,7 @@ async fn execute_approved_tool_batch(
     batch: &[ToolCallRequest],
     messages: &mut Vec<Message>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
-) -> Result<Option<(ToolCallRequest, String)>, RagoError> {
+) -> Result<Vec<(ToolCallRequest, String)>, RagoError> {
     let mut ctx_snapshot = ctx.clone();
     // #35 & #61: Provide sanitized, tool-pair-valid conversation history so `DelegateToMemberTool`
     // in `ContextMode::Shared` never sends an in-flight Assistant `ToolCall` lacking its `ToolResult`.
@@ -2611,16 +2716,14 @@ async fn execute_approved_tool_batch(
     });
 
     let results = join_all(futs).await;
-    let mut first_delegated_pause: Option<(ToolCallRequest, String)> = None;
+    let mut delegated_pauses: Vec<(ToolCallRequest, String)> = Vec::new();
     for (call, outcome, duration_ms) in results {
         let tool_output = match outcome {
             Ok(out) => out,
-            Err(RagoError::ApprovalRequired { checkpoint_id })
-                if first_delegated_pause.is_none() =>
-            {
-                // #59: Bubble child member HITL pause up to the parent Agent instead of
-                // converting it into a tool error string!
-                first_delegated_pause = Some((call, checkpoint_id));
+            Err(RagoError::ApprovalRequired { checkpoint_id }) => {
+                // #59 & #69: Bubble EVERY child member HITL pause in the parallel batch up to the
+                // parent Agent instead of dropping 2nd+ paused children into tool error strings!
+                delegated_pauses.push((call, checkpoint_id));
                 continue;
             }
             Err(err) => ToolOutput::error(err.to_string()),
@@ -2639,7 +2742,7 @@ async fn execute_approved_tool_batch(
         .await?;
     }
 
-    Ok(first_delegated_pause)
+    Ok(delegated_pauses)
 }
 
 #[allow(clippy::too_many_arguments)]
