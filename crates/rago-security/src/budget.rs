@@ -152,6 +152,21 @@ impl BudgetTracker {
         }
         Ok(())
     }
+
+    /// Records token/cost usage without returning `BudgetExceeded` (returns `Ok(true)` if any
+    /// ceiling was crossed so callers can return an already-streamed final answer while halting
+    /// any further turns, #83).
+    pub fn record_usage_returning_exceeded(
+        &self,
+        usage: TokenUsage,
+        cost_usd: f64,
+    ) -> Result<bool, RagoError> {
+        match self.record_usage(usage, cost_usd) {
+            Ok(()) => Ok(false),
+            Err(RagoError::BudgetExceeded(_)) => Ok(true),
+            Err(other) => Err(other),
+        }
+    }
 }
 
 #[cfg(test)]

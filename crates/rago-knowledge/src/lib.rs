@@ -60,7 +60,9 @@ pub use milvus::{MilvusStore, compile_milvus_filter};
 #[cfg(feature = "opensearch")]
 pub use opensearch::{OpenSearchStore, compile_opensearch_filter};
 #[cfg(feature = "pgvector")]
-pub use pgvector::{CompiledPgFilter, PgBindValue, PgVectorStore, compile_pg_filter};
+pub use pgvector::{
+    CompiledPgFilter, PgBindValue, PgVectorStore, build_pgvector_hnsw_index_sql, compile_pg_filter,
+};
 #[cfg(feature = "qdrant")]
 pub use qdrant::{QdrantStore, compile_qdrant_filter};
 pub use rag::{KnowledgeBase, SearchKnowledgeTool};

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream, StreamExt};
 use rago_core::{
     Model, ModelRequest, ModelResponse, ModelStreamChunk, ProviderErrorCode, RagoError,
 };
@@ -105,7 +105,33 @@ impl Model for FallbackModel {
                 attempt_req.model_id = backend.model_id().to_string();
             }
             match backend.generate_stream(attempt_req, cancel.clone()).await {
-                Ok(stream) => return Ok(stream),
+                Ok(mut stream) => {
+                    // #85: Peek the FIRST stream item before committing to this backend so
+                    // errors emitted immediately after stream creation (e.g., SSE 429/503 or
+                    // early stream failure) still fail over cleanly to the next backup model!
+                    match stream.next().await {
+                        Some(Ok(first_chunk)) => {
+                            let combined = stream::once(async move { Ok(first_chunk) })
+                                .chain(stream)
+                                .boxed();
+                            return Ok(combined);
+                        }
+                        Some(Err(err)) => {
+                            if !should_failover(&err) || idx + 1 >= self.backends.len() {
+                                return Err(err);
+                            }
+                            tracing::warn!(
+                                failed_index = idx,
+                                error_code = err.safe_code(),
+                                "primary model stream failed before first chunk; failing over to next backend"
+                            );
+                            last_err = Some(err);
+                        }
+                        None => {
+                            return Ok(stream::empty().boxed());
+                        }
+                    }
+                }
                 Err(err) => {
                     if !should_failover(&err) || idx + 1 >= self.backends.len() {
                         return Err(err);

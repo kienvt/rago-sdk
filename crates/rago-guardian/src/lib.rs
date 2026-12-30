@@ -11,8 +11,8 @@ pub mod utf8;
 
 pub use injection::{InjectionGuard, InjectionVerdict};
 pub use leak::{
-    CanaryGuard, ModelIdentityScrubber, NgramLeakGuard, ScrubAction, ScrubOutcome,
-    strip_public_sections,
+    CanaryGuard, IdentityScrubMode, ModelIdentityScrubber, NgramLeakGuard, ScrubAction,
+    ScrubOutcome, strip_public_sections,
 };
 pub use mask_vault::{
     MaskVault, MaskVaultSnapshot, UnmaskPolicy, derive_vault_key, luhn_valid,

@@ -519,11 +519,40 @@ const SENSITIVE_KEY_SUBSTRINGS: &[&str] = &[
     "ssn",
 ];
 
+/// Benign pagination & LLM token-accounting keys exempted from `"token"` redaction (#87).
+const SAFE_TOKEN_KEYS: &[&str] = &[
+    "page_token",
+    "next_page_token",
+    "prev_page_token",
+    "previous_page_token",
+    "continuation_token",
+    "cursor_token",
+    "sync_token",
+    "max_tokens",
+    "max_output_tokens",
+    "max_completion_tokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "total_tokens",
+    "input_tokens",
+    "output_tokens",
+    "token_count",
+    "tokens_used",
+    "budget_tokens",
+    "cache_read_tokens",
+    "cache_creation_tokens",
+    "tokenizer",
+];
+
 fn is_sensitive_json_key(key: &str) -> bool {
     let lower = key.to_ascii_lowercase();
+    let normalized = lower.replace('-', "_");
+    if SAFE_TOKEN_KEYS.contains(&normalized.as_str()) {
+        return false;
+    }
     SENSITIVE_KEY_SUBSTRINGS
         .iter()
-        .any(|pat| lower.contains(pat))
+        .any(|pat| normalized.contains(pat))
 }
 
 /// Recursively redacts sensitive JSON keys (passwords, tokens, API keys, secrets) and masks

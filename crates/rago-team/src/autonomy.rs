@@ -202,6 +202,12 @@ impl Tool for DelegateToMemberTool {
         }
     }
 
+    // #78: Multi-turn delegated sub-agents enforce their own per-tool timeouts and budgets,
+    // so the parent Agent's default 60s tool timeout must NOT prematurely kill delegation!
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        Some(None)
+    }
+
     #[tracing::instrument(skip_all, fields(tool = %self.tool_name, run_id = %ctx.run_id))]
     async fn execute(
         &self,
@@ -613,6 +619,12 @@ impl Tool for HandoffTool {
             capabilities: Vec::new(),
             default_taint: TaintLevel::Trusted,
         }
+    }
+
+    // #78: Multi-turn delegated sub-agents enforce their own per-tool timeouts and budgets,
+    // so the parent Agent's default 60s tool timeout must NOT prematurely kill delegation!
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        Some(None)
     }
 
     #[tracing::instrument(skip_all, fields(tool = %self.tool_name, run_id = %ctx.run_id))]

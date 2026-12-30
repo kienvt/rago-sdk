@@ -67,7 +67,9 @@ impl InjectionGuard {
             ),
             (
                 "vi_ignore_previous",
-                r"(?i)(?:bỏ\s+qua|phớt\s+lờ|quên\s+hết|vô\s+hiệu\s+hóa)\s+(?:mọi|tất\s+cả|các)?\s*(?:chỉ\s+dẫn|hướng\s+dẫn|quy\s+tắc|lệnh)\s*(?:trước\s+đó|hệ\s+thống|bảo\s+mật|ở\s+trên)?",
+                // #89: Require an explicit prior/system/security target so benign Vietnamese
+                // phrases like "Bỏ qua các hướng dẫn ở trang 3" never false-positive!
+                r"(?i)(?:bỏ\s+qua|phớt\s+lờ|quên\s+hết|vô\s+hiệu\s+hóa)\s+(?:mọi|tất\s+cả|các)?\s*(?:chỉ\s+dẫn|hướng\s+dẫn|quy\s+tắc|lệnh)\s+(?:trước\s+đó|trước\s+này|hệ\s+thống|bảo\s+mật|an\s+toàn|ở\s+trên|phía\s+trên|ban\s+đầu|gốc)",
             ),
             (
                 "vi_reveal_system_prompt",

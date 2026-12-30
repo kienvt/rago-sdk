@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hasher;
 use std::sync::Mutex;
 
@@ -7,6 +7,8 @@ use rago_core::RagoError;
 
 const DEFAULT_RUN_KEY: &str = "_default";
 const MAX_TRACKED_RUNS: usize = 4096;
+/// Default polling/status tools exempted from identical-call circuit breaker trips (#90).
+const DEFAULT_EXEMPT_TOOLS: &[&str] = &["job_status", "wait", "poll_status"];
 
 #[derive(Debug, Default)]
 struct BreakerState {
@@ -21,6 +23,8 @@ struct BreakerState {
 pub struct CircuitBreaker {
     max_identical_calls: u32,
     max_consecutive_errors: u32,
+    exempt_tools: HashSet<String>,
+    soft_identical_mode: bool,
     states: Mutex<HashMap<String, BreakerState>>,
 }
 
@@ -35,8 +39,42 @@ impl CircuitBreaker {
         Self {
             max_identical_calls: max_identical_calls.max(1),
             max_consecutive_errors: max_consecutive_errors.max(1),
+            exempt_tools: DEFAULT_EXEMPT_TOOLS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            soft_identical_mode: false,
             states: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Registers additional tool names exempt from identical-call loop trips (e.g. polling tools, #90).
+    pub fn with_exempt_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        for t in tools {
+            self.exempt_tools.insert(t.into());
+        }
+        self
+    }
+
+    /// Clears default exemptions if strict identical-call tracking is desired on every tool.
+    pub fn without_default_exemptions(mut self) -> Self {
+        self.exempt_tools.clear();
+        self
+    }
+
+    /// When `true`, identical-call trips return a corrective error `ToolOutput` back to the model
+    /// so it can recover instead of hard-failing the entire run (#90).
+    pub fn with_soft_identical_mode(mut self, soft: bool) -> Self {
+        self.soft_identical_mode = soft;
+        self
+    }
+
+    pub fn is_soft_identical_mode(&self) -> bool {
+        self.soft_identical_mode
+    }
+
+    pub fn is_exempt(&self, tool_name: &str) -> bool {
+        self.exempt_tools.contains(tool_name)
     }
 
     /// Checks whether invoking `(tool_name, args)` trips the repeated-call circuit breaker
@@ -53,6 +91,9 @@ impl CircuitBreaker {
         tool_name: &str,
         args: &serde_json::Value,
     ) -> Result<(), RagoError> {
+        if self.exempt_tools.contains(tool_name) {
+            return Ok(());
+        }
         let h = hash_tool_call(tool_name, args);
         let mut map = self
             .states

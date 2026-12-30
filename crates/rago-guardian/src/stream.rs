@@ -6,7 +6,9 @@ use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::injection::{InjectionGuard, InjectionVerdict};
-use crate::leak::{CanaryGuard, ModelIdentityScrubber, NgramLeakGuard, ScrubAction};
+use crate::leak::{
+    CanaryGuard, IdentityScrubMode, ModelIdentityScrubber, NgramLeakGuard, ScrubAction,
+};
 use crate::mask_vault::{MaskVault, MaskVaultSnapshot, UnmaskPolicy, redact_sensitive_json};
 #[cfg(feature = "ml-guard")]
 use crate::ml_guard::MlInjectionGuard;
@@ -27,6 +29,7 @@ pub struct GuardianConfig {
     pub enable_canary: bool,
     pub enable_ngram_guard: bool,
     pub model_identity_action: ScrubAction,
+    pub model_identity_mode: IdentityScrubMode,
     pub unmask_policy: UnmaskPolicy,
     pub extra_internal_tokens: Vec<String>,
     pub custom_injection_patterns: Vec<String>,
@@ -47,6 +50,7 @@ impl Default for GuardianConfig {
             enable_canary: true,
             enable_ngram_guard: true,
             model_identity_action: ScrubAction::Rewrite,
+            model_identity_mode: IdentityScrubMode::AllMentions,
             unmask_policy: UnmaskPolicy::UnmaskAuthorized,
             extra_internal_tokens: Vec::new(),
             custom_injection_patterns: Vec::new(),
@@ -91,7 +95,8 @@ impl GuardedSession {
             &config.brand_name,
             config.model_identity_action,
             &config.extra_internal_tokens,
-        );
+        )
+        .with_mode(config.model_identity_mode);
         let vault = MaskVault::new().with_plugins(pii_plugins);
         let injection = Arc::new(InjectionGuard::with_extra_patterns(
             &config.custom_injection_patterns,

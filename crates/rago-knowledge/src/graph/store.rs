@@ -633,6 +633,55 @@ mod sqlite_graph {
             )
             .execute(&self.pool)
             .await;
+
+            // #72: Backfill `label_lower` and `search_text` using Rust Unicode `.to_lowercase()`
+            // for pre-existing databases upgraded before Unicode search columns existed!
+            let legacy_rows = sqlx::query(
+                "SELECT node_id, label, canonical_key, summary FROM kg_nodes WHERE search_text = '' OR label_lower = ''",
+            )
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("sqlite graph backfill scan failed: {e}")))?;
+            for row in legacy_rows {
+                let node_id: String = row
+                    .try_get("node_id")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+                let label: String = row
+                    .try_get("label")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+                let canonical_key: Option<String> = row.try_get("canonical_key").ok().flatten();
+                let summary: Option<String> = row.try_get("summary").ok().flatten();
+                let label_lower = label.to_lowercase();
+                let mut search_parts = vec![label_lower.clone()];
+                if let Some(ref k) = canonical_key {
+                    search_parts.push(k.to_lowercase());
+                }
+                if let Some(ref s) = summary {
+                    search_parts.push(s.to_lowercase());
+                }
+                let search_text = search_parts.join(" ");
+                sqlx::query(
+                    "UPDATE kg_nodes SET label_lower = ?1, search_text = ?2 WHERE node_id = ?3",
+                )
+                .bind(&label_lower)
+                .bind(&search_text)
+                .bind(&node_id)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| {
+                    RagoError::Storage(format!("sqlite graph backfill update failed: {e}"))
+                })?;
+            }
+            // Also backfill `kg_node_sources` from legacy `kg_nodes` rows that predate `kg_node_sources`.
+            let _ = sqlx::query(
+                "INSERT INTO kg_node_sources (node_id, doc_id, tenant_id, subject_id, metadata_json)
+                 SELECT node_id, doc_id, tenant_id, subject_id, metadata_json
+                 FROM kg_nodes
+                 WHERE doc_id IS NOT NULL AND doc_id <> ''
+                 ON CONFLICT(node_id, doc_id) DO NOTHING",
+            )
+            .execute(&self.pool)
+            .await;
             Ok(())
         }
     }
@@ -1487,6 +1536,20 @@ mod pg_graph {
                     RagoError::Storage(format!("postgres graph schema failed: {e}"))
                 })?;
             }
+            // #73: Backfill `kg_node_sources` from pre-existing `kg_nodes` rows on upgraded databases
+            // so `EXISTS (SELECT 1 FROM kg_node_sources ...)` ACL queries remain backwards-compatible.
+            sqlx::query(
+                "INSERT INTO kg_node_sources (node_id, doc_id, metadata)
+                 SELECT node_id, doc_id, metadata
+                 FROM kg_nodes
+                 WHERE doc_id IS NOT NULL AND doc_id <> ''
+                 ON CONFLICT (node_id, doc_id) DO NOTHING",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                RagoError::Storage(format!("postgres kg_node_sources backfill failed: {e}"))
+            })?;
             Ok(())
         }
     }

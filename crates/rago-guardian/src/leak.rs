@@ -158,14 +158,28 @@ pub struct ScrubOutcome {
     pub blocked: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IdentityScrubMode {
+    /// Scrubs every mention of upstream LLM vendor/model names (strict Gov-VN / white-label default).
+    #[default]
+    AllMentions,
+    /// Scrubs vendor/model names ONLY inside self-identification claims (e.g. "I am ChatGPT",
+    /// "Tôi là Claude do Anthropic phát triển"), preserving factual technical references (#86).
+    /// Internal tool names (`rago_internal_*` & `extra_internal_tokens`) are ALWAYS scrubbed.
+    SelfIdentificationOnly,
+}
+
 /// O(n) `aho-corasick` + obfuscated-token scrubber preventing base model vendor/identity leakage
 /// (`OpenAI`, `GPT-*`, `ChatGPT`, internal tool/skill identifiers).
 #[derive(Debug, Clone)]
 pub struct ModelIdentityScrubber {
     brand_name: String,
     action: ScrubAction,
+    mode: IdentityScrubMode,
     ac: AhoCorasick,
+    internal_ac: AhoCorasick,
     obfuscated_re: Option<Regex>,
+    self_id_cue_re: Option<Regex>,
 }
 
 impl ModelIdentityScrubber {
@@ -195,9 +209,11 @@ impl ModelIdentityScrubber {
             "Gemini".to_string(),
             "rago_internal_".to_string(),
         ];
+        let mut internal_patterns: Vec<String> = vec!["rago_internal_".to_string()];
         for tok in extra_internal_tokens {
             if !tok.trim().is_empty() {
                 patterns.push(tok.clone());
+                internal_patterns.push(tok.clone());
             }
         }
 
@@ -207,17 +223,36 @@ impl ModelIdentityScrubber {
             .build(&patterns)
             .unwrap_or_else(|_| unreachable_ac());
 
+        let internal_ac = AhoCorasickBuilder::new()
+            .ascii_case_insensitive(true)
+            .match_kind(MatchKind::LeftmostLongest)
+            .build(&internal_patterns)
+            .unwrap_or_else(|_| unreachable_ac());
+
         let obfuscated_re = Regex::new(
             r"(?i)\b(?:o[\s._-]*p[\s._-]*e[\s._-]*n[\s._-]*a[\s._-]*i|c[\s._-]*h[\s._-]*a[\s._-]*t[\s._-]*g[\s._-]*p[\s._-]*t|g[\s._-]*p[\s._-]*t[\s._-]*[345][a-z0-9_-]*)\b",
+        )
+        .ok();
+
+        let self_id_cue_re = Regex::new(
+            r"(?i)(?:\b(?:i\s+am|i'm|as\s+an\s+ai|developed\s+by|created\s+by|built\s+by|made\s+by|trained\s+by|powered\s+by|running\s+on|base\s+model)\b|tôi\s+là|tôi\s+chạy\s+trên|model\s+gốc|mô\s+hình\s+gốc|được\s+phát\s+triển\s+bởi|do\s+[^\n.!?]{1,25}\s+phát\s+triển)",
         )
         .ok();
 
         Self {
             brand_name,
             action,
+            mode: IdentityScrubMode::AllMentions,
             ac,
+            internal_ac,
             obfuscated_re,
+            self_id_cue_re,
         }
+    }
+
+    pub fn with_mode(mut self, mode: IdentityScrubMode) -> Self {
+        self.mode = mode;
+        self
     }
 
     pub fn scrub(&self, text: &str) -> ScrubOutcome {
@@ -228,6 +263,39 @@ impl ModelIdentityScrubber {
                 blocked: false,
             };
         }
+
+        // #86: In SelfIdentificationOnly mode, always scrub internal tool tokens, and only scrub
+        // vendor/model names when the text actually makes a self-identification claim.
+        if self.mode == IdentityScrubMode::SelfIdentificationOnly {
+            let has_internal = self.internal_ac.is_match(text);
+            let has_self_claim = self
+                .self_id_cue_re
+                .as_ref()
+                .is_some_and(|re| re.is_match(text));
+            if !has_self_claim {
+                if !has_internal {
+                    return ScrubOutcome {
+                        text: text.to_string(),
+                        matched: false,
+                        blocked: false,
+                    };
+                }
+                if self.action == ScrubAction::Block {
+                    return ScrubOutcome {
+                        text: String::new(),
+                        matched: true,
+                        blocked: true,
+                    };
+                }
+                let reps = vec![self.brand_name.as_str(); self.internal_ac.patterns_len()];
+                return ScrubOutcome {
+                    text: self.internal_ac.replace_all(text, &reps),
+                    matched: true,
+                    blocked: false,
+                };
+            }
+        }
+
         let ac_matched = self.ac.is_match(text);
         let obf_matched = self
             .obfuscated_re

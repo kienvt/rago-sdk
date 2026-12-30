@@ -71,16 +71,19 @@ impl StrictGroundedGuard {
         for item in items {
             let doc_number = item.get("doc_number").and_then(Value::as_str);
             let doc_id = item.get("doc_id").and_then(Value::as_str);
+            // #80: Accept `source_id` emitted by `KnowledgeRetriever` / `Agent` alongside `doc_id`.
+            let source_id = item.get("source_id").and_then(Value::as_str);
             let chunk_id = item.get("chunk_id").and_then(Value::as_str);
             let article = item.get("article").and_then(Value::as_str);
 
             let doc_match = doc_number
                 .is_some_and(|dn| !dn.is_empty() && response_text.contains(dn))
                 || doc_id.is_some_and(|id| !id.is_empty() && response_text.contains(id))
+                || source_id.is_some_and(|sid| !sid.is_empty() && response_text.contains(sid))
                 || chunk_id.is_some_and(|cid| !cid.is_empty() && response_text.contains(cid));
 
             if doc_match {
-                let label = match (doc_number.or(doc_id).or(chunk_id), article) {
+                let label = match (doc_number.or(doc_id).or(source_id).or(chunk_id), article) {
                     (Some(d), Some(a)) if response_text.contains(a) => format!("{d} ({a})"),
                     (Some(d), _) => d.to_string(),
                     _ => continue,
@@ -273,6 +276,35 @@ mod tests {
         assert_eq!(
             ok.metadata.get("rago.gov_vn.verified_citations"),
             Some(&json!(["134/2025/QH15 (Điều 18)"]))
+        );
+
+        // 3. #80: Citation emitted by KnowledgeRetriever using `source_id` ONLY must also match!
+        let mut src_ctx = RunContext::new();
+        src_ctx.metadata.insert(
+            "rago.retrieved_citations".to_string(),
+            json!([{ "source_id": "ND-80/2025", "title": "Nghị định 80" }]),
+        );
+        let ok_src = guard
+            .on_egress_finalize(
+                &src_ctx,
+                RunOutput {
+                    run_id: src_ctx.run_id.clone(),
+                    text: "Theo văn bản ND-80/2025, yêu cầu đã hợp lệ.".to_string(),
+                    usage: TokenUsage::default(),
+                    turns: 1,
+                    messages: vec![],
+                    metadata: BTreeMap::new(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            ok_src.metadata.get("rago.gov_vn.grounded_refusal"),
+            Some(&json!(false))
+        );
+        assert_eq!(
+            ok_src.metadata.get("rago.gov_vn.verified_citations"),
+            Some(&json!(["ND-80/2025"]))
         );
     }
 }

@@ -217,6 +217,8 @@ pub struct Agent {
     hide_tool_event_output: bool,
     tool_timeout: Option<Duration>,
     graceful_max_turns: bool,
+    allow_final_turn_overrun: bool,
+    retriever_fail_open: bool,
     pricing: Option<ModelPricing>,
     session_history_limit: usize,
     /// Optional explicit 32-byte key used to encrypt/decrypt `MaskVault` snapshots at rest (#75, #82).
@@ -258,6 +260,8 @@ impl Agent {
             hide_tool_event_output: false,
             tool_timeout: Some(Duration::from_secs(60)),
             graceful_max_turns: true,
+            allow_final_turn_overrun: false,
+            retriever_fail_open: false,
             pricing,
             session_history_limit: DEFAULT_SESSION_HISTORY_LIMIT,
             vault_key: None,
@@ -294,6 +298,21 @@ impl Agent {
     /// tool execution so the model synthesizes a final answer instead of failing the run.
     pub fn with_graceful_max_turns(mut self, graceful: bool) -> Self {
         self.graceful_max_turns = graceful;
+        self
+    }
+
+    /// When `true`, allows a final text-only turn that crosses token/cost ceilings to complete,
+    /// persist, and return its already-streamed answer (marking `rago.budget_exceeded: true`)
+    /// rather than failing mid-stream after tokens have already been delivered (#83).
+    pub fn with_allow_final_turn_overrun(mut self, allow: bool) -> Self {
+        self.allow_final_turn_overrun = allow;
+        self
+    }
+
+    /// When `true`, logs a warning and continues without retrieved passages if the configured
+    /// `KnowledgeRetriever` returns an error (defaults to `false` / fail-closed for compliance, #88).
+    pub fn with_retriever_fail_open(mut self, fail_open: bool) -> Self {
+        self.retriever_fail_open = fail_open;
         self
     }
 
@@ -1000,7 +1019,18 @@ async fn execute_fresh_loop(
                 .unwrap_or_default()
         };
         if !query_text.trim().is_empty() {
-            let snippets = retriever.retrieve(ctx, &query_text).await?;
+            let snippets = match retriever.retrieve(ctx, &query_text).await {
+                Ok(s) => s,
+                Err(err) if agent.retriever_fail_open => {
+                    tracing::warn!(
+                        run_id = %ctx.run_id,
+                        error = %err,
+                        "KnowledgeRetriever failed; continuing without retrieved context (fail-open enabled)"
+                    );
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            };
             if !snippets.is_empty() {
                 let mut block =
                     String::from("\n\n<!-- RAGO_PUBLIC_START -->\n[Retrieved Knowledge Context]\n");
@@ -1673,6 +1703,16 @@ async fn run_turns(
         let mut turn_tool_calls = Vec::new();
         let mut turn_usage = TokenUsage::default();
         let mut turn_finish_reason: Option<String> = None;
+        // #81: When Strict Grounded Citation Mode is active, buffer text deltas until post-turn
+        // `on_egress_finalize` citation verification succeeds so ungrounded hallucinations are
+        // NEVER streamed to the user before being replaced with a refusal!
+        let buffer_for_strict_grounding = agent.spec.strict_grounded
+            || ctx
+                .metadata
+                .get("rago.gov_vn.strict_grounded_active")
+                .and_then(serde_json::Value::as_str)
+                == Some("true");
+        let mut buffered_text_deltas: Vec<String> = Vec::new();
 
         loop {
             let next_chunk = tokio::select! {
@@ -1714,7 +1754,9 @@ async fn run_turns(
                 }
                 ModelStreamChunk::TextDelta(delta) => {
                     turn_text.push_str(&delta);
-                    if tx
+                    if buffer_for_strict_grounding {
+                        buffered_text_deltas.push(delta);
+                    } else if tx
                         .send(Ok(RunEvent::TextDelta { text: delta }))
                         .await
                         .is_err()
@@ -1761,7 +1803,15 @@ async fn run_turns(
             .pricing
             .map(|p| p.estimate_usd(&turn_usage))
             .unwrap_or(0.0);
-        budget.record_usage(turn_usage, turn_cost_usd)?;
+        // #83: When `allow_final_turn_overrun` is enabled and this is the final text-only turn,
+        // record usage without discarding an already-streamed answer.
+        let final_turn_budget_exceeded =
+            if turn_tool_calls.is_empty() && agent.allow_final_turn_overrun {
+                budget.record_usage_returning_exceeded(turn_usage, turn_cost_usd)?
+            } else {
+                budget.record_usage(turn_usage, turn_cost_usd)?;
+                false
+            };
         if (turn_usage.total_tokens > 0 || turn_cost_usd > 0.0)
             && tx
                 .send(Ok(RunEvent::UsageUpdated {
@@ -1776,41 +1826,59 @@ async fn run_turns(
         }
 
         if turn_tool_calls.is_empty() {
-            // Persist the PII-masked representation into durable Storage so subsequent turns
-            // never expose raw PII back to the model, while returning unmasked text to the caller.
-            let stored_text = if let Some(g) = &guardian {
-                let masked = g.mask_text(&turn_text).await;
-                agent.persist_session_vault(ctx, g).await;
-                masked
-            } else {
-                turn_text.clone()
-            };
-            let stored_assistant_msg = Message::assistant(stored_text);
-            if let Some(store) = &agent.storage {
-                append_scoped_message(store.as_ref(), ctx, &stored_assistant_msg).await?;
-            }
-            messages.push(Message::assistant(turn_text.clone()));
-
-            let output_metadata = collect_output_metadata(
+            let mut output_metadata = collect_output_metadata(
                 ctx,
                 turn_finish_reason.as_deref(),
                 None,
                 budget.snapshot().cost_usd_used,
             );
+            if final_turn_budget_exceeded {
+                output_metadata.insert("rago.budget_exceeded".to_string(), serde_json::json!(true));
+            }
 
             let raw_output = RunOutput {
                 run_id: ctx.run_id.clone(),
-                text: turn_text,
+                text: turn_text.clone(),
                 usage: total_usage,
                 turns: turn,
-                messages,
+                messages: messages.clone(),
                 metadata: output_metadata,
             };
-            let finalized = agent
+            let mut finalized = agent
                 .hooks
                 .compliance
                 .on_egress_finalize(ctx, raw_output)
                 .await?;
+
+            // #81: Emit verified (or refused) text only AFTER `on_egress_finalize` passes!
+            if buffer_for_strict_grounding
+                && !finalized.text.is_empty()
+                && tx
+                    .send(Ok(RunEvent::TextDelta {
+                        text: finalized.text.clone(),
+                    }))
+                    .await
+                    .is_err()
+            {
+                ctx.cancel.cancel();
+                return Err(RagoError::Cancelled);
+            }
+
+            // Persist the PII-masked representation into durable Storage so subsequent turns
+            // never expose raw PII back to the model, while returning unmasked text to the caller.
+            let stored_text = if let Some(g) = &guardian {
+                let masked = g.mask_text(&finalized.text).await;
+                agent.persist_session_vault(ctx, g).await;
+                masked
+            } else {
+                finalized.text.clone()
+            };
+            let stored_assistant_msg = Message::assistant(stored_text);
+            if let Some(store) = &agent.storage {
+                append_scoped_message(store.as_ref(), ctx, &stored_assistant_msg).await?;
+            }
+            messages.push(Message::assistant(finalized.text.clone()));
+            finalized.messages = messages;
 
             let audit = AuditRecord::new(
                 &ctx.tenant_id,
@@ -1857,6 +1925,13 @@ async fn run_turns(
             return Ok(());
         }
 
+        // If strict grounding buffered intermediate text on a tool-calling turn, flush it now.
+        if buffer_for_strict_grounding {
+            for delta in buffered_text_deltas.drain(..) {
+                let _ = tx.send(Ok(RunEvent::TextDelta { text: delta })).await;
+            }
+        }
+
         for tc in &turn_tool_calls {
             if !tools_used.contains(&tc.name) {
                 tools_used.push(tc.name.clone());
@@ -1875,6 +1950,13 @@ async fn run_turns(
                 text: stored_turn_text,
             });
         }
+        // If strict grounding buffered intermediate text on a tool-calling turn, flush it now.
+        if buffer_for_strict_grounding {
+            for delta in buffered_text_deltas.drain(..) {
+                let _ = tx.send(Ok(RunEvent::TextDelta { text: delta })).await;
+            }
+        }
+
         for tc in &turn_tool_calls {
             let args_redacted = if let Some(g) = &guardian {
                 g.redact_tool_args(&tc.arguments).await
@@ -2087,8 +2169,23 @@ async fn evaluate_and_dispatch_tool_calls(
         });
 
         if let Some(sec) = &agent.security {
-            sec.circuit_breaker
-                .check_call_for_run(&ctx.run_id, &tc.name, &tc.arguments)?;
+            if let Err(cb_err) =
+                sec.circuit_breaker
+                    .check_call_for_run(&ctx.run_id, &tc.name, &tc.arguments)
+            {
+                // #90: In soft identical-call mode, return a corrective error to the model
+                // instead of hard-killing the entire run so it can pivot or finish cleanly.
+                if sec.circuit_breaker.is_soft_identical_mode() {
+                    immediate_denied.push((
+                        tc.clone(),
+                        format!(
+                            "{cb_err}. Do not repeat the exact same call; change arguments or summarize your findings."
+                        ),
+                    ));
+                    continue;
+                }
+                return Err(cb_err);
+            }
             let action = PolicyAction::from_tool_call(&tc.name, caps.clone(), &tc.arguments)
                 .with_scope(scope.clone());
             let eval = sec.evaluate_action(&action, ctx.taint);
@@ -2163,10 +2260,23 @@ async fn evaluate_and_dispatch_tool_calls(
     if let Some((ask_idx, primary_cap, reason, cache_key)) = pause_request {
         let mut prefix_results = Vec::new();
         for (denied_call, denied_reason) in immediate_denied {
-            prefix_results.push((
-                denied_call.call_id,
-                ToolOutput::error(format!("Policy denied: {denied_reason}")),
-            ));
+            let denied_text = format!("Policy denied: {denied_reason}");
+            // #84: Emit ToolCallCompleted for immediately denied calls before pausing for HITL
+            // so SSE / AG-UI clients never leave them stuck in an in-progress spinner state!
+            let _ = tx
+                .send(Ok(RunEvent::ToolCallCompleted {
+                    call_id: denied_call.call_id.clone(),
+                    tool_name: denied_call.name.clone(),
+                    is_error: true,
+                    duration_ms: 0,
+                    output: if agent.hide_tool_event_output {
+                        None
+                    } else {
+                        Some(denied_text.clone())
+                    },
+                }))
+                .await;
+            prefix_results.push((denied_call.call_id, ToolOutput::error(denied_text)));
         }
 
         if !allowed_calls.is_empty() {
@@ -2693,7 +2803,9 @@ async fn execute_approved_tool_batch(
                     if can_unmask && let Some(ref g) = guardian_ref {
                         exec_args = g.unmask_tool_args(&exec_args).await;
                     }
-                    if let Some(limit) = tool_timeout {
+                    // #78: Respect per-tool timeout override (e.g. DelegateToMemberTool returns Some(None)).
+                    let effective_timeout = tool.timeout_override().unwrap_or(tool_timeout);
+                    if let Some(limit) = effective_timeout {
                         match tokio::time::timeout(limit, tool.execute(&call_ctx, exec_args)).await
                         {
                             Ok(res) => res,
@@ -2715,7 +2827,13 @@ async fn execute_approved_tool_batch(
         }
     });
 
-    let results = join_all(futs).await;
+    // #77: Abort in-flight parallel tool batch immediately when `ctx.cancel` fires!
+    let results = tokio::select! {
+        _ = ctx.cancel.cancelled() => {
+            return Err(RagoError::Cancelled);
+        }
+        res = join_all(futs) => res,
+    };
     let mut delegated_pauses: Vec<(ToolCallRequest, String)> = Vec::new();
     for (call, outcome, duration_ms) in results {
         let tool_output = match outcome {

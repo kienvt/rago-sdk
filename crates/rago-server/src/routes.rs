@@ -1437,6 +1437,35 @@ pub(crate) async fn ingest_knowledge(
     doc.metadata
         .insert("rago.client_doc_id".to_string(), json!(req.doc_id));
 
+    // #74: If a non-"default" tenant re-ingests a document that was originally stored under a
+    // legacy unscoped `req.doc_id` owned by this SAME tenant, delete the legacy unscoped copy
+    // first so search/TOC never return duplicate hits (never touching another tenant's doc!).
+    if scoped_doc_id != req.doc_id {
+        let mut tenant_ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
+        tenant_ctx.principal = Some(principal.clone());
+        if let Some(engine) = &state.knowledge_engine
+            && engine
+                .get_authorized_outline(&tenant_ctx, &req.doc_id)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        {
+            let _ = engine.delete_document(&req.doc_id).await;
+        }
+        if let Some(vs) = &state.vector_store {
+            let legacy_filter = rago_core::MetadataFilter::Equals {
+                field: "tenant_id".to_string(),
+                value: principal.tenant_id.clone(),
+            };
+            if let Ok(hits) = vs.search(&[0.0], 1, &legacy_filter).await
+                && hits.iter().any(|h| h.doc_id == req.doc_id)
+            {
+                let _ = vs.delete_by_doc(&req.doc_id).await;
+            }
+        }
+    }
+
     let mut chunks_indexed = 0usize;
     if let Some(engine) = &state.knowledge_engine {
         let report = engine.ingest_document(&doc).await?;

@@ -46,6 +46,15 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// Optional per-tool timeout override (#78):
+    /// - `None` (default): inherit the `Agent`'s configured `tool_timeout`.
+    /// - `Some(None)`: disable the per-tool timeout (for multi-turn orchestrating tools such as
+    ///   `DelegateToMemberTool` whose child runs enforce their own budgets & timeouts).
+    /// - `Some(Some(dur))`: enforce an explicit timeout for this tool.
+    fn timeout_override(&self) -> Option<Option<std::time::Duration>> {
+        None
+    }
+
     async fn execute(
         &self,
         ctx: &RunContext,

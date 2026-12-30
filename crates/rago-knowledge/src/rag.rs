@@ -79,6 +79,9 @@ impl KnowledgeBase {
             })
             .collect();
         let count = records.len();
+        // #115: Remove any previous chunks of this document before upserting so re-ingesting
+        // a shorter or edited version never leaves stale trailing chunks behind.
+        let _ = self.store.delete_by_doc(&normalized_doc.id).await?;
         self.store.upsert(records).await?;
         Ok(count)
     }

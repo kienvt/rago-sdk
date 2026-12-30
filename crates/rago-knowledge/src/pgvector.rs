@@ -105,6 +105,23 @@ fn compile_node(
     }
 }
 
+/// Builds the pgvector HNSW cosine index DDL for `table_name` and `dimensions`.
+///
+/// pgvector's `vector` HNSW index has a hard ceiling of 2000 dimensions; for larger embeddings
+/// (such as OpenAI `text-embedding-3-large` at 3072 dims), this automatically uses a `halfvec`
+/// expression index (`(embedding::halfvec(D)) halfvec_cosine_ops`) supporting up to 4000 dims.
+pub fn build_pgvector_hnsw_index_sql(table_name: &str, dimensions: usize) -> String {
+    if dimensions > 2000 {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table_name}_embedding_hnsw_idx ON {table_name} USING hnsw ((embedding::halfvec({dimensions})) halfvec_cosine_ops)"
+        )
+    } else {
+        format!(
+            "CREATE INDEX IF NOT EXISTS {table_name}_embedding_hnsw_idx ON {table_name} USING hnsw (embedding vector_cosine_ops)"
+        )
+    }
+}
+
 /// PostgreSQL `pgvector` `VectorStore` backend using DB-level JSONB pre-filtering
 /// prior to `<=>` cosine distance ranking.
 #[derive(Debug, Clone)]
@@ -139,11 +156,9 @@ impl PgVectorStore {
             .await
             .map_err(|e| RagoError::Storage(format!("pgvector schema creation failed: {e}")))?;
 
-        // #44: Create HNSW cosine vector index, doc_id index, and JSONB GIN index for scale.
-        let hnsw_sql = format!(
-            "CREATE INDEX IF NOT EXISTS {t}_embedding_hnsw_idx ON {t} USING hnsw (embedding vector_cosine_ops)",
-            t = self.table_name
-        );
+        // #44 & pgvector >2000 dims: Create HNSW cosine vector index (automatically using
+        // `halfvec` expression index when dimensions > 2000), doc_id index, and JSONB GIN index.
+        let hnsw_sql = build_pgvector_hnsw_index_sql(&self.table_name, dimensions);
         let doc_idx_sql = format!(
             "CREATE INDEX IF NOT EXISTS {t}_doc_id_idx ON {t} (doc_id)",
             t = self.table_name
@@ -213,22 +228,62 @@ impl VectorStore for PgVectorStore {
             self.table_name, compiled.sql_clause
         );
 
-        let mut query = sqlx::query(AssertSqlSafe(sql))
-            .bind(format_pg_vector(query_embedding))
-            .bind(i64::try_from(top_k).unwrap_or(10));
-
-        for bind in compiled.bindings {
-            query = match bind {
-                PgBindValue::Text(s) => query.bind(s),
-                PgBindValue::TextArray(arr) => query.bind(arr),
-                PgBindValue::Int(n) => query.bind(n),
-            };
-        }
-
-        let rows = query
-            .fetch_all(&self.pool)
-            .await
-            .map_err(|e| RagoError::Storage(format!("pgvector search failed: {e}")))?;
+        // pgvector 0.8+: Enable `hnsw.iterative_scan = relaxed_order` on filtered queries inside
+        // a short transaction so selective ACL pre-filters never under-return top-K hits.
+        let rows = if !matches!(filter, MetadataFilter::None) {
+            let mut tx = self
+                .pool
+                .begin()
+                .await
+                .map_err(|e| RagoError::Storage(format!("pgvector search tx failed: {e}")))?;
+            // Best-effort via SAVEPOINT: older pgvector (< 0.8) ignores unknown GUC without aborting tx.
+            let _ = sqlx::query("SAVEPOINT rago_hnsw_scan")
+                .execute(&mut *tx)
+                .await;
+            if sqlx::query("SET LOCAL hnsw.iterative_scan = relaxed_order")
+                .execute(&mut *tx)
+                .await
+                .is_err()
+            {
+                let _ = sqlx::query("ROLLBACK TO SAVEPOINT rago_hnsw_scan")
+                    .execute(&mut *tx)
+                    .await;
+            }
+            let _ = sqlx::query("RELEASE SAVEPOINT rago_hnsw_scan")
+                .execute(&mut *tx)
+                .await;
+            let mut query = sqlx::query(AssertSqlSafe(sql))
+                .bind(format_pg_vector(query_embedding))
+                .bind(i64::try_from(top_k).unwrap_or(10));
+            for bind in compiled.bindings {
+                query = match bind {
+                    PgBindValue::Text(s) => query.bind(s),
+                    PgBindValue::TextArray(arr) => query.bind(arr),
+                    PgBindValue::Int(n) => query.bind(n),
+                };
+            }
+            let rows = query
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|e| RagoError::Storage(format!("pgvector search failed: {e}")))?;
+            let _ = tx.commit().await;
+            rows
+        } else {
+            let mut query = sqlx::query(AssertSqlSafe(sql))
+                .bind(format_pg_vector(query_embedding))
+                .bind(i64::try_from(top_k).unwrap_or(10));
+            for bind in compiled.bindings {
+                query = match bind {
+                    PgBindValue::Text(s) => query.bind(s),
+                    PgBindValue::TextArray(arr) => query.bind(arr),
+                    PgBindValue::Int(n) => query.bind(n),
+                };
+            }
+            query
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|e| RagoError::Storage(format!("pgvector search failed: {e}")))?
+        };
 
         let mut hits = Vec::with_capacity(rows.len());
         for row in rows {
