@@ -2,7 +2,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, LazyLock};
 
-use rago_core::PiiDetectorPlugin;
+use base64::Engine;
+use rago_core::{PiiDetectorPlugin, RagoError};
+use rand::RngCore;
 use regex::Regex;
 use zeroize::Zeroizing;
 
@@ -56,6 +58,169 @@ impl Drop for MaskVaultSnapshot {
     fn drop(&mut self) {
         self.entries.clear();
     }
+}
+
+const VAULT_BLOB_VERSION: u8 = 1;
+const VAULT_NONCE_LEN: usize = 24;
+const VAULT_TAG_LEN: usize = 32;
+
+/// Derives a 32-byte authenticated encryption key for persisting `MaskVaultSnapshot` blobs (#75, #82).
+///
+/// Priority:
+/// 1. Explicit key configured via `Agent::with_vault_key(...)`.
+/// 2. `RAGO_VAULT_KEY` environment variable (arbitrary secret passphrase / hex / base64).
+/// 3. Deterministic tenant/agent fallback key (keeps restarts working in dev/tests while never
+///    storing plaintext PII in SQL/checkpoints; set `RAGO_VAULT_KEY` or `with_vault_key` in prod).
+pub fn derive_vault_key(explicit_key: Option<&[u8; 32]>, tenant_id: &str, scope: &str) -> [u8; 32] {
+    let master = if let Some(k) = explicit_key {
+        Zeroizing::new(*k)
+    } else if let Ok(raw) = std::env::var("RAGO_VAULT_KEY")
+        && !raw.trim().is_empty()
+    {
+        Zeroizing::new(blake3::derive_key(
+            "rago-vault-env-master-v1",
+            raw.as_bytes(),
+        ))
+    } else {
+        Zeroizing::new(blake3::derive_key(
+            "rago-vault-default-master-v1",
+            b"rago-sdk-default-local-vault-key",
+        ))
+    };
+    let mut hasher = blake3::Hasher::new_keyed(&master);
+    hasher.update(b"tenant:");
+    hasher.update(tenant_id.as_bytes());
+    hasher.update(b":scope:");
+    hasher.update(scope.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
+impl MaskVaultSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.counters.is_empty()
+    }
+
+    /// Encrypts and authenticates this snapshot using keyed BLAKE3-XOF stream encryption +
+    /// Encrypt-then-MAC (`[version:1][nonce:24][ciphertext:N][mac:32]`), zeroizing plaintext buffers.
+    pub fn seal(&self, key: &[u8; 32]) -> Result<Vec<u8>, RagoError> {
+        #[derive(serde::Serialize)]
+        struct WireSnapshot<'a> {
+            entries: Vec<(&'a str, &'a str)>,
+            counters: &'a HashMap<String, usize>,
+        }
+        let wire = WireSnapshot {
+            entries: self
+                .entries
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect(),
+            counters: &self.counters,
+        };
+        let plaintext = Zeroizing::new(serde_json::to_vec(&wire)?);
+
+        let mut nonce = [0u8; VAULT_NONCE_LEN];
+        rand::rng().fill_bytes(&mut nonce);
+
+        let enc_key = Zeroizing::new(derive_subkey(key, &nonce, b"enc"));
+        let mac_key = Zeroizing::new(derive_subkey(key, &nonce, b"mac"));
+
+        let mut keystream = Zeroizing::new(vec![0u8; plaintext.len()]);
+        let mut xof = blake3::Hasher::new_keyed(&enc_key);
+        xof.update(&nonce);
+        xof.finalize_xof().fill(&mut keystream);
+
+        let mut ciphertext = Vec::with_capacity(plaintext.len());
+        for (p, k) in plaintext.iter().zip(keystream.iter()) {
+            ciphertext.push(p ^ k);
+        }
+
+        let mut mac_hasher = blake3::Hasher::new_keyed(&mac_key);
+        mac_hasher.update(&[VAULT_BLOB_VERSION]);
+        mac_hasher.update(&nonce);
+        mac_hasher.update(&ciphertext);
+        let tag = mac_hasher.finalize();
+
+        let mut blob = Vec::with_capacity(1 + VAULT_NONCE_LEN + ciphertext.len() + VAULT_TAG_LEN);
+        blob.push(VAULT_BLOB_VERSION);
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&ciphertext);
+        blob.extend_from_slice(tag.as_bytes());
+        Ok(blob)
+    }
+
+    /// Verifies MAC in constant time and decrypts a sealed `MaskVaultSnapshot` blob.
+    pub fn open(key: &[u8; 32], blob: &[u8]) -> Result<Self, RagoError> {
+        let min_len = 1 + VAULT_NONCE_LEN + VAULT_TAG_LEN;
+        if blob.len() < min_len || blob[0] != VAULT_BLOB_VERSION {
+            return Err(RagoError::Internal(
+                "invalid or unsupported encrypted MaskVault blob".to_string(),
+            ));
+        }
+        let nonce = &blob[1..1 + VAULT_NONCE_LEN];
+        let ct_end = blob.len() - VAULT_TAG_LEN;
+        let ciphertext = &blob[1 + VAULT_NONCE_LEN..ct_end];
+        let mut tag_arr = [0u8; VAULT_TAG_LEN];
+        tag_arr.copy_from_slice(&blob[ct_end..]);
+
+        let enc_key = Zeroizing::new(derive_subkey(key, nonce, b"enc"));
+        let mac_key = Zeroizing::new(derive_subkey(key, nonce, b"mac"));
+
+        let mut mac_hasher = blake3::Hasher::new_keyed(&mac_key);
+        mac_hasher.update(&[VAULT_BLOB_VERSION]);
+        mac_hasher.update(nonce);
+        mac_hasher.update(ciphertext);
+        let expected_tag = mac_hasher.finalize();
+        // `blake3::Hash::eq` executes in constant time.
+        if expected_tag != blake3::Hash::from(tag_arr) {
+            return Err(RagoError::PolicyDenied(
+                "MaskVault decryption authentication tag mismatch".to_string(),
+            ));
+        }
+
+        let mut keystream = Zeroizing::new(vec![0u8; ciphertext.len()]);
+        let mut xof = blake3::Hasher::new_keyed(&enc_key);
+        xof.update(nonce);
+        xof.finalize_xof().fill(&mut keystream);
+
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(ciphertext.len()));
+        for (c, k) in ciphertext.iter().zip(keystream.iter()) {
+            plaintext.push(c ^ k);
+        }
+
+        #[derive(serde::Deserialize)]
+        struct WireSnapshotOwned {
+            entries: Vec<(String, String)>,
+            counters: HashMap<String, usize>,
+        }
+        let parsed: WireSnapshotOwned = serde_json::from_slice(&plaintext)?;
+        Ok(Self {
+            entries: parsed
+                .entries
+                .into_iter()
+                .map(|(k, v)| (k, Zeroizing::new(v)))
+                .collect(),
+            counters: parsed.counters,
+        })
+    }
+
+    pub fn seal_base64(&self, key: &[u8; 32]) -> Result<String, RagoError> {
+        let raw = self.seal(key)?;
+        Ok(base64::engine::general_purpose::STANDARD.encode(raw))
+    }
+
+    pub fn open_base64(key: &[u8; 32], encoded: &str) -> Result<Self, RagoError> {
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| RagoError::Internal(format!("invalid base64 MaskVault blob: {e}")))?;
+        Self::open(key, &raw)
+    }
+}
+
+fn derive_subkey(key: &[u8; 32], nonce: &[u8], purpose: &[u8]) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(key);
+    hasher.update(purpose);
+    hasher.update(nonce);
+    *hasher.finalize().as_bytes()
 }
 
 /// Two-way PII & Secret vault. All plaintext values are wrapped in `zeroize::Zeroizing<String>`

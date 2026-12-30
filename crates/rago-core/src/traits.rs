@@ -302,4 +302,26 @@ pub trait Storage: Send + Sync {
         tenant_id: &str,
         subject_id: &str,
     ) -> Result<ErasureReport, RagoError>;
+
+    /// Persists an encrypted, authenticated `MaskVault` snapshot scoped to `(tenant_id, session_id, subject_id)`
+    /// so PII placeholder numbering stays consistent across turns in the same session (#75).
+    async fn save_session_vault(
+        &self,
+        _tenant_id: &str,
+        _session_id: &str,
+        _subject_id: Option<&str>,
+        _encrypted_blob: &[u8],
+    ) -> Result<(), RagoError> {
+        Ok(())
+    }
+
+    /// Loads an encrypted `MaskVault` snapshot for `(tenant_id, session_id, subject_id)` (#75).
+    async fn load_session_vault(
+        &self,
+        _tenant_id: &str,
+        _session_id: &str,
+        _subject_id: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, RagoError> {
+        Ok(None)
+    }
 }

@@ -15,7 +15,8 @@ pub use leak::{
     strip_public_sections,
 };
 pub use mask_vault::{
-    MaskVault, MaskVaultSnapshot, UnmaskPolicy, luhn_valid, redact_sensitive_json, shannon_entropy,
+    MaskVault, MaskVaultSnapshot, UnmaskPolicy, derive_vault_key, luhn_valid,
+    redact_sensitive_json, shannon_entropy,
 };
 #[cfg(feature = "ml-guard")]
 pub use ml_guard::{

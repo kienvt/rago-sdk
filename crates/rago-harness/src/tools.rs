@@ -241,10 +241,13 @@ impl Tool for WriteFileTool {
 struct EditFileArgs {
     /// Relative path inside the workspace.
     path: String,
-    /// Exact text to replace.
+    /// Exact non-empty text to replace.
     target: String,
     /// Replacement text.
     replacement: String,
+    /// Whether to replace all occurrences when `target` matches multiple places (defaults to `false`).
+    #[serde(default)]
+    replace_all: bool,
 }
 
 pub struct EditFileTool(pub Arc<HarnessContext>);
@@ -271,6 +274,12 @@ impl Tool for EditFileTool {
                 tool: "edit_file".to_string(),
                 reason: e.to_string(),
             })?;
+        if parsed.target.is_empty() {
+            return Err(RagoError::InvalidToolArgs {
+                tool: "edit_file".to_string(),
+                reason: "target must not be empty".to_string(),
+            });
+        }
         let target_path = self.0.jail.resolve_existing(&parsed.path)?;
         let content = tokio::fs::read_to_string(&target_path).await.map_err(|e| {
             RagoError::ToolExecution {
@@ -278,14 +287,28 @@ impl Tool for EditFileTool {
                 reason: format!("failed reading '{}': {e}", parsed.path),
             }
         })?;
-        if !content.contains(&parsed.target) {
+        let occurrences = content.matches(&parsed.target).count();
+        if occurrences == 0 {
             return Err(RagoError::ToolExecution {
                 tool: "edit_file".to_string(),
                 reason: format!("target substring not found in '{}'", parsed.path),
             });
         }
-        let occurrences = content.matches(&parsed.target).count();
-        let updated = content.replace(&parsed.target, &parsed.replacement);
+        // #114: Reject ambiguous multi-location matches unless caller explicitly opts into `replace_all: true`.
+        if occurrences > 1 && !parsed.replace_all {
+            return Err(RagoError::ToolExecution {
+                tool: "edit_file".to_string(),
+                reason: format!(
+                    "target matched {occurrences} occurrences in '{}'; provide more surrounding context or set replace_all=true",
+                    parsed.path
+                ),
+            });
+        }
+        let updated = if parsed.replace_all {
+            content.replace(&parsed.target, &parsed.replacement)
+        } else {
+            content.replacen(&parsed.target, &parsed.replacement, 1)
+        };
         tokio::fs::write(&target_path, updated.as_bytes())
             .await
             .map_err(|e| RagoError::ToolExecution {

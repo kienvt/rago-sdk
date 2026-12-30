@@ -13,7 +13,9 @@ use rago_core::{
     RunInput, RunOutput, RunRecord, Storage, StructuredOutputSpec, TaintLevel, TokenUsage, Tool,
     ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
 };
-use rago_guardian::{GuardedSession, GuardianConfig, MaskVaultSnapshot, ScrubAction, UnmaskPolicy};
+use rago_guardian::{
+    GuardedSession, GuardianConfig, MaskVaultSnapshot, ScrubAction, UnmaskPolicy, derive_vault_key,
+};
 use rago_provider::{ProviderRegistry, strip_null_optional_fields};
 use rago_security::{
     ApprovalDecision, ApprovalScope, AuditSink, BudgetSnapshot, BudgetTracker, PolicyAction,
@@ -37,6 +39,9 @@ pub const DEFAULT_MAX_TOOL_OUTPUT_BYTES: usize = 16_384;
 /// Default maximum number of prior session messages auto-loaded from `Storage` when
 /// `RunInput.history` is empty. Set to `0` via `Agent::with_session_history_limit(0)` to disable.
 pub const DEFAULT_SESSION_HISTORY_LIMIT: usize = 40;
+
+/// Maximum lifetime of an in-memory HITL `MaskVault` stash entry before lazy eviction (#82).
+const VAULT_STASH_TTL: Duration = Duration::from_secs(3600);
 
 /// Registry of tools available to an `Agent`.
 #[derive(Clone, Default)]
@@ -172,6 +177,10 @@ struct AgentCheckpointState {
     /// Frozen data classification captured at pause time (S9).
     #[serde(default)]
     data_classification: DataClassification,
+    /// Authenticated, encrypted `MaskVaultSnapshot` (base64) so HITL resumes after a process
+    /// restart or on another node still unmask PII for authorized tools without storing plaintext (#82).
+    #[serde(default)]
+    encrypted_vault: Option<String>,
 }
 
 /// Single-Agent runtime executing multi-turn streaming loops with:
@@ -200,9 +209,11 @@ pub struct Agent {
     graceful_max_turns: bool,
     pricing: Option<ModelPricing>,
     session_history_limit: usize,
+    /// Optional explicit 32-byte key used to encrypt/decrypt `MaskVault` snapshots at rest (#75, #82).
+    vault_key: Option<[u8; 32]>,
     /// In-memory zeroizing vault stash preserving PII unmasking across HITL pause/resume
-    /// without ever persisting plaintext PII to disk/SQL.
-    vault_stash: Arc<StdMutex<HashMap<String, MaskVaultSnapshot>>>,
+    /// without ever persisting plaintext PII to disk/SQL (TTL-evicted to prevent leaks, #82).
+    vault_stash: Arc<StdMutex<HashMap<String, (Instant, MaskVaultSnapshot)>>>,
 }
 
 impl Agent {
@@ -239,6 +250,7 @@ impl Agent {
             graceful_max_turns: true,
             pricing,
             session_history_limit: DEFAULT_SESSION_HISTORY_LIMIT,
+            vault_key: None,
             vault_stash: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
@@ -278,6 +290,13 @@ impl Agent {
     /// Configures token pricing (USD per 1M input/output tokens) used to enforce `max_cost_usd`.
     pub fn with_pricing(mut self, pricing: ModelPricing) -> Self {
         self.pricing = Some(pricing);
+        self
+    }
+
+    /// Configures an explicit 32-byte encryption key for sealing `MaskVault` snapshots
+    /// in session storage (#75) and durable HITL checkpoints (#82).
+    pub fn with_vault_key(mut self, key: [u8; 32]) -> Self {
+        self.vault_key = Some(key);
         self
     }
 
@@ -430,11 +449,7 @@ impl Agent {
         // so an unauthorized caller can never destroy another tenant's checkpoint (S2, S21).
         let cp = rago_core::take_checkpoint_verified(storage.as_ref(), checkpoint_id, &ctx).await?;
 
-        let stashed_vault = self
-            .vault_stash
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(checkpoint_id));
+        let stashed_vault = self.take_stashed_vault(checkpoint_id);
 
         let state: AgentCheckpointState = serde_json::from_value(cp.state_json)?;
         ctx.run_id = cp.run_id;
@@ -522,6 +537,112 @@ impl Agent {
     /// Returns a cloned copy of the agent's active `ToolRegistry` (useful for inspection & tests).
     pub fn tools(&self) -> &ToolRegistry {
         &self.tools
+    }
+
+    fn effective_vault_key(&self, ctx: &RunContext) -> [u8; 32] {
+        derive_vault_key(self.vault_key.as_ref(), &ctx.tenant_id, &self.spec.id)
+    }
+
+    fn stash_vault(&self, checkpoint_id: String, snap: MaskVaultSnapshot) {
+        if let Ok(mut stash) = self.vault_stash.lock() {
+            stash.retain(|_, (inserted_at, _)| inserted_at.elapsed() < VAULT_STASH_TTL);
+            stash.insert(checkpoint_id, (Instant::now(), snap));
+        }
+    }
+
+    fn take_stashed_vault(&self, checkpoint_id: &str) -> Option<MaskVaultSnapshot> {
+        if let Ok(mut stash) = self.vault_stash.lock() {
+            stash.retain(|_, (inserted_at, _)| inserted_at.elapsed() < VAULT_STASH_TTL);
+            stash.remove(checkpoint_id).map(|(_, snap)| snap)
+        } else {
+            None
+        }
+    }
+
+    async fn load_session_vault_into(&self, ctx: &RunContext, guardian: &GuardedSession) {
+        let Some(store) = &self.storage else {
+            return;
+        };
+        let subject_id = ctx.principal.as_ref().map(|p| p.subject_id.as_str());
+        match store
+            .load_session_vault(&ctx.tenant_id, &ctx.session_id, subject_id)
+            .await
+        {
+            Ok(Some(blob)) => {
+                let key = self.effective_vault_key(ctx);
+                match MaskVaultSnapshot::open(&key, &blob) {
+                    Ok(snap) => guardian.import_vault_snapshot(snap).await,
+                    Err(err) => {
+                        tracing::warn!(
+                            tenant_id = %ctx.tenant_id,
+                            session_id = %ctx.session_id,
+                            error = %err,
+                            "failed to decrypt persisted session MaskVault; starting fresh vault"
+                        );
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    tenant_id = %ctx.tenant_id,
+                    session_id = %ctx.session_id,
+                    error = %err,
+                    "failed to load session MaskVault from storage"
+                );
+            }
+        }
+    }
+
+    async fn persist_session_vault(&self, ctx: &RunContext, guardian: &GuardedSession) {
+        let Some(store) = &self.storage else {
+            return;
+        };
+        let snap = guardian.export_vault_snapshot().await;
+        if snap.is_empty() {
+            return;
+        }
+        let key = self.effective_vault_key(ctx);
+        match snap.seal(&key) {
+            Ok(blob) => {
+                let subject_id = ctx.principal.as_ref().map(|p| p.subject_id.as_str());
+                if let Err(err) = store
+                    .save_session_vault(&ctx.tenant_id, &ctx.session_id, subject_id, &blob)
+                    .await
+                {
+                    tracing::warn!(
+                        tenant_id = %ctx.tenant_id,
+                        session_id = %ctx.session_id,
+                        error = %err,
+                        "failed to persist encrypted session MaskVault"
+                    );
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    tenant_id = %ctx.tenant_id,
+                    session_id = %ctx.session_id,
+                    error = %err,
+                    "failed to seal session MaskVault"
+                );
+            }
+        }
+    }
+
+    async fn seal_vault_for_checkpoint(
+        &self,
+        ctx: &RunContext,
+        guardian: Option<&GuardedSession>,
+    ) -> Result<Option<String>, RagoError> {
+        let Some(g) = guardian else {
+            return Ok(None);
+        };
+        let snap = g.export_vault_snapshot().await;
+        if snap.is_empty() {
+            return Ok(None);
+        }
+        let key = self.effective_vault_key(ctx);
+        Ok(Some(snap.seal_base64(&key)?))
     }
 }
 
@@ -799,11 +920,17 @@ async fn execute_fresh_loop(
             agent.hooks.pii_detectors.clone(),
         )
     });
+    // #75: Restore persisted encrypted session MaskVault so placeholder IDs stay consistent
+    // and earlier-turn PII placeholders unmask reliably across multi-turn sessions.
+    if let Some(g) = &guardian {
+        agent.load_session_vault_into(ctx, g).await;
+    }
 
     // S29: Run Ingress Guardian (prompt injection check + PII/secret masking) BEFORE calling
     // any external/internal `KnowledgeRetriever` so raw PII is NEVER sent to retrieval services!
     let user_text = if let Some(g) = &guardian {
         let res = g.guard_ingress(&input.message).await?;
+        agent.persist_session_vault(ctx, g).await;
         res.sanitized_text
     } else {
         input.message
@@ -826,8 +953,13 @@ async fn execute_fresh_loop(
             Vec::new()
         }
     } else {
-        sanitize_client_history(input.history, guardian.as_ref(), input.trust_system_history)
-            .await?
+        let sanitized =
+            sanitize_client_history(input.history, guardian.as_ref(), input.trust_system_history)
+                .await?;
+        if let Some(g) = &guardian {
+            agent.persist_session_vault(ctx, g).await;
+        }
+        sanitized
     };
 
     // External/internal KnowledgeRetriever hook (#6): retrieve grounded passages using the
@@ -971,7 +1103,8 @@ async fn execute_resumed_loop(
         }))
         .await;
 
-    // Build Guardian session early and restore any zeroizing in-memory MaskVault snapshot
+    // Build Guardian session early and restore persisted session vault + checkpoint vault
+    // (RAM stash fast-path, or encrypted checkpoint blob after process restart / multi-node, #82)
     // so approved tools with `allow_pii_unmask` still receive real PII values after HITL pause.
     let guardian = agent.guardian_config.as_ref().map(|cfg| {
         GuardedSession::new(
@@ -980,8 +1113,23 @@ async fn execute_resumed_loop(
             agent.hooks.pii_detectors.clone(),
         )
     });
-    if let (Some(g), Some(snap)) = (&guardian, stashed_vault) {
-        g.import_vault_snapshot(snap).await;
+    if let Some(g) = &guardian {
+        agent.load_session_vault_into(ctx, g).await;
+        if let Some(snap) = stashed_vault {
+            g.import_vault_snapshot(snap).await;
+        } else if let Some(ref enc) = state.encrypted_vault {
+            let key = agent.effective_vault_key(ctx);
+            match MaskVaultSnapshot::open_base64(&key, enc) {
+                Ok(snap) => g.import_vault_snapshot(snap).await,
+                Err(err) => {
+                    tracing::warn!(
+                        run_id = %ctx.run_id,
+                        error = %err,
+                        "failed to decrypt persisted checkpoint MaskVault"
+                    );
+                }
+            }
+        }
     }
 
     let audit_sink = agent.effective_audit_sink();
@@ -1231,9 +1379,15 @@ async fn execute_resumed_loop(
         }
     }
 
-    // #58 & #66: If this resumed turn also had deferred frontend tools, pause for the client now
-    // and mark the RunRecord as `awaiting_client` rather than leaving it stuck in `running`.
+    // #58, #66, #76: If this resumed turn also had deferred frontend tools, unmask PII placeholders
+    // for the authenticated caller's client before pausing (`awaiting_client`).
     if !state.pending_frontend_calls.is_empty() {
+        if let Some(g) = &guardian {
+            agent.persist_session_vault(ctx, g).await;
+            for tc in &mut state.pending_frontend_calls {
+                tc.arguments = g.unmask_tool_args(&tc.arguments).await;
+            }
+        }
         let now = Utc::now();
         if let Some(store) = &agent.storage {
             let created_at = store
@@ -1562,7 +1716,9 @@ async fn run_turns(
             // Persist the PII-masked representation into durable Storage so subsequent turns
             // never expose raw PII back to the model, while returning unmasked text to the caller.
             let stored_text = if let Some(g) = &guardian {
-                g.mask_text(&turn_text).await
+                let masked = g.mask_text(&turn_text).await;
+                agent.persist_session_vault(ctx, g).await;
+                masked
             } else {
                 turn_text.clone()
             };
@@ -1689,11 +1845,13 @@ async fn run_turns(
         // Frontend/external tools (#3, #58, #66): partition backend vs frontend calls in this turn.
         // Execute ALL backend calls FIRST so their results are recorded before pausing for client-side
         // frontend tools; then mark the persisted RunRecord as `awaiting_client`.
-        let (pending_frontend_calls, backend_calls): (Vec<ToolCallRequest>, Vec<ToolCallRequest>) =
-            turn_tool_calls
-                .iter()
-                .cloned()
-                .partition(|tc| frontend_tool_names.contains(&tc.name));
+        let (mut pending_frontend_calls, backend_calls): (
+            Vec<ToolCallRequest>,
+            Vec<ToolCallRequest>,
+        ) = turn_tool_calls
+            .iter()
+            .cloned()
+            .partition(|tc| frontend_tool_names.contains(&tc.name));
 
         if !backend_calls.is_empty() {
             let paused = evaluate_and_dispatch_tool_calls(
@@ -1724,6 +1882,14 @@ async fn run_turns(
         }
 
         if !pending_frontend_calls.is_empty() {
+            // #76: Unmask PII placeholders in frontend tool call arguments for client execution
+            // (LLM only ever saw masked placeholders; stored assistant message & ToolCallRequested stay redacted).
+            if let Some(g) = &guardian {
+                agent.persist_session_vault(ctx, g).await;
+                for tc in &mut pending_frontend_calls {
+                    tc.arguments = g.unmask_tool_args(&tc.arguments).await;
+                }
+            }
             let now = Utc::now();
             if let Some(store) = &agent.storage {
                 let created_at = store
@@ -2013,6 +2179,10 @@ async fn evaluate_and_dispatch_tool_calls(
             .unwrap_or_default();
 
         let checkpoint_id = format!("cp_{}", Uuid::new_v4());
+        let encrypted_vault = agent.seal_vault_for_checkpoint(ctx, guardian).await?;
+        if let Some(g) = guardian {
+            agent.persist_session_vault(ctx, g).await;
+        }
         let cp_state = AgentCheckpointState {
             messages: messages.clone(),
             pending_tool_calls: pending_calls,
@@ -2031,6 +2201,7 @@ async fn evaluate_and_dispatch_tool_calls(
             compliance_force_hitl,
             taint: ctx.taint,
             data_classification: ctx.data_classification,
+            encrypted_vault,
         };
 
         let checkpoint = RunCheckpoint {
@@ -2057,9 +2228,7 @@ async fn evaluate_and_dispatch_tool_calls(
 
         if let Some(g) = guardian {
             let snap = g.export_vault_snapshot().await;
-            if let Ok(mut stash) = agent.vault_stash.lock() {
-                stash.insert(checkpoint_id.clone(), snap);
-            }
+            agent.stash_vault(checkpoint_id.clone(), snap);
         }
 
         let audit = AuditRecord::new(
@@ -2212,6 +2381,10 @@ async fn save_delegated_pause_checkpoint(
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
     let checkpoint_id = format!("cp_{}", Uuid::new_v4());
+    let encrypted_vault = agent.seal_vault_for_checkpoint(ctx, guardian).await?;
+    if let Some(g) = guardian {
+        agent.persist_session_vault(ctx, g).await;
+    }
     let cp_state = AgentCheckpointState {
         messages: messages.to_vec(),
         pending_tool_calls: remaining_calls,
@@ -2233,6 +2406,7 @@ async fn save_delegated_pause_checkpoint(
         compliance_force_hitl,
         taint: ctx.taint,
         data_classification: ctx.data_classification,
+        encrypted_vault,
     };
 
     let checkpoint = RunCheckpoint {
@@ -2259,9 +2433,7 @@ async fn save_delegated_pause_checkpoint(
 
     if let Some(g) = guardian {
         let snap = g.export_vault_snapshot().await;
-        if let Ok(mut stash) = agent.vault_stash.lock() {
-            stash.insert(checkpoint_id.clone(), snap);
-        }
+        agent.stash_vault(checkpoint_id.clone(), snap);
     }
 
     let audit = AuditRecord::new(
@@ -2544,6 +2716,7 @@ async fn record_tool_output_into_messages(
     let mut content = truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
     if let Some(g) = guardian {
         content = g.mask_text(&content).await;
+        agent.persist_session_vault(ctx, g).await;
     }
     let msg = Message::tool_result(call.call_id, content, tool_output.is_error);
     if let Some(store) = &agent.storage {

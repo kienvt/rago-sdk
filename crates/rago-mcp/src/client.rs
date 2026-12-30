@@ -62,8 +62,13 @@ impl McpClient {
             tool: self.config.server_id.clone(),
             reason: "MCP client is not connected".to_string(),
         })?;
-        svc.list_all_tools()
+        let list_timeout = handshake_timeout_for(&self.config);
+        tokio::time::timeout(list_timeout, svc.list_all_tools())
             .await
+            .map_err(|_| RagoError::ToolTimeout {
+                tool: format!("{}__tools_list", self.config.server_id),
+                timeout_secs: list_timeout.as_secs(),
+            })?
             .map_err(|e| RagoError::ToolExecution {
                 tool: self.config.server_id.clone(),
                 reason: format!("MCP tools/list failed: {e}"),
@@ -115,82 +120,92 @@ impl McpClient {
 
         let timeout_dur = (self.config.tool_timeout_secs > 0)
             .then_some(Duration::from_secs(self.config.tool_timeout_secs));
-        let mut attempt = 0u32;
-        loop {
-            if ctx.is_some_and(|c| c.cancel.is_cancelled()) {
-                return Err(RagoError::Cancelled);
-            }
+        if ctx.is_some_and(|c| c.cancel.is_cancelled()) {
+            return Err(RagoError::Cancelled);
+        }
 
-            let mut params = CallToolRequestParams::new(raw_tool_name.to_string());
-            if let Some(ref map) = args_map {
-                params = params.with_arguments(map.clone());
-            }
-            params.meta = meta_opt.clone();
+        let mut params = CallToolRequestParams::new(raw_tool_name.to_string());
+        if let Some(ref map) = args_map {
+            params = params.with_arguments(map.clone());
+        }
+        params.meta = meta_opt;
 
-            let call_res = {
-                // Shared read lock allows multiple MCP calls to execute concurrently in flight!
-                let guard = self.service.read().await;
-                let svc = guard.as_ref().ok_or_else(|| RagoError::ToolExecution {
-                    tool: raw_tool_name.to_string(),
-                    reason: "MCP server session is closed".to_string(),
-                })?;
-                let call_fut = svc.call_tool(params);
-                let timed_fut = async {
-                    if let Some(dur) = timeout_dur {
-                        match tokio::time::timeout(dur, call_fut).await {
-                            Ok(r) => Ok(r),
-                            Err(_) => Err(RagoError::ToolTimeout {
-                                tool: self.config.namespaced_tool_name(raw_tool_name),
-                                timeout_secs: dur.as_secs(),
-                            }),
-                        }
-                    } else {
-                        Ok(call_fut.await)
-                    }
-                };
-                if let Some(c) = ctx {
-                    tokio::select! {
-                        _ = c.cancel.cancelled() => return Err(RagoError::Cancelled),
-                        res = timed_fut => res?,
+        let call_res = {
+            // Shared read lock allows multiple MCP calls to execute concurrently in flight!
+            let guard = self.service.read().await;
+            let svc = guard.as_ref().ok_or_else(|| RagoError::ToolExecution {
+                tool: raw_tool_name.to_string(),
+                reason: "MCP server session is closed".to_string(),
+            })?;
+            let call_fut = svc.call_tool(params);
+            let timed_fut = async {
+                if let Some(dur) = timeout_dur {
+                    match tokio::time::timeout(dur, call_fut).await {
+                        Ok(r) => Ok(r),
+                        Err(_) => Err(RagoError::ToolTimeout {
+                            tool: self.config.namespaced_tool_name(raw_tool_name),
+                            timeout_secs: dur.as_secs(),
+                        }),
                     }
                 } else {
-                    timed_fut.await?
+                    Ok(call_fut.await)
                 }
             };
-
-            match call_res {
-                Ok(result) => {
-                    let is_error = result.is_error.unwrap_or(false);
-                    let text = extract_tool_result_text(&result);
-                    let mut out = if is_error {
-                        ToolOutput::error(text)
-                    } else {
-                        ToolOutput::untrusted(text)
-                    };
-                    // Security invariant: ALL external MCP outputs carry at least Untrusted taint!
-                    out.taint = TaintLevel::Untrusted;
-                    return Ok(out);
+            if let Some(c) = ctx {
+                tokio::select! {
+                    _ = c.cancel.cancelled() => return Err(RagoError::Cancelled),
+                    res = timed_fut => res?,
                 }
-                Err(err) => {
-                    if self.can_auto_restart() && attempt < self.max_restarts() {
-                        attempt += 1;
-                        self.restart_count.fetch_add(1, Ordering::SeqCst);
-                        tracing::warn!(
-                            server_id = %self.config.server_id,
-                            attempt,
-                            "MCP stdio process failed; attempting supervised restart"
-                        );
-                        tokio::time::sleep(Duration::from_millis(50 * u64::from(attempt))).await;
-                        let new_svc = spawn_rmcp_service(&self.config).await?;
+            } else {
+                timed_fut.await?
+            }
+        };
+
+        match call_res {
+            Ok(result) => {
+                let is_error = result.is_error.unwrap_or(false);
+                let text = extract_tool_result_text(&result);
+                let mut out = if is_error {
+                    ToolOutput::error(text)
+                } else {
+                    ToolOutput::untrusted(text)
+                };
+                // Security invariant: ALL external MCP outputs carry at least Untrusted taint!
+                out.taint = TaintLevel::Untrusted;
+                Ok(out)
+            }
+            Err(err) => {
+                // #112: Distinguish application-level JSON-RPC errors (`ServiceError::McpError`)
+                // from genuine child-process transport disconnects.
+                // - NEVER restart or retry on JSON-RPC application errors!
+                // - On a real transport disconnect, restart the stdio child for FUTURE calls
+                //   (up to `max_restarts`), and NEVER blindly replay the in-flight tool call
+                //   because MCP tools may have side effects (orders, payments, messages).
+                let is_transport_disconnect = matches!(
+                    err,
+                    rmcp::ServiceError::TransportClosed
+                        | rmcp::ServiceError::TransportSend(_)
+                        | rmcp::ServiceError::Cancelled { .. }
+                );
+                if is_transport_disconnect
+                    && self.can_auto_restart()
+                    && self.restart_count.load(Ordering::SeqCst) < self.max_restarts()
+                {
+                    let restart_num = self.restart_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    tracing::warn!(
+                        server_id = %self.config.server_id,
+                        restart_num,
+                        "MCP stdio transport disconnected; restarting child for subsequent calls without replaying in-flight tool"
+                    );
+                    if let Ok(new_svc) = spawn_rmcp_service(&self.config).await {
                         let mut guard = self.service.write().await;
                         *guard = Some(new_svc);
-                        continue;
                     }
-                    return Err(RagoError::ToolExecution {
-                        tool: self.config.namespaced_tool_name(raw_tool_name),
-                        reason: format!("MCP tool invocation failed: {err}"),
-                    });
                 }
+                Err(RagoError::ToolExecution {
+                    tool: self.config.namespaced_tool_name(raw_tool_name),
+                    reason: format!("MCP tool invocation failed: {err}"),
+                })
             }
         }
     }
@@ -220,9 +235,18 @@ impl McpClient {
     }
 }
 
+fn handshake_timeout_for(config: &McpServerConfig) -> Duration {
+    if config.tool_timeout_secs > 0 {
+        Duration::from_secs(config.tool_timeout_secs.min(15))
+    } else {
+        Duration::from_secs(15)
+    }
+}
+
 async fn spawn_rmcp_service(
     config: &McpServerConfig,
 ) -> Result<RunningService<RoleClient, ()>, RagoError> {
+    let connect_timeout = handshake_timeout_for(config);
     match &config.transport {
         McpTransportConfig::Stdio {
             command, args, env, ..
@@ -253,8 +277,13 @@ async fn spawn_rmcp_service(
                 tool: config.server_id.clone(),
                 reason: format!("failed spawning MCP stdio child process: {e}"),
             })?;
-            ().serve(transport)
+            // #113: Enforce bounded handshake timeout so unresponsive MCP servers never hang forever.
+            tokio::time::timeout(connect_timeout, ().serve(transport))
                 .await
+                .map_err(|_| RagoError::ToolTimeout {
+                    tool: format!("{}__handshake", config.server_id),
+                    timeout_secs: connect_timeout.as_secs(),
+                })?
                 .map_err(|e| RagoError::ToolExecution {
                     tool: config.server_id.clone(),
                     reason: format!("MCP stdio handshake failed: {e}"),
@@ -273,8 +302,12 @@ async fn spawn_rmcp_service(
                 http_cfg = http_cfg.auth_header(tok);
             }
             let transport = StreamableHttpClientTransport::from_config(http_cfg);
-            ().serve(transport)
+            tokio::time::timeout(connect_timeout, ().serve(transport))
                 .await
+                .map_err(|_| RagoError::ToolTimeout {
+                    tool: format!("{}__handshake", config.server_id),
+                    timeout_secs: connect_timeout.as_secs(),
+                })?
                 .map_err(|e| RagoError::ToolExecution {
                     tool: config.server_id.clone(),
                     reason: format!("MCP Streamable HTTP handshake failed: {e}"),

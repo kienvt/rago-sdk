@@ -54,6 +54,19 @@ impl PostgresStore {
             .run(&self.pool)
             .await
             .map_err(|e| RagoError::Storage(format!("postgres migration failed: {e}")))?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS session_vaults (
+                tenant_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                subject_key TEXT NOT NULL DEFAULT '',
+                encrypted_blob BYTEA NOT NULL,
+                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                PRIMARY KEY (tenant_id, session_id, subject_key)
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("postgres session_vaults init failed: {e}")))?;
         Ok(())
     }
 
@@ -682,6 +695,15 @@ impl Storage for PostgresStore {
             .await
             .map_err(|e| RagoError::Storage(format!("failed erasing postgres sessions: {e}")))?;
 
+        sqlx::query("DELETE FROM session_vaults WHERE tenant_id = $1 AND subject_key = $2")
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| {
+                RagoError::Storage(format!("failed erasing postgres session vaults: {e}"))
+            })?;
+
         tx.commit()
             .await
             .map_err(|e| RagoError::Storage(format!("failed committing erasure tx: {e}")))?;
@@ -694,6 +716,57 @@ impl Storage for PostgresStore {
             memories_deleted: mem_res.rows_affected(),
             vectors_deleted: 0,
         })
+    }
+
+    async fn save_session_vault(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        subject_id: Option<&str>,
+        encrypted_blob: &[u8],
+    ) -> Result<(), RagoError> {
+        sqlx::query(
+            "INSERT INTO session_vaults (tenant_id, session_id, subject_key, encrypted_blob, updated_at)
+             VALUES ($1, $2, $3, $4, NOW())
+             ON CONFLICT (tenant_id, session_id, subject_key) DO UPDATE SET
+               encrypted_blob = EXCLUDED.encrypted_blob,
+               updated_at = NOW()",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .bind(subject_id.unwrap_or_default())
+        .bind(encrypted_blob)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed saving postgres session vault: {e}")))?;
+        Ok(())
+    }
+
+    async fn load_session_vault(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        subject_id: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, RagoError> {
+        let row = sqlx::query(
+            "SELECT encrypted_blob FROM session_vaults
+             WHERE tenant_id = $1 AND session_id = $2 AND subject_key = $3",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .bind(subject_id.unwrap_or_default())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading postgres session vault: {e}")))?;
+        match row {
+            Some(r) => {
+                let blob: Vec<u8> = r
+                    .try_get("encrypted_blob")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+                Ok(Some(blob))
+            }
+            None => Ok(None),
+        }
     }
 }
 

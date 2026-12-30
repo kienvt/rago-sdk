@@ -66,6 +66,19 @@ impl SqliteStore {
             .run(&self.pool)
             .await
             .map_err(|e| RagoError::Storage(format!("sqlite migration failed: {e}")))?;
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS session_vaults (
+                tenant_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                subject_key TEXT NOT NULL DEFAULT '',
+                encrypted_blob BLOB NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (tenant_id, session_id, subject_key)
+            )",
+        )
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("sqlite session_vaults init failed: {e}")))?;
         Ok(())
     }
 
@@ -698,6 +711,13 @@ impl Storage for SqliteStore {
             .execute(&self.pool)
             .await;
 
+        sqlx::query("DELETE FROM session_vaults WHERE tenant_id = ? AND subject_key = ?")
+            .bind(tenant_id)
+            .bind(subject_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing session vaults: {e}")))?;
+
         Ok(ErasureReport {
             tenant_id: tenant_id.to_string(),
             subject_id: subject_id.to_string(),
@@ -706,6 +726,59 @@ impl Storage for SqliteStore {
             memories_deleted: mem_res.rows_affected(),
             vectors_deleted: 0,
         })
+    }
+
+    async fn save_session_vault(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        subject_id: Option<&str>,
+        encrypted_blob: &[u8],
+    ) -> Result<(), RagoError> {
+        let now = Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO session_vaults (tenant_id, session_id, subject_key, encrypted_blob, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(tenant_id, session_id, subject_key) DO UPDATE SET
+               encrypted_blob = excluded.encrypted_blob,
+               updated_at = excluded.updated_at",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .bind(subject_id.unwrap_or_default())
+        .bind(encrypted_blob)
+        .bind(&now)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed saving sqlite session vault: {e}")))?;
+        Ok(())
+    }
+
+    async fn load_session_vault(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        subject_id: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, RagoError> {
+        let row = sqlx::query(
+            "SELECT encrypted_blob FROM session_vaults
+             WHERE tenant_id = ? AND session_id = ? AND subject_key = ?",
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .bind(subject_id.unwrap_or_default())
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading sqlite session vault: {e}")))?;
+        match row {
+            Some(r) => {
+                let blob: Vec<u8> = r
+                    .try_get("encrypted_blob")
+                    .map_err(|e| RagoError::Storage(e.to_string()))?;
+                Ok(Some(blob))
+            }
+            None => Ok(None),
+        }
     }
 }
 

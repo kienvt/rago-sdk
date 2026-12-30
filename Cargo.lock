@@ -3113,6 +3113,7 @@ dependencies = [
  "ahash",
  "aho-corasick",
  "base64 0.22.1",
+ "blake3",
  "futures",
  "hex",
  "ort",

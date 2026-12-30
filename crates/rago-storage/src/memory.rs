@@ -23,6 +23,7 @@ struct StoreState {
     messages: HashMap<String, Vec<StoredMessage>>,
     runs: HashMap<String, RunRecord>,
     checkpoints: HashMap<String, (Option<String>, RunCheckpoint)>,
+    session_vaults: HashMap<(String, String, String), Vec<u8>>,
     memories: Vec<MemoryEntry>,
     audit_logs: Vec<AuditRecord>,
 }
@@ -364,6 +365,10 @@ impl Storage for InMemoryStore {
             !(run.tenant_id == tenant_id && run.subject_id.as_deref() == Some(subject_id))
         });
 
+        guard
+            .session_vaults
+            .retain(|(t, _, sub), _| !(t == tenant_id && sub == subject_id));
+
         Ok(ErasureReport {
             tenant_id: tenant_id.to_string(),
             subject_id: subject_id.to_string(),
@@ -372,5 +377,47 @@ impl Storage for InMemoryStore {
             memories_deleted,
             vectors_deleted: 0,
         })
+    }
+
+    async fn save_session_vault(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        subject_id: Option<&str>,
+        encrypted_blob: &[u8],
+    ) -> Result<(), RagoError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        guard.session_vaults.insert(
+            (
+                tenant_id.to_string(),
+                session_id.to_string(),
+                subject_id.unwrap_or_default().to_string(),
+            ),
+            encrypted_blob.to_vec(),
+        );
+        Ok(())
+    }
+
+    async fn load_session_vault(
+        &self,
+        tenant_id: &str,
+        session_id: &str,
+        subject_id: Option<&str>,
+    ) -> Result<Option<Vec<u8>>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        Ok(guard
+            .session_vaults
+            .get(&(
+                tenant_id.to_string(),
+                session_id.to_string(),
+                subject_id.unwrap_or_default().to_string(),
+            ))
+            .cloned())
     }
 }

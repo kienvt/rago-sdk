@@ -163,11 +163,23 @@ async fn mcp_stdio_auto_restarts_after_server_crash() {
         .find(|t| t.definition().name == "resilient__flaky_ping")
         .unwrap();
 
-    // First call crashes server -> McpClient automatically restarts process and succeeds!
-    let out = ping.execute(&RunContext::new(), json!({})).await.unwrap();
-    assert_eq!(out.content, "pong_after_restart");
+    // First call crashes server mid-flight -> McpClient automatically restarts the dead child
+    // process for future calls, while surfacing the disconnect error instead of silently replaying
+    // a potentially side-effecting tool call (#112).
+    let first_err = ping
+        .execute(&RunContext::new(), json!({}))
+        .await
+        .unwrap_err();
+    assert!(
+        first_err.to_string().contains("Transport"),
+        "expected transport disconnect error, got: {first_err}"
+    );
     assert!(client.restart_count() >= 1);
     assert!(marker.exists());
+
+    // Subsequent call after auto-restart succeeds cleanly!
+    let out = ping.execute(&RunContext::new(), json!({})).await.unwrap();
+    assert_eq!(out.content, "pong_after_restart");
 
     client.shutdown().await;
 }
