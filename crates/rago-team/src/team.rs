@@ -446,12 +446,8 @@ impl Member for Team {
                 "cannot resume Team checkpoint without configured Storage".to_string(),
             )
         })?;
-        let cp = storage
-            .take_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| {
-                RagoError::Storage(format!("team checkpoint '{checkpoint_id}' not found"))
-            })?;
+        // S21: Verify tenant/subject/run ownership BEFORE atomically consuming the checkpoint.
+        let cp = rago_core::take_checkpoint_verified(storage.as_ref(), checkpoint_id, &ctx).await?;
         let saved: TeamCheckpointState = serde_json::from_value(cp.state_json)?;
         ctx.run_id = cp.run_id;
         ctx.session_id = cp.session_id;

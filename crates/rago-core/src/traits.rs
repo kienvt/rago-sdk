@@ -88,6 +88,88 @@ pub trait Member: Send + Sync {
 /// Pluggable RAG retriever invoked automatically before model generation, allowing external
 /// retrieval APIs (or built-in `KnowledgeBase` / `KnowledgeEngine`) to supply grounded content
 /// and source citations without writing custom `AgentMiddleware`.
+/// Verifies that `ctx` is authorized to access or resume `cp` (S2, S21).
+///
+/// Checks:
+/// 1. Optional `rago.expected_run_id` metadata binding.
+/// 2. Strict tenant isolation (`cp.tenant_id == caller_tenant_id`).
+/// 3. Subject isolation (`cp.subject_id == principal.subject_id` unless caller holds `admin` or `approver`).
+pub fn verify_checkpoint_owner(cp: &RunCheckpoint, ctx: &RunContext) -> Result<(), RagoError> {
+    if let Some(expected_run_id) = ctx
+        .metadata
+        .get("rago.expected_run_id")
+        .and_then(|v| v.as_str())
+        && cp.run_id != expected_run_id
+    {
+        return Err(RagoError::PolicyDenied(format!(
+            "checkpoint '{}' does not belong to run '{expected_run_id}'",
+            cp.checkpoint_id
+        )));
+    }
+
+    if let Some(principal) = &ctx.principal {
+        if cp.tenant_id != principal.tenant_id {
+            return Err(RagoError::PolicyDenied(
+                "cannot access checkpoint belonging to another tenant".to_string(),
+            ));
+        }
+        if let Some(ref owner_sub) = cp.subject_id {
+            let is_privileged = principal
+                .roles
+                .iter()
+                .any(|r| r == "admin" || r == "approver");
+            if owner_sub != &principal.subject_id && !is_privileged {
+                return Err(RagoError::PolicyDenied(
+                    "cannot access checkpoint belonging to another subject".to_string(),
+                ));
+            }
+        }
+    } else if !ctx.tenant_id.is_empty() && cp.tenant_id != ctx.tenant_id {
+        return Err(RagoError::PolicyDenied(
+            "cannot access checkpoint belonging to another tenant".to_string(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Loads `checkpoint_id`, verifies ownership via `verify_checkpoint_owner` BEFORE consuming it,
+/// and then atomically takes the checkpoint so an unauthorized caller can never destroy another
+/// tenant's or subject's pending approval checkpoint (S2, S21).
+pub async fn take_checkpoint_verified(
+    storage: &dyn Storage,
+    checkpoint_id: &str,
+    ctx: &RunContext,
+) -> Result<RunCheckpoint, RagoError> {
+    let preview = storage
+        .load_checkpoint(checkpoint_id)
+        .await?
+        .ok_or_else(|| RagoError::Storage(format!("checkpoint '{checkpoint_id}' not found")))?;
+    verify_checkpoint_owner(&preview, ctx)?;
+    storage
+        .take_checkpoint(checkpoint_id)
+        .await?
+        .ok_or_else(|| {
+            RagoError::Storage(format!(
+                "checkpoint '{checkpoint_id}' was already consumed or not found"
+            ))
+        })
+}
+
+/// Loads `checkpoint_id` (without consuming) and verifies ownership via `verify_checkpoint_owner` (S21).
+pub async fn load_checkpoint_verified(
+    storage: &dyn Storage,
+    checkpoint_id: &str,
+    ctx: &RunContext,
+) -> Result<RunCheckpoint, RagoError> {
+    let cp = storage
+        .load_checkpoint(checkpoint_id)
+        .await?
+        .ok_or_else(|| RagoError::Storage(format!("checkpoint '{checkpoint_id}' not found")))?;
+    verify_checkpoint_owner(&cp, ctx)?;
+    Ok(cp)
+}
+
 #[async_trait]
 pub trait KnowledgeRetriever: Send + Sync {
     async fn retrieve(

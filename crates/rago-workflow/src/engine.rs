@@ -424,12 +424,8 @@ where
         let storage = self.storage.as_ref().ok_or_else(|| {
             RagoError::Storage("cannot resume workflow without configured Storage".to_string())
         })?;
-        let cp = storage
-            .load_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| {
-                RagoError::Storage(format!("workflow checkpoint '{checkpoint_id}' not found"))
-            })?;
+        // S21: Verify tenant/subject ownership before returning or resuming workflow state.
+        let cp = rago_core::load_checkpoint_verified(storage.as_ref(), checkpoint_id, ctx).await?;
         let state: WorkflowState<S> = serde_json::from_value(cp.state_json)?;
         self.execute_step(&self.root, ctx, state, "", None, None)
             .await
@@ -449,12 +445,8 @@ where
         let storage = self.storage.as_ref().ok_or_else(|| {
             RagoError::Storage("cannot resume workflow without configured Storage".to_string())
         })?;
-        let cp = storage
-            .load_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| {
-                RagoError::Storage(format!("workflow checkpoint '{checkpoint_id}' not found"))
-            })?;
+        // S21: Verify tenant/subject ownership before returning or resuming workflow state.
+        let cp = rago_core::load_checkpoint_verified(storage.as_ref(), checkpoint_id, ctx).await?;
         let mut state: WorkflowState<S> = serde_json::from_value(cp.state_json)?;
         let paused = state.paused_step.take().ok_or_else(|| {
             RagoError::InvalidSpec(format!(

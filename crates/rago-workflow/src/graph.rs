@@ -351,7 +351,7 @@ where
         checkpoint_id: &str,
         ctx: &RunContext,
     ) -> Result<GraphState<S>, RagoError> {
-        let payload = self.load_payload(checkpoint_id).await?;
+        let payload = self.load_payload(checkpoint_id, ctx).await?;
         self.execute_loop(ctx, payload.state, payload.next_node, None)
             .await
     }
@@ -368,7 +368,7 @@ where
     where
         F: FnOnce(&mut GraphState<S>, &mut Option<String>),
     {
-        let mut payload = self.load_payload(source_checkpoint_id).await?;
+        let mut payload = self.load_payload(source_checkpoint_id, new_ctx).await?;
         patch(&mut payload.state, &mut payload.next_node);
         self.persist_payload(new_ctx, &payload).await?;
         self.execute_loop(new_ctx, payload.state, payload.next_node, None)
@@ -378,18 +378,15 @@ where
     async fn load_payload(
         &self,
         checkpoint_id: &str,
+        ctx: &RunContext,
     ) -> Result<GraphCheckpointPayload<S>, RagoError> {
         let storage = self.storage.as_ref().ok_or_else(|| {
             RagoError::Storage(
                 "cannot load graph checkpoint without configured Storage".to_string(),
             )
         })?;
-        let cp = storage
-            .load_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| {
-                RagoError::Storage(format!("graph checkpoint '{checkpoint_id}' not found"))
-            })?;
+        // S21: Verify tenant/subject ownership before reading graph checkpoint state.
+        let cp = rago_core::load_checkpoint_verified(storage.as_ref(), checkpoint_id, ctx).await?;
         Ok(serde_json::from_value(cp.state_json)?)
     }
 

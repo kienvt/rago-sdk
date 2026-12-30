@@ -24,7 +24,10 @@ pub use spec::{
     AgentSpec, BudgetSpec, GuardianSpec, ModelPricing, ModelSpec, TeamModeSpec, TeamSpec,
     WorkflowSpec,
 };
-pub use traits::{EmbeddingModel, KnowledgeRetriever, Member, Model, Storage, Tool};
+pub use traits::{
+    EmbeddingModel, KnowledgeRetriever, Member, Model, Storage, Tool, load_checkpoint_verified,
+    take_checkpoint_verified, verify_checkpoint_owner,
+};
 pub use types::{
     AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport, MemoryRecord, Message,
     ModelRequest, ModelResponse, ModelStreamChunk, Principal, ResponseFormat, RetrievedContext,

@@ -13,7 +13,7 @@ pub mod registry;
 pub mod routes;
 pub mod telemetry;
 
-pub use auth::{ApiKeyPrincipal, ServerAuth};
+pub use auth::{ApiKeyPrincipal, OwnerOrAdminAuthorizer, ServerAuth, ServerAuthorizer};
 pub use config::{
     EnterpriseModulesToggle, GatewayBridgeConfig, GovVnModulesToggle, OtlpConfig, PlatformConfig,
     ServerApiKeyConfig, ServerConfig,

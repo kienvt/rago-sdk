@@ -78,15 +78,17 @@ pub fn normalize_policy_path(raw: &str) -> String {
 pub struct ParsedShellSegments {
     pub segments: Vec<String>,
     pub has_command_substitution: bool,
+    pub has_redirection: bool,
 }
 
 /// Splits a shell command into individual simple command segments across `;`, `&&`, `||`, `|`,
 /// `&`, and newlines while respecting single/double quotes and detecting `$(...)` / backtick
-/// command substitutions.
+/// command substitutions and shell I/O redirections (`>`, `>>`, `<`, `<<`, `2>`, `&>`).
 pub fn split_shell_segments(cmd: &str) -> ParsedShellSegments {
     let mut segments = Vec::new();
     let mut cur = String::new();
     let mut has_substitution = false;
+    let mut has_redirection = false;
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0;
     let mut in_single = false;
@@ -173,6 +175,9 @@ pub fn split_shell_segments(cmd: &str) -> ParsedShellSegments {
         }
 
         if !in_double {
+            if matches!(ch, '>' | '<') {
+                has_redirection = true;
+            }
             if matches!(ch, ';' | '\n') {
                 let trimmed = cur.trim();
                 if !trimmed.is_empty() {
@@ -209,6 +214,7 @@ pub fn split_shell_segments(cmd: &str) -> ParsedShellSegments {
     ParsedShellSegments {
         segments,
         has_command_substitution: has_substitution,
+        has_redirection,
     }
 }
 
@@ -437,11 +443,24 @@ impl CompiledRule {
             if action.target_paths.is_empty() {
                 return false;
             }
-            let any_path = action.target_paths.iter().any(|p| {
-                let norm = normalize_policy_path(p);
-                globs.is_match(&norm) || globs.is_match(p)
-            });
-            if !any_path {
+            let path_matched = match self.decision {
+                PolicyDecision::Allow => {
+                    // S22: Allow MUST evaluate ONLY the normalized path (never raw `public/../secrets/a`)
+                    // and EVERY target path in the action must satisfy the allowlist.
+                    action
+                        .target_paths
+                        .iter()
+                        .all(|p| globs.is_match(normalize_policy_path(p)))
+                }
+                PolicyDecision::Deny | PolicyDecision::Ask => {
+                    // Deny/Ask stays fail-safe: triggers if ANY path (normalized or raw) matches.
+                    action.target_paths.iter().any(|p| {
+                        let norm = normalize_policy_path(p);
+                        globs.is_match(&norm) || globs.is_match(p)
+                    })
+                }
+            };
+            if !path_matched {
                 return false;
             }
         }
@@ -456,9 +475,10 @@ impl CompiledRule {
             }
             match self.decision {
                 PolicyDecision::Allow => {
-                    // An Allow rule MUST match EVERY parsed command segment by exact command/prefix
-                    // token AND refuse uninspected command substitutions (`$(...)` / backticks).
-                    if parsed.has_command_substitution {
+                    // S13 + S22: An Allow rule MUST match EVERY parsed command segment by exact
+                    // command/prefix token AND refuse command substitutions (`$(...)` / backticks)
+                    // AND shell I/O redirections (`>`, `>>`, `<`, `2>`, `&>`).
+                    if parsed.has_command_substitution || parsed.has_redirection {
                         return false;
                     }
                     let all_allowed = parsed.segments.iter().all(|seg| {

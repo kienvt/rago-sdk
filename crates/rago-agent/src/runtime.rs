@@ -411,59 +411,9 @@ impl Agent {
         let storage = self.storage.as_ref().ok_or_else(|| {
             RagoError::Storage("cannot resume checkpoint without configured Storage".to_string())
         })?;
-        // Peek first to verify ownership and run binding BEFORE consuming the checkpoint,
-        // so an unauthorized caller can never destroy another tenant's checkpoint.
-        let preview = storage
-            .load_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| RagoError::Storage(format!("checkpoint '{checkpoint_id}' not found")))?;
-
-        if let Some(expected_run_id) = ctx
-            .metadata
-            .get("rago.expected_run_id")
-            .and_then(|v| v.as_str())
-            && preview.run_id != expected_run_id
-        {
-            return Err(RagoError::PolicyDenied(format!(
-                "checkpoint '{checkpoint_id}' does not belong to run '{expected_run_id}'"
-            )));
-        }
-
-        if let Some(principal) = &ctx.principal {
-            if preview.tenant_id != principal.tenant_id {
-                return Err(RagoError::PolicyDenied(
-                    "cannot resume checkpoint belonging to another tenant".to_string(),
-                ));
-            }
-            if let Some(ref owner_sub) = preview.subject_id {
-                let is_privileged = principal
-                    .roles
-                    .iter()
-                    .any(|r| r == "admin" || r == "approver");
-                if owner_sub != &principal.subject_id && !is_privileged {
-                    return Err(RagoError::PolicyDenied(
-                        "cannot resume checkpoint belonging to another subject".to_string(),
-                    ));
-                }
-            }
-        } else if !ctx.tenant_id.is_empty()
-            && ctx.tenant_id != "default"
-            && preview.tenant_id != ctx.tenant_id
-        {
-            return Err(RagoError::PolicyDenied(
-                "cannot resume checkpoint belonging to another tenant".to_string(),
-            ));
-        }
-
-        // Atomically consume the checkpoint so concurrent replay requests cannot execute twice.
-        let cp = storage
-            .take_checkpoint(checkpoint_id)
-            .await?
-            .ok_or_else(|| {
-                RagoError::Storage(format!(
-                    "checkpoint '{checkpoint_id}' was already consumed or not found"
-                ))
-            })?;
+        // Peek + verify tenant/subject/run ownership BEFORE atomically consuming the checkpoint,
+        // so an unauthorized caller can never destroy another tenant's checkpoint (S2, S21).
+        let cp = rago_core::take_checkpoint_verified(storage.as_ref(), checkpoint_id, &ctx).await?;
 
         let stashed_vault = self
             .vault_stash
@@ -1485,18 +1435,13 @@ async fn run_turns(
         } else {
             turn_text.clone()
         };
-        let mut assistant_parts = Vec::new();
         let mut stored_assistant_parts = Vec::new();
         if !turn_text.is_empty() {
-            assistant_parts.push(ContentPart::Text {
-                text: turn_text.clone(),
-            });
             stored_assistant_parts.push(ContentPart::Text {
                 text: stored_turn_text,
             });
         }
         for tc in &turn_tool_calls {
-            assistant_parts.push(ContentPart::ToolCall(tc.clone()));
             let args_redacted = if let Some(g) = &guardian {
                 g.redact_tool_args(&tc.arguments).await
             } else {
@@ -1518,11 +1463,13 @@ async fn run_turns(
                 return Err(RagoError::Cancelled);
             }
         }
+        // S25: Push the masked/redacted assistant message into `messages` so unmasked PII from
+        // `GuardedStream` NEVER loops back to the LLM on subsequent turns within the same run!
         let stored_assistant_msg = Message::assistant_with_parts(stored_assistant_parts);
         if let Some(store) = &agent.storage {
             append_scoped_message(store.as_ref(), ctx, &stored_assistant_msg).await?;
         }
-        messages.push(Message::assistant_with_parts(assistant_parts));
+        messages.push(stored_assistant_msg);
 
         // Frontend/external tools (#3): if any requested tool is registered as a frontend tool
         // for this run, pause cleanly and return pending tool calls to the client (CopilotKit HITL).
@@ -2073,7 +2020,11 @@ async fn execute_approved_tool_batch(
             return Err(RagoError::Cancelled);
         }
 
-        let content = truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
+        let mut content =
+            truncate_tool_output_utf8(tool_output.content, agent.max_tool_output_bytes);
+        if let Some(g) = guardian {
+            content = g.mask_text(&content).await;
+        }
         let msg = Message::tool_result(call.call_id, content, tool_output.is_error);
         if let Some(store) = &agent.storage {
             append_scoped_message(store.as_ref(), ctx, &msg).await?;

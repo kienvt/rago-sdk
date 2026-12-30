@@ -33,7 +33,7 @@ use tower_http::trace::TraceLayer;
 use utoipa::{OpenApi, ToSchema};
 use uuid::Uuid;
 
-use crate::auth::ServerAuth;
+use crate::auth::{OwnerOrAdminAuthorizer, ServerAuth, ServerAuthorizer};
 use crate::config::GatewayBridgeConfig;
 use crate::openapi::ApiDoc;
 use crate::registry::AgentRegistry;
@@ -57,6 +57,7 @@ pub struct AppState {
     pub default_agent_id: Option<String>,
     pub audit_exporter: Arc<dyn AuditExporter>,
     pub auth: ServerAuth,
+    pub authorizer: Arc<dyn ServerAuthorizer>,
     pub gateway_bridge: GatewayBridgeConfig,
     pub profile: String,
     run_ttl: Duration,
@@ -70,6 +71,7 @@ pub struct AppState {
 struct ActiveRunHandle {
     agent_id: String,
     tenant_id: String,
+    subject_id: Option<String>,
     cancel: CancellationToken,
     created_at: Instant,
     completed_at: Arc<RwLock<Option<Instant>>>,
@@ -89,6 +91,7 @@ impl AppState {
             default_agent_id: None,
             audit_exporter: Arc::new(NoOpAuditExporter),
             auth: ServerAuth::disabled(),
+            authorizer: Arc::new(OwnerOrAdminAuthorizer::default()),
             gateway_bridge: GatewayBridgeConfig::default(),
             profile: "standard".to_string(),
             run_ttl: DEFAULT_RUN_TTL,
@@ -200,6 +203,12 @@ impl AppState {
 
     pub fn with_auth(mut self, auth: ServerAuth) -> Self {
         self.auth = auth;
+        self
+    }
+
+    /// Mounts a custom pluggable [`ServerAuthorizer`] for application-specific RBAC/ABAC.
+    pub fn with_authorizer(mut self, authorizer: Arc<dyn ServerAuthorizer>) -> Self {
+        self.authorizer = authorizer;
         self
     }
 
@@ -886,6 +895,7 @@ pub(crate) async fn create_run(
     let handle = ActiveRunHandle {
         agent_id: req.agent_id.clone(),
         tenant_id: principal.tenant_id.clone(),
+        subject_id: Some(principal.subject_id.clone()),
         cancel: run_cancel,
         created_at: Instant::now(),
         completed_at: Arc::clone(&completed_at),
@@ -985,6 +995,16 @@ pub(crate) async fn stream_run(
             StatusCode::FORBIDDEN,
             "TENANT_MISMATCH",
             "cannot access run belonging to another tenant",
+        ));
+    }
+    if !state
+        .authorizer
+        .can_access_run(&principal, handle.subject_id.as_deref())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SUBJECT_MISMATCH",
+            "cannot stream run belonging to another subject",
         ));
     }
 
@@ -1152,6 +1172,16 @@ pub(crate) async fn cancel_run(
             "cannot cancel run belonging to another tenant",
         ));
     }
+    if !state
+        .authorizer
+        .can_cancel_run(&principal, handle.subject_id.as_deref())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SUBJECT_MISMATCH",
+            "cannot cancel run belonging to another subject",
+        ));
+    }
 
     handle.cancel.cancel();
     *handle.completed_at.write().await = Some(Instant::now());
@@ -1254,13 +1284,18 @@ pub(crate) async fn ingest_knowledge(
         ));
     }
 
-    let mut doc = Document::new(&req.doc_id, &req.title, &req.content);
+    // S19: Always bind `tenant_id` strictly to the authenticated principal (ignoring any
+    // client-supplied `tenant_id`) and injectively scope `doc_id` by tenant so another tenant
+    // ingesting the same `doc_id` can NEVER overwrite or poison this tenant's document.
+    let scoped_doc_id = scope_doc_id_for_tenant(&principal.tenant_id, &req.doc_id);
+    let mut doc = Document::new(&scoped_doc_id, &req.title, &req.content);
     for (k, v) in req.metadata {
         doc.metadata.insert(k, v);
     }
     doc.metadata
-        .entry("tenant_id".to_string())
-        .or_insert_with(|| json!(principal.tenant_id));
+        .insert("tenant_id".to_string(), json!(principal.tenant_id));
+    doc.metadata
+        .insert("rago.client_doc_id".to_string(), json!(req.doc_id));
 
     let mut chunks_indexed = 0usize;
     if let Some(engine) = &state.knowledge_engine {
@@ -1303,21 +1338,29 @@ pub(crate) async fn get_knowledge_toc(
         ));
     };
 
+    let scoped_lookup = scope_doc_id_for_tenant(&principal.tenant_id, &doc_id);
     let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
-    ctx.principal = Some(principal);
+    ctx.principal = Some(principal.clone());
 
-    let Some(outline) = engine.get_authorized_outline(&ctx, &doc_id).await? else {
-        return Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            "DOCUMENT_NOT_FOUND",
-            format!("document '{doc_id}' not found or not authorized"),
-        ));
+    let outline = match engine.get_authorized_outline(&ctx, &scoped_lookup).await? {
+        Some(o) => o,
+        None => match engine.get_authorized_outline(&ctx, &doc_id).await? {
+            Some(o) => o,
+            None => {
+                return Err(ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "DOCUMENT_NOT_FOUND",
+                    format!("document '{doc_id}' not found or not authorized"),
+                ));
+            }
+        },
     };
 
     let compact_toc = outline.render_compact_toc();
     let outline_val = serde_json::to_value(&outline).map_err(RagoError::from)?;
+    let visible_doc_id = unscope_doc_id_for_tenant(&principal.tenant_id, &outline.doc_id);
     Ok(Json(KnowledgeTocResponse {
-        doc_id: outline.doc_id,
+        doc_id: visible_doc_id,
         doc_title: outline.doc_title,
         canonical_code: outline.canonical_code,
         compact_toc,
@@ -1370,6 +1413,7 @@ pub(crate) async fn search_knowledge_api(
         }
     };
 
+    let tenant_for_unscope = principal.tenant_id.clone();
     let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
     ctx.principal = Some(principal);
 
@@ -1388,7 +1432,16 @@ pub(crate) async fn search_knowledge_api(
     let hits: Vec<serde_json::Value> = res
         .hits
         .iter()
-        .filter_map(|h| serde_json::to_value(h).ok())
+        .filter_map(|h| {
+            let mut val = serde_json::to_value(h).ok()?;
+            if let Some(obj) = val.as_object_mut()
+                && let Some(raw_id) = obj.get("doc_id").and_then(|v| v.as_str())
+            {
+                let clean = unscope_doc_id_for_tenant(&tenant_for_unscope, raw_id);
+                obj.insert("doc_id".to_string(), json!(clean));
+            }
+            Some(val)
+        })
         .collect();
     let graph_context = res
         .graph_context
@@ -1497,6 +1550,14 @@ pub(crate) async fn erase_subject(
     Path(subject_id): Path<String>,
 ) -> Result<Json<ErasureResponse>, ApiError> {
     let principal = authenticate_or_401(&state.auth, &headers)?;
+    // S20: Require subject ownership or authorized admin/custom authorizer before erasing data.
+    if !state.authorizer.can_erase_subject(&principal, &subject_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "ERASE_FORBIDDEN",
+            "cannot erase personal data belonging to another subject without authorization",
+        ));
+    }
     let tenant_id = principal.tenant_id;
 
     #[cfg(feature = "gov-vn")]
@@ -1878,4 +1939,27 @@ async fn pump_run_stream(
         }
     }
     *completed_at.write().await = Some(Instant::now());
+}
+
+fn encode_tenant_segment(tenant_id: &str) -> String {
+    tenant_id.replace('%', "%25").replace(':', "%3A")
+}
+
+/// Injectively scopes a client-supplied `doc_id` by authenticated `tenant_id` (S19) so two
+/// tenants ingesting the same `doc_id` never overwrite each other, while preserving clean
+/// unprefixed IDs for single-tenant `"default"` unless escaping a reserved `"t:"` prefix.
+fn scope_doc_id_for_tenant(tenant_id: &str, raw_doc_id: &str) -> String {
+    if tenant_id == "default" && !raw_doc_id.starts_with("t:") {
+        raw_doc_id.to_string()
+    } else {
+        format!("t:{}:{raw_doc_id}", encode_tenant_segment(tenant_id))
+    }
+}
+
+fn unscope_doc_id_for_tenant(tenant_id: &str, stored_doc_id: &str) -> String {
+    let prefix = format!("t:{}:", encode_tenant_segment(tenant_id));
+    stored_doc_id
+        .strip_prefix(&prefix)
+        .unwrap_or(stored_doc_id)
+        .to_string()
 }

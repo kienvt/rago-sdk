@@ -226,3 +226,68 @@ impl ServerAuth {
         })
     }
 }
+
+/// Pluggable server-level authorization hook for `rago-server` (S20, S24).
+///
+/// The SDK ships with a safe-by-default [`OwnerOrAdminAuthorizer`] enforcing basic
+/// infrastructure ownership (`subject_id == owner` or configured admin roles), while
+/// applications with richer domain RBAC/ABAC can supply their own implementation via
+/// `AppState::with_authorizer(...)`.
+pub trait ServerAuthorizer: Send + Sync {
+    /// Whether `principal` may execute `DELETE /v1/subjects/{target_subject_id}` within their tenant.
+    fn can_erase_subject(&self, principal: &Principal, target_subject_id: &str) -> bool;
+
+    /// Whether `principal` may read/stream a run owned by `owner_subject_id` within their tenant.
+    fn can_access_run(&self, principal: &Principal, owner_subject_id: Option<&str>) -> bool;
+
+    /// Whether `principal` may cancel a run owned by `owner_subject_id` within their tenant.
+    fn can_cancel_run(&self, principal: &Principal, owner_subject_id: Option<&str>) -> bool {
+        self.can_access_run(principal, owner_subject_id)
+    }
+}
+
+/// Default safe-by-default authorizer: permits the owning subject or any principal holding
+/// a configured admin role (defaults to `["admin"]`).
+#[derive(Debug, Clone)]
+pub struct OwnerOrAdminAuthorizer {
+    pub admin_roles: Vec<String>,
+}
+
+impl Default for OwnerOrAdminAuthorizer {
+    fn default() -> Self {
+        Self {
+            admin_roles: vec!["admin".to_string()],
+        }
+    }
+}
+
+impl OwnerOrAdminAuthorizer {
+    pub fn with_admin_roles(admin_roles: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self {
+            admin_roles: admin_roles.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    fn is_admin(&self, principal: &Principal) -> bool {
+        principal
+            .roles
+            .iter()
+            .any(|r| self.admin_roles.iter().any(|a| a == r))
+    }
+}
+
+impl ServerAuthorizer for OwnerOrAdminAuthorizer {
+    fn can_erase_subject(&self, principal: &Principal, target_subject_id: &str) -> bool {
+        principal.subject_id == target_subject_id || self.is_admin(principal)
+    }
+
+    fn can_access_run(&self, principal: &Principal, owner_subject_id: Option<&str>) -> bool {
+        if self.is_admin(principal) {
+            return true;
+        }
+        match owner_subject_id {
+            Some(owner) => owner == principal.subject_id,
+            None => true,
+        }
+    }
+}
