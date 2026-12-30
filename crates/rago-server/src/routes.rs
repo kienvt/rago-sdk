@@ -722,7 +722,19 @@ async fn dispatch_agui_sse(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
 
-    let mut ctx = RunContext::new().with_tenant_id(&principal.tenant_id);
+    let run_cancel = CancellationToken::new();
+    let mut ctx = RunContext::new()
+        .with_tenant_id(&principal.tenant_id)
+        .with_cancel(run_cancel.clone());
+    if !input.thread_id.trim().is_empty() {
+        ctx.session_id = input.thread_id.clone();
+    }
+    if !input.run_id.trim().is_empty() {
+        ctx.run_id = input.run_id.clone();
+    }
+    let agui_run_id = ctx.run_id.clone();
+    let agui_tenant_id = principal.tenant_id.clone();
+    let agui_subject_id = Some(principal.subject_id.clone());
     ctx.principal = Some(principal);
     if let Some(ref tid) = path_target {
         ctx.metadata
@@ -732,6 +744,38 @@ async fn dispatch_agui_sse(
         ctx.metadata
             .insert("rago.agui.header_target".to_string(), json!(hid));
     }
+
+    // #94: Track AG-UI runs in `state.runs` so `POST /v1/runs/{id}/approve` and `/cancel`
+    // work seamlessly alongside native `RunAgentInput.resume`.
+    let resolved_agent_hint = path_target
+        .clone()
+        .or_else(|| {
+            input
+                .forwarded_props
+                .get("agentId")
+                .or_else(|| input.forwarded_props.get("agent"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+        })
+        .or_else(|| header_target.clone())
+        .or_else(|| query_target.clone())
+        .or_else(|| state.default_agent_id.clone())
+        .unwrap_or_default();
+    let (agui_tx, _) = broadcast::channel::<RunEvent>(64);
+    let agui_completed_at = Arc::new(RwLock::new(None));
+    state.runs.write().await.insert(
+        agui_run_id.clone(),
+        ActiveRunHandle {
+            agent_id: resolved_agent_hint,
+            tenant_id: agui_tenant_id,
+            subject_id: agui_subject_id,
+            cancel: run_cancel,
+            created_at: Instant::now(),
+            completed_at: Arc::clone(&agui_completed_at),
+            history: Arc::new(RwLock::new(Vec::new())),
+            tx: agui_tx,
+        },
+    );
 
     let adapter = if let Some(custom) = &state.agui_adapter {
         Arc::clone(custom)
@@ -898,7 +942,8 @@ pub(crate) async fn create_run(
     ctx.principal = Some(principal.clone());
     let run_id = ctx.run_id.clone();
 
-    let (tx, _) = broadcast::channel::<RunEvent>(128);
+    // #96: Generous broadcast buffer (1024) + cursor-based catch-up from `history` on Lagged.
+    let (tx, _) = broadcast::channel::<RunEvent>(1024);
     let history = Arc::new(RwLock::new(Vec::new()));
     let completed_at = Arc::new(RwLock::new(None));
     let handle = ActiveRunHandle {
@@ -1017,12 +1062,17 @@ pub(crate) async fn stream_run(
         ));
     }
 
+    // #96: Subscribe BEFORE snapshotting history so ZERO events are ever lost between snapshot
+    // and live delivery, and track a cursor into `handle.history` so `RecvError::Lagged(_)`
+    // seamlessly catches up instead of terminating the SSE stream prematurely!
+    let mut rx = handle.tx.subscribe();
     let snapshot = handle.history.read().await.clone();
     let already_terminal = snapshot.iter().any(is_terminal_event);
-    let mut rx = handle.tx.subscribe();
+    let history = Arc::clone(&handle.history);
 
-    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(128);
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<Event, Infallible>>(256);
     tokio::spawn(async move {
+        let mut cursor = snapshot.len();
         for evt in snapshot {
             if let Ok(json_str) = serde_json::to_string(&evt) {
                 let sse_evt = Event::default().event("rago_event").data(json_str);
@@ -1034,16 +1084,50 @@ pub(crate) async fn stream_run(
         if already_terminal {
             return;
         }
-        while let Ok(evt) = rx.recv().await {
-            let terminal = is_terminal_event(&evt);
-            if let Ok(json_str) = serde_json::to_string(&evt) {
-                let sse_evt = Event::default().event("rago_event").data(json_str);
-                if out_tx.send(Ok(sse_evt)).await.is_err() {
-                    return;
+        loop {
+            match rx.recv().await {
+                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let pending: Vec<RunEvent> = {
+                        let hist = history.read().await;
+                        if cursor < hist.len() {
+                            hist[cursor..].to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    cursor += pending.len();
+                    for evt in pending {
+                        let terminal = is_terminal_event(&evt);
+                        if let Ok(json_str) = serde_json::to_string(&evt) {
+                            let sse_evt = Event::default().event("rago_event").data(json_str);
+                            if out_tx.send(Ok(sse_evt)).await.is_err() {
+                                return;
+                            }
+                        }
+                        if terminal {
+                            return;
+                        }
+                    }
                 }
-            }
-            if terminal {
-                break;
+                Err(broadcast::error::RecvError::Closed) => {
+                    let pending: Vec<RunEvent> = {
+                        let hist = history.read().await;
+                        if cursor < hist.len() {
+                            hist[cursor..].to_vec()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    for evt in pending {
+                        if let Ok(json_str) = serde_json::to_string(&evt) {
+                            let sse_evt = Event::default().event("rago_event").data(json_str);
+                            if out_tx.send(Ok(sse_evt)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    break;
+                }
             }
         }
     });
@@ -1072,32 +1156,75 @@ pub(crate) async fn approve_run(
     Json(req): Json<ApproveRunRequest>,
 ) -> Result<Json<CreateRunResponse>, ApiError> {
     let principal = authenticate_or_401(&state.auth, &headers)?;
-    let handle = state
-        .runs
-        .read()
-        .await
-        .get(&run_id)
-        .cloned()
-        .ok_or_else(|| {
-            ApiError::new(
-                StatusCode::NOT_FOUND,
-                "RUN_NOT_FOUND",
-                format!("run '{run_id}' not found"),
-            )
-        })?;
-    if handle.tenant_id != principal.tenant_id {
+    let handle_opt = state.runs.read().await.get(&run_id).cloned();
+
+    // #95: Fall back to durable `Storage` checkpoint/run metadata when the run is not in RAM
+    // (survives server restarts, TTL eviction, and multi-node deployments!).
+    let (agent_id, run_tenant_id, run_subject_id, session_id) = if let Some(ref handle) = handle_opt
+    {
+        let resolved_agent_id = if !handle.agent_id.is_empty() {
+            handle.agent_id.clone()
+        } else if let Some(cp) = state.storage.load_checkpoint(&req.checkpoint_id).await? {
+            cp.agent_id
+        } else {
+            String::new()
+        };
+        (
+            resolved_agent_id,
+            handle.tenant_id.clone(),
+            handle.subject_id.clone(),
+            String::new(),
+        )
+    } else if let Some(cp) = state.storage.load_checkpoint(&req.checkpoint_id).await? {
+        if cp.run_id != run_id {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "CHECKPOINT_RUN_MISMATCH",
+                format!(
+                    "checkpoint '{}' does not belong to run '{run_id}'",
+                    req.checkpoint_id
+                ),
+            ));
+        }
+        let agent_id = if !cp.agent_id.is_empty() {
+            cp.agent_id
+        } else if let Some(rec) = state.storage.get_run(&run_id).await? {
+            rec.agent_id
+        } else {
+            String::new()
+        };
+        (agent_id, cp.tenant_id, cp.subject_id, cp.session_id)
+    } else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "RUN_NOT_FOUND",
+            format!("run '{run_id}' not found"),
+        ));
+    };
+
+    if run_tenant_id != principal.tenant_id {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
             "TENANT_MISMATCH",
             "cannot approve run belonging to another tenant",
         ));
     }
+    if !state
+        .authorizer
+        .can_access_run(&principal, run_subject_id.as_deref())
+    {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "SUBJECT_MISMATCH",
+            "cannot approve run belonging to another subject",
+        ));
+    }
 
-    let registered = state.registry.get(&handle.agent_id).ok_or_else(|| {
+    let registered = state.registry.get(&agent_id).ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "AGENT_NOT_FOUND",
-            format!("agent '{}' not found", handle.agent_id),
+            format!("agent '{agent_id}' not found"),
         )
     })?;
 
@@ -1112,10 +1239,12 @@ pub(crate) async fn approve_run(
         .await
     {
         Ok(output) => {
-            *handle.completed_at.write().await = Some(Instant::now());
+            if let Some(ref handle) = handle_opt {
+                *handle.completed_at.write().await = Some(Instant::now());
+            }
             Ok(Json(CreateRunResponse {
                 run_id: output.run_id,
-                session_id: String::new(),
+                session_id,
                 status: "completed".to_string(),
                 text: Some(output.text),
                 checkpoint_id: None,
@@ -1124,7 +1253,7 @@ pub(crate) async fn approve_run(
         }
         Err(RagoError::ApprovalRequired { checkpoint_id }) => Ok(Json(CreateRunResponse {
             run_id,
-            session_id: String::new(),
+            session_id,
             status: "paused_approval_required".to_string(),
             text: None,
             checkpoint_id: Some(checkpoint_id),
@@ -1140,7 +1269,9 @@ pub(crate) async fn approve_run(
             ))
         }
         Err(err) => {
-            *handle.completed_at.write().await = Some(Instant::now());
+            if let Some(ref handle) = handle_opt {
+                *handle.completed_at.write().await = Some(Instant::now());
+            }
             Err(ApiError::from(err))
         }
     }
@@ -1926,9 +2057,13 @@ async fn pump_run_stream(
     tx: broadcast::Sender<RunEvent>,
     completed_at: Arc<RwLock<Option<Instant>>>,
 ) {
+    let mut paused = false;
     while let Some(item) = stream.next().await {
         match item {
             Ok(evt) => {
+                if matches!(evt, RunEvent::RunPaused { .. }) {
+                    paused = true;
+                }
                 let terminal = is_terminal_event(&evt);
                 history.write().await.push(evt.clone());
                 let _ = tx.send(evt);
@@ -1947,7 +2082,10 @@ async fn pump_run_stream(
             }
         }
     }
-    *completed_at.write().await = Some(Instant::now());
+    // #95: Only mark completed_at when the run actually finished/failed (not while paused awaiting HITL).
+    if !paused {
+        *completed_at.write().await = Some(Instant::now());
+    }
 }
 
 fn encode_tenant_segment(tenant_id: &str) -> String {

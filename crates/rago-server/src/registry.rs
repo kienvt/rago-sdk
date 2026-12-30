@@ -5,7 +5,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use rago_agent::{Agent, AgentFactory, ToolRegistry};
-use rago_core::{AgentSpec, HookRegistry, Model, RagoError, Storage};
+use rago_core::{AgentSpec, HookRegistry, Model, RagoError, SkillCatalog, Storage};
 use rago_provider::ProviderRegistry;
 use rago_security::SecurityGuard;
 
@@ -23,6 +23,7 @@ pub struct RegisteredAgent {
 #[derive(Clone)]
 pub struct AgentRegistry {
     agents: Arc<ArcSwap<BTreeMap<String, RegisteredAgent>>>,
+    skills: Arc<ArcSwap<Option<Arc<dyn SkillCatalog>>>>,
     builder: AgentBuilderFn,
 }
 
@@ -30,8 +31,16 @@ impl AgentRegistry {
     pub fn new(builder: AgentBuilderFn) -> Self {
         Self {
             agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            skills: Arc::new(ArcSwap::from_pointee(None)),
             builder,
         }
+    }
+
+    /// Attaches a `SkillCatalog` used to validate `spec.skills` and inject Progressive Disclosure
+    /// summaries whenever agents are registered or hot-reloaded (#67).
+    pub fn with_skill_catalog(self, catalog: Arc<dyn SkillCatalog>) -> Self {
+        self.skills.store(Arc::new(Some(catalog)));
+        self
     }
 
     /// Convenience builder creating agents using a shared `ProviderRegistry`, `ToolRegistry`,
@@ -43,9 +52,22 @@ impl AgentRegistry {
         security: Option<SecurityGuard>,
         storage: Option<Arc<dyn Storage>>,
     ) -> Self {
+        let skills_slot: Arc<ArcSwap<Option<Arc<dyn SkillCatalog>>>> =
+            Arc::new(ArcSwap::from_pointee(None));
+        let skills_for_builder = Arc::clone(&skills_slot);
         let builder: AgentBuilderFn = Arc::new(move |spec: &AgentSpec| {
-            let mut agent =
-                AgentFactory::from_spec(spec.clone(), &providers, tools.clone(), hooks.clone())?;
+            let catalog_guard = skills_for_builder.load();
+            let mut agent = if let Some(catalog) = catalog_guard.as_ref().as_ref() {
+                AgentFactory::from_spec_with_skills(
+                    spec.clone(),
+                    &providers,
+                    tools.clone(),
+                    hooks.clone(),
+                    catalog.as_ref(),
+                )?
+            } else {
+                AgentFactory::from_spec(spec.clone(), &providers, tools.clone(), hooks.clone())?
+            };
             if let Some(sec) = &security {
                 agent = agent.with_security(sec.clone());
             }
@@ -54,7 +76,11 @@ impl AgentRegistry {
             }
             Ok(Arc::new(agent))
         });
-        Self::new(builder)
+        Self {
+            agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            skills: skills_slot,
+            builder,
+        }
     }
 
     /// Convenience builder using a single shared `Model` (ideal for tests or fixed on-prem deployments).
@@ -65,10 +91,37 @@ impl AgentRegistry {
         security: Option<SecurityGuard>,
         storage: Option<Arc<dyn Storage>>,
     ) -> Self {
+        let skills_slot: Arc<ArcSwap<Option<Arc<dyn SkillCatalog>>>> =
+            Arc::new(ArcSwap::from_pointee(None));
+        let skills_for_builder = Arc::clone(&skills_slot);
         let builder: AgentBuilderFn = Arc::new(move |spec: &AgentSpec| {
-            let filtered_tools = tools.filter_for_spec(spec)?;
+            let mut effective_spec = spec.clone();
+            if !effective_spec.skills.is_empty() {
+                let catalog_guard = skills_for_builder.load();
+                let catalog = catalog_guard.as_ref().as_ref().ok_or_else(|| {
+                    RagoError::InvalidSpec(format!(
+                        "AgentSpec '{}' declares skills {:?} but no SkillCatalog was configured on AgentRegistry",
+                        effective_spec.id, effective_spec.skills
+                    ))
+                })?;
+                for skill_name in &effective_spec.skills {
+                    if !catalog.has_skill(skill_name) {
+                        return Err(RagoError::InvalidSpec(format!(
+                            "unknown skill '{skill_name}' declared in AgentSpec '{}'",
+                            effective_spec.id
+                        )));
+                    }
+                }
+                if let Some(summary) = catalog.prompt_summary_for(&effective_spec.skills) {
+                    if !effective_spec.instructions.is_empty() {
+                        effective_spec.instructions.push_str("\n\n");
+                    }
+                    effective_spec.instructions.push_str(&summary);
+                }
+            }
+            let filtered_tools = tools.filter_for_spec(&effective_spec)?;
             let mut agent = Agent::new(
-                spec.clone(),
+                effective_spec,
                 Arc::clone(&model),
                 filtered_tools,
                 hooks.clone(),
@@ -81,7 +134,11 @@ impl AgentRegistry {
             }
             Ok(Arc::new(agent))
         });
-        Self::new(builder)
+        Self {
+            agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
+            skills: skills_slot,
+            builder,
+        }
     }
 
     /// Atomically upserts an `Agent` built from `spec` without blocking readers.

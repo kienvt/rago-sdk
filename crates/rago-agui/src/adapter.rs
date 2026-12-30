@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::events::{AgUiEvent, ReasoningEventMode};
-use crate::types::{AgUiMessage, AgUiRole, AgUiTool, RunAgentInput};
+use crate::types::{AgUiMessage, AgUiResume, AgUiRole, AgUiTool, RunAgentInput};
 
 /// Open, transport-agnostic resolver selecting (or constructing on-the-fly) the target
 /// `rago_core::Member` (`Agent`, `Team`, `Nested Team`, or custom `Member`) for an AG-UI run.
@@ -114,14 +115,52 @@ impl AgUiAdapter {
         }
 
         let member = self.resolver.resolve(&ctx, &input).await?;
-        let rago_input = agui_input_to_rago_input(&input);
         let initial_state = if input.state.is_null() {
             None
         } else {
             Some(input.state.clone())
         };
 
-        let raw_stream = member.run_stream(ctx, rago_input).await?;
+        // #94: Support native AG-UI 1.0 HITL interrupt resume via `input.resume`
+        // (or `input.forwardedProps.resume` fallback).
+        let resume_req = input.resume.clone().or_else(|| {
+            input
+                .forwarded_props
+                .get("resume")
+                .and_then(|v| serde_json::from_value::<AgUiResume>(v.clone()).ok())
+        });
+
+        let raw_stream = if let Some(resume) = resume_req {
+            let checkpoint_id = resume
+                .interrupt_id
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    resume
+                        .payload
+                        .get("checkpointId")
+                        .or_else(|| resume.payload.get("checkpoint_id"))
+                        .and_then(Value::as_str)
+                })
+                .ok_or_else(|| {
+                    RagoError::InvalidSpec(
+                        "AG-UI resume payload missing interruptId / checkpointId".to_string(),
+                    )
+                })?
+                .to_string();
+            let decision = extract_resume_decision(&resume.payload);
+            let feedback = resume
+                .payload
+                .get("feedback")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            member
+                .resume_approval_stream(ctx, &checkpoint_id, &decision, feedback)
+                .await?
+        } else {
+            let rago_input = agui_input_to_rago_input(&input);
+            member.run_stream(ctx, rago_input).await?
+        };
         Ok(translate_run_stream_with_mode(
             thread_id,
             run_id,
@@ -129,6 +168,31 @@ impl AgUiAdapter {
             raw_stream,
             self.reasoning_mode,
         ))
+    }
+}
+
+fn extract_resume_decision(payload: &Value) -> String {
+    if let Some(b) = payload.as_bool() {
+        return if b { "approve_once" } else { "deny" }.to_string();
+    }
+    if let Some(s) = payload.as_str() {
+        return normalize_decision_str(s);
+    }
+    if let Some(s) = payload.get("decision").and_then(Value::as_str) {
+        return normalize_decision_str(s);
+    }
+    if let Some(b) = payload.get("approved").and_then(Value::as_bool) {
+        return if b { "approve_once" } else { "deny" }.to_string();
+    }
+    "approve_once".to_string()
+}
+
+fn normalize_decision_str(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "approve" | "approved" | "approve_once" | "allow" | "yes" => "approve_once".to_string(),
+        "approve_session" | "allow_session" | "always" => "approve_session".to_string(),
+        "deny" | "denied" | "reject" | "rejected" | "no" => "deny".to_string(),
+        other => other.to_string(),
     }
 }
 
@@ -148,9 +212,12 @@ pub fn agui_input_to_rago(input: &RunAgentInput) -> (RunContext, RunInput) {
     (ctx, agui_input_to_rago_input(input))
 }
 
-fn convert_agui_message(msg: &AgUiMessage) -> Message {
+fn convert_agui_message(msg: &AgUiMessage) -> Option<Message> {
     match msg.role {
-        AgUiRole::Developer | AgUiRole::System => Message {
+        // #97: AG-UI 1.0 UI-only transcript roles (`reasoning`, `activity`) are accepted on the
+        // wire without 422 errors and skipped when constructing LLM conversation messages.
+        AgUiRole::Reasoning | AgUiRole::Activity => None,
+        AgUiRole::Developer | AgUiRole::System => Some(Message {
             role: Role::System,
             content: vec![ContentPart::Text {
                 text: msg
@@ -160,18 +227,18 @@ fn convert_agui_message(msg: &AgUiMessage) -> Message {
                     .unwrap_or_default(),
             }],
             timestamp: chrono::Utc::now(),
-        },
+        }),
         AgUiRole::User => {
             let parts = msg
                 .content
                 .as_ref()
                 .map(|c| c.to_content_parts())
                 .unwrap_or_default();
-            if parts.is_empty() {
+            Some(if parts.is_empty() {
                 Message::user("")
             } else {
                 Message::user_with_parts(parts)
-            }
+            })
         }
         AgUiRole::Assistant => {
             let mut parts = msg
@@ -190,16 +257,16 @@ fn convert_agui_message(msg: &AgUiMessage) -> Message {
                     }));
                 }
             }
-            Message::assistant_with_parts(parts)
+            Some(Message::assistant_with_parts(parts))
         }
-        AgUiRole::Tool => Message::tool_result(
+        AgUiRole::Tool => Some(Message::tool_result(
             msg.tool_call_id.clone().unwrap_or_default(),
             msg.content
                 .as_ref()
                 .map(|c| c.text_only())
                 .unwrap_or_default(),
             false,
-        ),
+        )),
     }
 }
 
@@ -234,19 +301,25 @@ pub fn agui_input_to_rago_input(input: &RunAgentInput) -> RunInput {
         context_prefix.push('\n');
     }
 
-    // Preserve exact message order! Only extract the LAST message into `RunInput.message`
-    // when the conversation actually ends with a `User` turn. When it ends with `Tool`
-    // (resuming after a frontend tool call) or `Assistant`, keep the full ordered transcript
-    // in `RunInput::from_messages(...)` without reordering any user message to the end.
-    let ends_with_user = matches!(input.messages.last(), Some(m) if m.role == AgUiRole::User);
+    // Preserve exact message order while filtering UI-only transcript roles (`reasoning`, `activity`, #97).
+    let llm_messages: Vec<&AgUiMessage> = input
+        .messages
+        .iter()
+        .filter(|m| !matches!(m.role, AgUiRole::Reasoning | AgUiRole::Activity))
+        .collect();
+
+    // Only extract the LAST message into `RunInput.message` when the conversation actually ends
+    // with a `User` turn. When it ends with `Tool` (resuming after a frontend tool call) or
+    // `Assistant`, keep the full ordered transcript in `RunInput::from_messages(...)`.
+    let ends_with_user = matches!(llm_messages.last(), Some(m) if m.role == AgUiRole::User);
 
     if ends_with_user {
-        let split_at = input.messages.len().saturating_sub(1);
-        let history: Vec<Message> = input.messages[..split_at]
+        let split_at = llm_messages.len().saturating_sub(1);
+        let history: Vec<Message> = llm_messages[..split_at]
             .iter()
-            .map(convert_agui_message)
+            .filter_map(|m| convert_agui_message(m))
             .collect();
-        let last_user = &input.messages[split_at];
+        let last_user = llm_messages[split_at];
         let mut text_segments = Vec::new();
         let mut attachments = Vec::new();
         if let Some(ref c) = last_user.content {
@@ -269,7 +342,10 @@ pub fn agui_input_to_rago_input(input: &RunAgentInput) -> RunInput {
         }
         run_input
     } else {
-        let mut all_msgs: Vec<Message> = input.messages.iter().map(convert_agui_message).collect();
+        let mut all_msgs: Vec<Message> = llm_messages
+            .iter()
+            .filter_map(|m| convert_agui_message(m))
+            .collect();
         if !context_prefix.is_empty()
             && let Some(first_user) = all_msgs.iter_mut().find(|m| m.role == Role::User)
         {
@@ -294,6 +370,14 @@ pub struct AgUiEventTranslator {
     in_thinking: bool,
     active_reasoning_id: Option<String>,
     active_message_id: Option<String>,
+    /// Distinct active text `messageId` per concurrent sub-agent so parallel Team/Broadcast
+    /// streams NEVER interleave into one shared messageId (#93).
+    child_message_ids: HashMap<String, String>,
+    /// Tracks whether any non-empty text delta has already been streamed during this run so
+    /// `RunCompleted` never duplicates previously streamed text (#91).
+    streamed_any_text: bool,
+    /// Last root `ApprovalRequired` payload captured so `RunPaused` can populate `interrupt` (#94).
+    last_approval: Option<Value>,
     reasoning_mode: ReasoningEventMode,
 }
 
@@ -307,6 +391,9 @@ impl AgUiEventTranslator {
             in_thinking: false,
             active_reasoning_id: None,
             active_message_id: None,
+            child_message_ids: HashMap::new(),
+            streamed_any_text: false,
+            last_approval: None,
             reasoning_mode: ReasoningEventMode::default(),
         }
     }
@@ -365,6 +452,28 @@ impl AgUiEventTranslator {
                 message_id: mid,
                 timestamp: Some(AgUiEvent::now_ms()),
             });
+        }
+    }
+
+    fn close_child_text_message(&mut self, child_id: &str, out: &mut Vec<AgUiEvent>) {
+        if let Some(mid) = self.child_message_ids.remove(child_id) {
+            out.push(AgUiEvent::TextMessageEnd {
+                message_id: mid,
+                timestamp: Some(AgUiEvent::now_ms()),
+            });
+        }
+    }
+
+    fn close_all_child_text_messages(&mut self, out: &mut Vec<AgUiEvent>) {
+        let mut keys: Vec<String> = self.child_message_ids.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            if let Some(mid) = self.child_message_ids.remove(&key) {
+                out.push(AgUiEvent::TextMessageEnd {
+                    message_id: mid,
+                    timestamp: Some(AgUiEvent::now_ms()),
+                });
+            }
         }
     }
 
@@ -441,6 +550,9 @@ impl AgUiEventTranslator {
             RunEvent::TextDelta { text } => {
                 self.ensure_started(&mut out);
                 self.close_thinking(&mut out);
+                if !text.is_empty() {
+                    self.streamed_any_text = true;
+                }
                 let mid = match &self.active_message_id {
                     Some(id) => id.clone(),
                     None => {
@@ -540,6 +652,15 @@ impl AgUiEventTranslator {
                 self.ensure_started(&mut out);
                 self.close_thinking(&mut out);
                 self.close_text_message(&mut out);
+                self.close_all_child_text_messages(&mut out);
+                self.last_approval = Some(json!({
+                    "checkpointId": checkpoint_id,
+                    "toolName": tool_name,
+                    "capability": capability,
+                    "summary": summary,
+                    "diffPreview": diff_preview,
+                    "options": ["approve_once", "approve_session", "deny"]
+                }));
                 out.push(AgUiEvent::hitl_approval_interrupt(
                     checkpoint_id,
                     tool_name,
@@ -561,7 +682,89 @@ impl AgUiEventTranslator {
                             timestamp: Some(AgUiEvent::now_ms()),
                         });
                     }
+                    // #93: Isolate concurrent child text deltas under a per-child `messageId`.
+                    RunEvent::TextDelta { text } => {
+                        self.close_thinking(&mut out);
+                        self.close_text_message(&mut out);
+                        if !text.is_empty() {
+                            self.streamed_any_text = true;
+                        }
+                        let mid = match self.child_message_ids.get(&child_agent_id) {
+                            Some(id) => id.clone(),
+                            None => {
+                                let new_id = format!("msg_{}_{}", child_agent_id, Uuid::new_v4());
+                                self.child_message_ids
+                                    .insert(child_agent_id.clone(), new_id.clone());
+                                out.push(AgUiEvent::TextMessageStart {
+                                    message_id: new_id.clone(),
+                                    role: "assistant".to_string(),
+                                    timestamp: Some(AgUiEvent::now_ms()),
+                                });
+                                new_id
+                            }
+                        };
+                        out.push(AgUiEvent::TextMessageContent {
+                            message_id: mid,
+                            delta: text,
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                    }
+                    RunEvent::ToolCallRequested {
+                        call_id,
+                        tool_name,
+                        args_redacted,
+                    } => {
+                        let parent_msg = self.child_message_ids.get(&child_agent_id).cloned();
+                        self.close_child_text_message(&child_agent_id, &mut out);
+                        let args_str = serde_json::to_string(&args_redacted)
+                            .unwrap_or_else(|_| "{}".to_string());
+                        out.push(AgUiEvent::ToolCallStart {
+                            tool_call_id: call_id.clone(),
+                            tool_call_name: tool_name,
+                            parent_message_id: parent_msg,
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                        out.push(AgUiEvent::ToolCallArgs {
+                            tool_call_id: call_id.clone(),
+                            delta: args_str,
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                        out.push(AgUiEvent::ToolCallEnd {
+                            tool_call_id: call_id,
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                    }
                     RunEvent::RunCompleted { .. } => {
+                        self.close_child_text_message(&child_agent_id, &mut out);
+                        out.push(AgUiEvent::StepFinished {
+                            step_name: child_agent_id,
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                    }
+                    // #92: Suppress child lifecycle termination / child ApprovalRequired events so
+                    // ONLY the root Team/Agent emits the resumable HITL interrupt & terminal RUN_FINISHED!
+                    RunEvent::ApprovalRequired { .. } => {}
+                    RunEvent::RunPaused { .. } => {
+                        self.close_child_text_message(&child_agent_id, &mut out);
+                        out.push(AgUiEvent::StepFinished {
+                            step_name: child_agent_id,
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
+                    }
+                    RunEvent::RunFailed {
+                        error_code,
+                        safe_message,
+                    } => {
+                        self.close_child_text_message(&child_agent_id, &mut out);
+                        out.push(AgUiEvent::Custom {
+                            name: "rago.subagent_error".to_string(),
+                            value: json!({
+                                "childAgentId": child_agent_id,
+                                "errorCode": error_code,
+                                "message": safe_message
+                            }),
+                            timestamp: Some(AgUiEvent::now_ms()),
+                        });
                         out.push(AgUiEvent::StepFinished {
                             step_name: child_agent_id,
                             timestamp: Some(AgUiEvent::now_ms()),
@@ -606,7 +809,12 @@ impl AgUiEventTranslator {
                 self.ensure_started(&mut out);
                 self.close_thinking(&mut out);
                 self.close_text_message(&mut out);
+                self.close_all_child_text_messages(&mut out);
                 self.finished = true;
+                let interrupt_payload = self
+                    .last_approval
+                    .take()
+                    .unwrap_or_else(|| json!({ "checkpointId": checkpoint_id }));
                 out.push(AgUiEvent::RunFinished {
                     thread_id: self.thread_id.clone(),
                     run_id: self.run_id.clone(),
@@ -614,14 +822,21 @@ impl AgUiEventTranslator {
                         "status": "paused_approval_required",
                         "checkpointId": checkpoint_id
                     })),
+                    outcome: Some("interrupt".to_string()),
+                    interrupt: Some(json!({
+                        "id": checkpoint_id,
+                        "reason": "approval_required",
+                        "payload": interrupt_payload
+                    })),
                     timestamp: Some(AgUiEvent::now_ms()),
                 });
             }
             RunEvent::RunCompleted { output } => {
                 self.ensure_started(&mut out);
                 self.close_thinking(&mut out);
-                // If the model produced text without streaming deltas, emit it cleanly.
-                if self.active_message_id.is_none() && !output.text.is_empty() {
+                self.close_all_child_text_messages(&mut out);
+                // #91: Only emit fallback text if NO text deltas were streamed during this run!
+                if !self.streamed_any_text && !output.text.is_empty() {
                     let mid = format!("msg_{}", Uuid::new_v4());
                     out.push(AgUiEvent::TextMessageStart {
                         message_id: mid.clone(),
@@ -676,6 +891,8 @@ impl AgUiEventTranslator {
                     thread_id: self.thread_id.clone(),
                     run_id: self.run_id.clone(),
                     result: Some(result_obj),
+                    outcome: Some("success".to_string()),
+                    interrupt: None,
                     timestamp: Some(AgUiEvent::now_ms()),
                 });
             }
@@ -686,6 +903,7 @@ impl AgUiEventTranslator {
                 self.ensure_started(&mut out);
                 self.close_thinking(&mut out);
                 self.close_text_message(&mut out);
+                self.close_all_child_text_messages(&mut out);
                 self.finished = true;
                 out.push(AgUiEvent::RunError {
                     message: safe_message,
@@ -704,11 +922,14 @@ impl AgUiEventTranslator {
             self.ensure_started(&mut out);
             self.close_thinking(&mut out);
             self.close_text_message(&mut out);
+            self.close_all_child_text_messages(&mut out);
             self.finished = true;
             out.push(AgUiEvent::RunFinished {
                 thread_id: self.thread_id.clone(),
                 run_id: self.run_id.clone(),
                 result: None,
+                outcome: Some("success".to_string()),
+                interrupt: None,
                 timestamp: Some(AgUiEvent::now_ms()),
             });
         }

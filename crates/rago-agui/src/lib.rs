@@ -16,6 +16,7 @@ pub use adapter::{
 };
 pub use events::{AgUiEvent, ReasoningEventMode, encode_sse_data, parse_sse_data};
 pub use types::{
-    AgUiContext, AgUiInputContent, AgUiMessage, AgUiMessageContent, AgUiRole, AgUiTool,
-    AgUiToolCall, AgUiToolFunction, JsonPatchOp, RunAgentInput, compute_json_patch,
+    AgUiContext, AgUiInputContent, AgUiMediaSource, AgUiMessage, AgUiMessageContent, AgUiResume,
+    AgUiRole, AgUiTool, AgUiToolCall, AgUiToolFunction, JsonPatchOp, RunAgentInput,
+    compute_json_patch,
 };

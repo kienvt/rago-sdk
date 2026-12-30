@@ -57,6 +57,7 @@ async fn dynamic_agui_endpoint_routes_without_fixed_url_agent_id_and_supports_cu
         tools: vec![],
         context: vec![],
         forwarded_props: json!({ "agentId": "coder-bot" }),
+        resume: None,
     };
     let resp = app
         .clone()

@@ -1047,11 +1047,13 @@ async fn execute_swarm_loop(
             .metadata
             .insert(SWARM_RUN_ID_KEY.to_string(), json!(swarm_run_id));
 
-        let outcome = if let Some((child_cp_id, decision, feedback)) = pending_resume.take() {
+        let (outcome, final_streamed_text) = if let Some((child_cp_id, decision, feedback)) =
+            pending_resume.take()
+        {
             let stream = member
                 .resume_approval_stream(child_ctx, &child_cp_id, &decision, feedback)
                 .await?;
-            collect_forwarded_stream(&parent_ctx.run_id, member.id(), stream, tx).await?
+            collect_forwarded_stream_tracked(&parent_ctx.run_id, member.id(), stream, tx).await?
         } else {
             let child_input = match swarm.context_mode {
                 SwarmContextMode::FullHistory => {
@@ -1059,8 +1061,8 @@ async fn execute_swarm_loop(
                 }
                 SwarmContextMode::SummaryOnly => RunInput::new(current_msg.clone()),
             };
-            run_member_with_forwarding(&parent_ctx.run_id, member, child_ctx, child_input, tx)
-                .await?
+            let stream = member.run_stream(child_ctx, child_input).await?;
+            collect_forwarded_stream_tracked(&parent_ctx.run_id, member.id(), stream, tx).await?
         };
 
         let out = match outcome {
@@ -1174,11 +1176,14 @@ async fn execute_swarm_loop(
                 json!(swarm_budget.snapshot().cost_usd_used),
             );
 
-            let _ = tx
-                .send(Ok(RunEvent::TextDelta {
-                    text: out.text.clone(),
-                }))
-                .await;
+            // #91a: Only emit fallback root TextDelta if the final member did NOT already stream TextDelta.
+            if !final_streamed_text && !out.text.is_empty() {
+                let _ = tx
+                    .send(Ok(RunEvent::TextDelta {
+                        text: out.text.clone(),
+                    }))
+                    .await;
+            }
             let _ = tx
                 .send(Ok(RunEvent::RunCompleted {
                     output: RunOutput {
@@ -1226,14 +1231,30 @@ pub(crate) enum ChildMemberOutcome {
 pub(crate) async fn collect_forwarded_stream(
     parent_run_id: &str,
     child_id: &str,
-    mut stream: BoxStream<'static, Result<RunEvent, RagoError>>,
+    stream: BoxStream<'static, Result<RunEvent, RagoError>>,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<ChildMemberOutcome, RagoError> {
+    let (outcome, _) =
+        collect_forwarded_stream_tracked(parent_run_id, child_id, stream, tx).await?;
+    Ok(outcome)
+}
+
+/// Forwards child `RunEvent`s wrapped in `SubAgentEvent` and returns `(outcome, streamed_any_text)` (#91a).
+pub(crate) async fn collect_forwarded_stream_tracked(
+    parent_run_id: &str,
+    child_id: &str,
+    mut stream: BoxStream<'static, Result<RunEvent, RagoError>>,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(ChildMemberOutcome, bool), RagoError> {
     let mut final_out = None;
     let mut paused_info: Option<PausedChildInfo> = None;
+    let mut streamed_text = false;
     while let Some(evt_res) = stream.next().await {
         let evt = evt_res?;
         match &evt {
+            RunEvent::TextDelta { text } if !text.is_empty() => {
+                streamed_text = true;
+            }
             RunEvent::RunCompleted { output } => {
                 final_out = Some(output.clone());
             }
@@ -1263,10 +1284,10 @@ pub(crate) async fn collect_forwarded_stream(
             .await;
     }
     if let Some(out) = final_out {
-        return Ok(ChildMemberOutcome::Completed(out));
+        return Ok((ChildMemberOutcome::Completed(out), streamed_text));
     }
     if let Some(paused) = paused_info {
-        return Ok(ChildMemberOutcome::Paused(paused));
+        return Ok((ChildMemberOutcome::Paused(paused), streamed_text));
     }
     Err(RagoError::Internal(format!(
         "child member '{child_id}' completed without RunOutput"

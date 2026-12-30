@@ -37,6 +37,12 @@ pub enum AgUiEvent {
         run_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
+        /// AG-UI 1.0 run outcome (`"success"` or `"interrupt"` on HITL pause, #94).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<String>,
+        /// AG-UI 1.0 interrupt descriptor populated when `outcome == Some("interrupt")` (#94).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interrupt: Option<Value>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timestamp: Option<i64>,
     },

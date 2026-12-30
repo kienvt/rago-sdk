@@ -1,6 +1,16 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+/// AG-UI 1.0 HITL interrupt resume payload (`RunAgentInput.resume`, #94).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgUiResume {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interrupt_id: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+}
+
 /// Standard AG-UI 1.0 request payload sent by CopilotKit (`@ag-ui/client`) or any AG-UI frontend.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -19,6 +29,9 @@ pub struct RunAgentInput {
     pub context: Vec<AgUiContext>,
     #[serde(default)]
     pub forwarded_props: Value,
+    /// Optional AG-UI 1.0 interrupt resume payload for HITL approval continuation (#94).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<AgUiResume>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +42,10 @@ pub enum AgUiRole {
     Assistant,
     User,
     Tool,
+    /// AG-UI 1.0 reasoning transcript role (#97 — preserved on wire, skipped when calling LLMs).
+    Reasoning,
+    /// AG-UI 1.0 activity transcript role (#97 — preserved on wire, skipped when calling LLMs).
+    Activity,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -51,12 +68,59 @@ fn default_function_type() -> String {
     "function".to_string()
 }
 
-/// Multimodal input content block per AG-UI 1.0 spec (CopilotKit text + binary image/file).
+/// AG-UI 1.0 structured media source (`data` base64 or `url`, #98).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum AgUiMediaSource {
+    Data {
+        value: String,
+        #[serde(rename = "mimeType")]
+        mime_type: String,
+    },
+    Url {
+        value: String,
+        #[serde(rename = "mimeType", default, skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
+}
+
+impl AgUiMediaSource {
+    fn as_parts(&self, default_mime: &str) -> (Option<String>, Option<String>, String) {
+        match self {
+            Self::Data { value, mime_type } => (None, Some(value.clone()), mime_type.clone()),
+            Self::Url { value, mime_type } => (
+                Some(value.clone()),
+                None,
+                mime_type
+                    .clone()
+                    .unwrap_or_else(|| default_mime.to_string()),
+            ),
+        }
+    }
+}
+
+/// Multimodal input content block per AG-UI 1.0 spec (text, structured media `image`/`audio`/`video`/`document`, and legacy `binary`, #98).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AgUiInputContent {
     Text {
         text: String,
+    },
+    Image {
+        source: AgUiMediaSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
+    Audio {
+        source: AgUiMediaSource,
+    },
+    Video {
+        source: AgUiMediaSource,
+    },
+    Document {
+        source: AgUiMediaSource,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filename: Option<String>,
     },
     Binary {
         #[serde(rename = "mimeType")]
@@ -81,7 +145,7 @@ pub enum AgUiMessageContent {
 }
 
 impl AgUiMessageContent {
-    /// Extracts concatenated plain text content (ignoring binary attachments).
+    /// Extracts concatenated plain text content (ignoring binary/media attachments).
     pub fn text_only(&self) -> String {
         match self {
             Self::Text(s) => s.clone(),
@@ -89,14 +153,18 @@ impl AgUiMessageContent {
                 .iter()
                 .filter_map(|p| match p {
                     AgUiInputContent::Text { text } => Some(text.as_str()),
-                    AgUiInputContent::Binary { .. } => None,
+                    AgUiInputContent::Image { .. }
+                    | AgUiInputContent::Audio { .. }
+                    | AgUiInputContent::Video { .. }
+                    | AgUiInputContent::Document { .. }
+                    | AgUiInputContent::Binary { .. } => None,
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
         }
     }
 
-    /// Converts AG-UI text & binary parts into `rago_core::ContentPart` items.
+    /// Converts AG-UI text & multimodal parts into `rago_core::ContentPart` items.
     pub fn to_content_parts(&self) -> Vec<rago_core::ContentPart> {
         match self {
             Self::Text(s) => {
@@ -111,6 +179,43 @@ impl AgUiMessageContent {
                 .map(|p| match p {
                     AgUiInputContent::Text { text } => {
                         rago_core::ContentPart::Text { text: text.clone() }
+                    }
+                    AgUiInputContent::Image { source, .. } => {
+                        let (url, base64, mime_type) = source.as_parts("image/png");
+                        rago_core::ContentPart::Image {
+                            url,
+                            base64,
+                            mime_type,
+                        }
+                    }
+                    AgUiInputContent::Audio { source } => {
+                        let (url, base64, mime_type) = source.as_parts("audio/mpeg");
+                        rago_core::ContentPart::File {
+                            filename: "audio.bin".to_string(),
+                            mime_type,
+                            base64,
+                            url,
+                        }
+                    }
+                    AgUiInputContent::Video { source } => {
+                        let (url, base64, mime_type) = source.as_parts("video/mp4");
+                        rago_core::ContentPart::File {
+                            filename: "video.mp4".to_string(),
+                            mime_type,
+                            base64,
+                            url,
+                        }
+                    }
+                    AgUiInputContent::Document { source, filename } => {
+                        let (url, base64, mime_type) = source.as_parts("application/pdf");
+                        rago_core::ContentPart::File {
+                            filename: filename
+                                .clone()
+                                .unwrap_or_else(|| "document.pdf".to_string()),
+                            mime_type,
+                            base64,
+                            url,
+                        }
                     }
                     AgUiInputContent::Binary {
                         mime_type,

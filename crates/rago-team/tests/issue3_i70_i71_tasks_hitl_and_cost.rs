@@ -289,3 +289,34 @@ async fn i71_all_team_modes_propagate_rago_cost_usd_in_output_metadata() {
         "i71 Route cost (leader + target) expected 0.4, got {r_cost}"
     );
 }
+
+#[tokio::test]
+async fn i91a_team_route_does_not_duplicate_text_deltas_when_target_streams() {
+    use futures::StreamExt;
+    use rago_core::RunEvent;
+
+    let (target, _) = make_priced_agent("specialist", "Unique routed answer");
+    let route_team = Team::new("t-route-91", "Route91", TeamMode::Route, vec![target]).unwrap();
+    let mut stream = route_team
+        .run_stream(RunContext::new(), RunInput::new("help"))
+        .await
+        .unwrap();
+
+    let mut streamed_fragments = Vec::new();
+    while let Some(evt) = stream.next().await {
+        match evt.unwrap() {
+            RunEvent::TextDelta { text } => streamed_fragments.push(text),
+            RunEvent::SubAgentEvent { event, .. } => {
+                if let RunEvent::TextDelta { text } = *event {
+                    streamed_fragments.push(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    let combined: String = streamed_fragments.concat();
+    assert_eq!(
+        combined, "Unique routed answer",
+        "i91a: TeamMode::Route must NOT emit duplicate text deltas; got: {combined:?}"
+    );
+}

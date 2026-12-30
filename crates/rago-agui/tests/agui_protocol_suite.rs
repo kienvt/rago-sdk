@@ -165,6 +165,7 @@ model:
             value: "Luật AI 134/2025/QH15".to_string(),
         }],
         forwarded_props: json!({}),
+        resume: None,
     };
 
     let mut stream = adapter.run_stream(RunContext::new(), input).await.unwrap();

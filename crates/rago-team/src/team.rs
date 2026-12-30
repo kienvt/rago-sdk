@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::autonomy::{
     ChildMemberOutcome, DelegateToMemberTool, DelegationPolicy, PausedChildInfo,
-    collect_forwarded_stream, extract_output_cost,
+    collect_forwarded_stream_tracked, extract_output_cost,
 };
 use crate::context::{
     ContextMode, DEFAULT_MAX_NESTING_DEPTH, build_child_input, derive_child_context_with_options,
@@ -662,8 +662,9 @@ async fn execute_resumed_team(
     let stream = paused_member
         .resume_approval_stream(child_ctx, &saved.child_checkpoint_id, decision, feedback)
         .await?;
-    let outcome =
-        collect_forwarded_stream(&parent_ctx.run_id, paused_member.id(), stream, tx).await?;
+    let (outcome, resumed_streamed_text) =
+        collect_forwarded_stream_tracked(&parent_ctx.run_id, paused_member.id(), stream, tx)
+            .await?;
 
     let resumed_out = match outcome {
         ChildMemberOutcome::Completed(out) => out,
@@ -697,11 +698,14 @@ async fn execute_resumed_team(
             "rago.cost_usd".to_string(),
             json!(saved.cost_usd_used + team_budget.snapshot().cost_usd_used),
         );
-        let _ = tx
-            .send(Ok(RunEvent::TextDelta {
-                text: out.text.clone(),
-            }))
-            .await;
+        // #91a: Only emit fallback root TextDelta if the routed member did not already stream text.
+        if !resumed_streamed_text && !out.text.is_empty() {
+            let _ = tx
+                .send(Ok(RunEvent::TextDelta {
+                    text: out.text.clone(),
+                }))
+                .await;
+        }
         return emit_team_exec_result(TeamExecResult::Completed(out), tx).await;
     }
 
@@ -975,6 +979,20 @@ async fn run_member_with_retry(
     policy: FailurePolicy,
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<ChildMemberOutcome, RagoError> {
+    let (outcome, _) =
+        run_member_with_retry_tracked(parent_run_id, member, child_ctx, child_input, policy, tx)
+            .await?;
+    Ok(outcome)
+}
+
+async fn run_member_with_retry_tracked(
+    parent_run_id: &str,
+    member: &Arc<dyn Member>,
+    child_ctx: RunContext,
+    child_input: RunInput,
+    policy: FailurePolicy,
+    tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
+) -> Result<(ChildMemberOutcome, bool), RagoError> {
     let (max_retries, backoff_ms) = match policy {
         FailurePolicy::Retry {
             max_retries,
@@ -990,7 +1008,9 @@ async fn run_member_with_retry(
             .run_stream(child_ctx.clone(), child_input.clone())
             .await;
         let outcome_res = match stream_res {
-            Ok(stream) => collect_forwarded_stream(parent_run_id, member.id(), stream, tx).await,
+            Ok(stream) => {
+                collect_forwarded_stream_tracked(parent_run_id, member.id(), stream, tx).await
+            }
             Err(e) => Err(e),
         };
         match outcome_res {
@@ -1316,7 +1336,7 @@ async fn run_route(
         1,
     )?;
     let child_input = build_child_input(team.context_mode, input, input.message.clone());
-    match run_member_with_retry(
+    match run_member_with_retry_tracked(
         &parent_ctx.run_id,
         &target,
         child_ctx,
@@ -1326,7 +1346,7 @@ async fn run_route(
     )
     .await?
     {
-        ChildMemberOutcome::Completed(mut out) => {
+        (ChildMemberOutcome::Completed(mut out), target_streamed_text) => {
             charge_child_output(team_budget, &out)?;
             let eff_taint = parent_ctx.taint.max(extract_output_taint(&out));
             out.metadata
@@ -1335,14 +1355,18 @@ async fn run_route(
                 "rago.cost_usd".to_string(),
                 json!(team_budget.snapshot().cost_usd_used),
             );
-            let _ = tx
-                .send(Ok(RunEvent::TextDelta {
-                    text: out.text.clone(),
-                }))
-                .await;
+            // #91a: Only emit fallback root TextDelta when the routed member did NOT stream text,
+            // preventing duplicated text on AG-UI / SSE consumers!
+            if !target_streamed_text && !out.text.is_empty() {
+                let _ = tx
+                    .send(Ok(RunEvent::TextDelta {
+                        text: out.text.clone(),
+                    }))
+                    .await;
+            }
             Ok(TeamExecResult::Completed(out))
         }
-        ChildMemberOutcome::Paused(paused) => {
+        (ChildMemberOutcome::Paused(paused), _) => {
             let state = TeamCheckpointState {
                 mode: "route".to_string(),
                 original_input: input.clone(),
