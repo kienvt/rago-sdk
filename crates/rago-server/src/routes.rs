@@ -639,7 +639,16 @@ pub(crate) async fn upsert_agent(
     headers: HeaderMap,
     Json(raw_spec): Json<serde_json::Value>,
 ) -> Result<Json<AgentSummary>, ApiError> {
-    let _principal = authenticate_or_401(&state.auth, &headers)?;
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    // S28: Restrict shared Agent registry mutations (`POST /v1/agents`) through `ServerAuthorizer`
+    // (admin-only by default when auth is enabled).
+    if state.auth.require_auth && !state.authorizer.can_manage_agents(&principal) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "AGENT_MANAGE_FORBIDDEN",
+            "insufficient privileges to register or modify agents",
+        ));
+    }
     let spec: AgentSpec = serde_json::from_value(raw_spec)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_SPEC", e.to_string()))?;
     let stored = state.registry.upsert_spec(spec)?;

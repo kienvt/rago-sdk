@@ -229,6 +229,23 @@ async fn spawn_rmcp_service(
         } => {
             let mut cmd = Command::new(command);
             cmd.args(args);
+            // S31: Clear parent environment before spawning external MCP server processes so host
+            // API keys and DB credentials NEVER leak; inject only a safe baseline allowlist plus
+            // explicitly configured `env` entries.
+            cmd.env_clear();
+            for safe_key in [
+                "PATH",
+                "HOME",
+                "TMPDIR",
+                "LANG",
+                "LC_ALL",
+                "USER",
+                "SYSTEMROOT",
+            ] {
+                if let Ok(val) = std::env::var(safe_key) {
+                    cmd.env(safe_key, val);
+                }
+            }
             for (k, v) in env {
                 cmd.env(k, v);
             }

@@ -1,15 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+#[cfg(any(feature = "sqlite", feature = "pgvector"))]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rago_core::{EmbeddingModel, KnowledgeQuery, MetadataFilter, RagoError, RunContext};
-use rago_knowledge::{
-    Document, GraphNode, GraphNodeKind, GraphSubgraph, InMemoryGraphStore, InMemoryVectorStore,
-    KnowledgeBase, KnowledgeGraphStore, SqliteGraphStore, SqliteHybridStore,
-};
+#[cfg(any(feature = "sqlite", feature = "pgvector"))]
+use rago_core::MetadataFilter;
+use rago_core::{EmbeddingModel, KnowledgeQuery, RagoError, RunContext};
+use rago_knowledge::{Document, InMemoryVectorStore, KnowledgeBase};
+#[cfg(any(feature = "sqlite", feature = "pgvector"))]
+use rago_knowledge::{GraphNode, GraphNodeKind, GraphSubgraph, KnowledgeGraphStore};
+#[cfg(feature = "sqlite")]
+use rago_knowledge::{InMemoryGraphStore, SqliteGraphStore, SqliteHybridStore};
 use serde_json::json;
+#[cfg(feature = "sqlite")]
 use tempfile::tempdir;
 
 struct DeterministicEmbedder;
@@ -78,6 +83,7 @@ async fn s23_knowledge_base_enforces_default_tenant_isolation_out_of_the_box() {
     assert_eq!(hits_a[0].doc_id, "doc-a");
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn s26_tightening_all_source_acls_hides_shared_entity_in_sqlite_and_in_memory_graph() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
@@ -192,6 +198,7 @@ async fn s26_tightening_all_source_acls_hides_shared_entity_in_sqlite_and_in_mem
     }
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn i62_opens_legacy_v010_sqlite_knowledge_database_without_tenant_id_column() {
     let dir = tempdir().unwrap();
@@ -235,6 +242,7 @@ async fn i62_opens_legacy_v010_sqlite_knowledge_database_without_tenant_id_colum
     let _ = migrated.pool();
 }
 
+#[cfg(feature = "sqlite")]
 #[tokio::test]
 async fn i64a_and_i64b_sqlite_graph_unicode_vietnamese_lowercase_and_exact_match_not_truncated() {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()

@@ -410,6 +410,72 @@ impl Storage for SqliteStore {
         Ok(msgs)
     }
 
+    async fn list_messages_scoped(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>, RagoError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(sub) = subject_id {
+            sqlx::query(
+                "SELECT role, content_json, created_at FROM (
+                     SELECT id, role, content_json, created_at
+                     FROM messages
+                     WHERE session_id = ? AND tenant_id = ? AND subject_id = ?
+                     ORDER BY id DESC
+                     LIMIT ?
+                 ) ORDER BY id ASC",
+            )
+            .bind(session_id)
+            .bind(tenant_id)
+            .bind(sub)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed listing scoped messages: {e}")))?
+        } else {
+            sqlx::query(
+                "SELECT role, content_json, created_at FROM (
+                     SELECT id, role, content_json, created_at
+                     FROM messages
+                     WHERE session_id = ? AND tenant_id = ? AND subject_id IS NULL
+                     ORDER BY id DESC
+                     LIMIT ?
+                 ) ORDER BY id ASC",
+            )
+            .bind(session_id)
+            .bind(tenant_id)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed listing scoped messages: {e}")))?
+        };
+
+        let mut msgs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let role_str: String = row
+                .try_get("role")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let content_str: String = row
+                .try_get("content_json")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let created_str: String = row
+                .try_get("created_at")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let timestamp = DateTime::parse_from_rfc3339(&created_str)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            msgs.push(Message {
+                role: str_to_role(&role_str),
+                content: serde_json::from_str(&content_str)?,
+                timestamp,
+            });
+        }
+        Ok(msgs)
+    }
+
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
         self.save_checkpoint_with_subject(cp, cp.subject_id.as_deref())
             .await

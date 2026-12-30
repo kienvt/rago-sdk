@@ -79,15 +79,24 @@ struct InMemoryGraphData {
 }
 
 impl InMemoryGraphData {
-    fn node_authorized(&self, node: &GraphNode, filter: &MetadataFilter) -> bool {
+    /// S27: Authorizes `node` against `filter` AND projects `doc_id` + `metadata` from the
+    /// caller-authorized source document so shared entities NEVER leak metadata of another
+    /// tenant or department's source document!
+    fn authorize_node(&self, node: &GraphNode, filter: &MetadataFilter) -> Option<GraphNode> {
         if let Some(sources) = self.node_sources.get(&node.node_id)
             && !sources.is_empty()
         {
-            return sources
-                .values()
-                .any(|meta| matches_metadata_filter(meta, filter));
+            for (src_doc_id, src_meta) in sources {
+                if matches_metadata_filter(src_meta, filter) {
+                    let mut projected = node.clone();
+                    projected.doc_id = Some(src_doc_id.clone());
+                    projected.metadata = src_meta.clone();
+                    return Some(projected);
+                }
+            }
+            return None;
         }
-        matches_metadata_filter(&node.metadata, filter)
+        matches_metadata_filter(&node.metadata, filter).then(|| node.clone())
     }
 }
 
@@ -212,11 +221,12 @@ impl KnowledgeGraphStore for InMemoryGraphStore {
 
         for seed in seed_ids {
             if let Some(node) = guard.nodes.get(seed)
-                && guard.node_authorized(node, filter)
-                && visited.insert(node.node_id.clone())
+                && let Some(projected) = guard.authorize_node(node, filter)
+                && visited.insert(projected.node_id.clone())
             {
-                out_nodes.push(node.clone());
-                queue.push_back((node.node_id.clone(), 0));
+                let nid = projected.node_id.clone();
+                out_nodes.push(projected);
+                queue.push_back((nid, 0));
             }
         }
 
@@ -243,20 +253,22 @@ impl KnowledgeGraphStore for InMemoryGraphStore {
                 let Some(next_node) = guard.nodes.get(next_id) else {
                     continue;
                 };
-                // STRICT PER-HOP ACL CHECK: never cross or return unauthorized nodes!
-                if !guard.node_authorized(next_node, filter) {
+                // STRICT PER-HOP ACL CHECK: never cross or return unauthorized nodes,
+                // and project only authorized source metadata (S27)!
+                let Some(projected_next) = guard.authorize_node(next_node, filter) else {
                     continue;
-                }
+                };
 
                 if seen_edges.insert(edge.edge_id.clone()) {
                     out_edges.push(edge.clone());
                 }
-                if visited.insert(next_node.node_id.clone()) {
-                    out_nodes.push(next_node.clone());
+                if visited.insert(projected_next.node_id.clone()) {
+                    let nid = projected_next.node_id.clone();
+                    out_nodes.push(projected_next);
                     if out_nodes.len() >= cap {
                         break;
                     }
-                    queue.push_back((next_node.node_id.clone(), depth + 1));
+                    queue.push_back((nid, depth + 1));
                 }
             }
         }
@@ -294,12 +306,12 @@ impl KnowledgeGraphStore for InMemoryGraphStore {
             {
                 continue;
             }
-            if !guard.node_authorized(node, filter) {
+            let Some(projected) = guard.authorize_node(node, filter) else {
                 continue;
-            }
-            let score = score_node_match(node, &q_lower, &q_tokens);
+            };
+            let score = score_node_match(&projected, &q_lower, &q_tokens);
             if score > 0.0 {
-                scored.push((score, node.clone()));
+                scored.push((score, projected));
             }
         }
 
@@ -319,8 +331,7 @@ impl KnowledgeGraphStore for InMemoryGraphStore {
         Ok(guard
             .nodes
             .get(node_id)
-            .filter(|n| guard.node_authorized(n, filter))
-            .cloned())
+            .and_then(|n| guard.authorize_node(n, filter)))
     }
 
     async fn shortest_path(
@@ -958,8 +969,10 @@ mod sqlite_graph {
             let mut nodes = Vec::with_capacity(node_rows.len());
             let mut node_id_set = BTreeSet::new();
             for row in node_rows {
-                let node = parse_sqlite_node(&row)?;
-                if node_id_set.insert(node.node_id.clone()) {
+                let mut node = parse_sqlite_node(&row)?;
+                if project_sqlite_authorized_source(&self.pool, &mut node, filter).await?
+                    && node_id_set.insert(node.node_id.clone())
+                {
                     nodes.push(node);
                 }
             }
@@ -1127,10 +1140,13 @@ mod sqlite_graph {
 
             let mut scored = Vec::new();
             for row in rows {
-                let node = parse_sqlite_node(&row)?;
+                let mut node = parse_sqlite_node(&row)?;
                 if let Some(allowed) = kinds
                     && !allowed.contains(&node.kind)
                 {
+                    continue;
+                }
+                if !project_sqlite_authorized_source(&self.pool, &mut node, filter).await? {
                     continue;
                 }
                 let score = score_node_match(&node, &q_lower, &q_tokens);
@@ -1179,7 +1195,12 @@ mod sqlite_graph {
             else {
                 return Ok(None);
             };
-            Ok(Some(parse_sqlite_node(&row)?))
+            let mut node = parse_sqlite_node(&row)?;
+            if project_sqlite_authorized_source(&self.pool, &mut node, filter).await? {
+                Ok(Some(node))
+            } else {
+                Ok(None)
+            }
         }
 
         async fn shortest_path(
@@ -1304,6 +1325,39 @@ mod sqlite_graph {
                 .rows_affected();
             Ok(n + e)
         }
+    }
+
+    /// S27: Projects `doc_id` and `metadata` of a shared SQLite node from the caller's
+    /// authorized `kg_node_sources` row so metadata from unauthorized source documents never leaks.
+    async fn project_sqlite_authorized_source(
+        pool: &SqlitePool,
+        node: &mut GraphNode,
+        filter: &MetadataFilter,
+    ) -> Result<bool, RagoError> {
+        let rows = sqlx::query(
+            "SELECT doc_id, metadata_json FROM kg_node_sources WHERE node_id = ?1 ORDER BY doc_id ASC",
+        )
+        .bind(&node.node_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("sqlite node source projection failed: {e}")))?;
+
+        if rows.is_empty() {
+            return Ok(matches_metadata_filter(&node.metadata, filter));
+        }
+        for row in rows {
+            let doc_id: String = row
+                .try_get("doc_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let meta_str: String = row.try_get("metadata_json").unwrap_or_default();
+            let meta: BTreeMap<String, Value> = serde_json::from_str(&meta_str).unwrap_or_default();
+            if matches_metadata_filter(&meta, filter) {
+                node.doc_id = Some(doc_id);
+                node.metadata = meta;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn val_opt_str(v: &Value) -> Option<String> {
@@ -1645,9 +1699,11 @@ mod pg_graph {
             let mut nodes = Vec::new();
             let mut ids = Vec::new();
             for row in rows {
-                let node = parse_pg_node(&row)?;
-                ids.push(node.node_id.clone());
-                nodes.push(node);
+                let mut node = parse_pg_node(&row)?;
+                if project_pg_authorized_source(&self.pool, &mut node, filter).await? {
+                    ids.push(node.node_id.clone());
+                    nodes.push(node);
+                }
             }
             if ids.is_empty() {
                 return Ok(GraphSubgraph::default());
@@ -1713,10 +1769,13 @@ mod pg_graph {
                 .collect();
             let mut scored = Vec::new();
             for row in rows {
-                let node = parse_pg_node(&row)?;
+                let mut node = parse_pg_node(&row)?;
                 if let Some(allowed) = kinds
                     && !allowed.contains(&node.kind)
                 {
+                    continue;
+                }
+                if !project_pg_authorized_source(&self.pool, &mut node, filter).await? {
                     continue;
                 }
                 let score = score_node_match(&node, &q_lower, &q_tokens);
@@ -1755,7 +1814,12 @@ mod pg_graph {
             else {
                 return Ok(None);
             };
-            Ok(Some(parse_pg_node(&row)?))
+            let mut node = parse_pg_node(&row)?;
+            if project_pg_authorized_source(&self.pool, &mut node, filter).await? {
+                Ok(Some(node))
+            } else {
+                Ok(None)
+            }
         }
 
         async fn shortest_path(
@@ -1844,6 +1908,40 @@ mod pg_graph {
             .rows_affected();
             Ok(n + e)
         }
+    }
+
+    async fn project_pg_authorized_source(
+        pool: &PgPool,
+        node: &mut GraphNode,
+        filter: &MetadataFilter,
+    ) -> Result<bool, RagoError> {
+        let rows = sqlx::query(
+            "SELECT doc_id, metadata FROM kg_node_sources WHERE node_id = $1 ORDER BY doc_id ASC",
+        )
+        .bind(&node.node_id)
+        .fetch_all(pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("postgres node source projection failed: {e}")))?;
+
+        if rows.is_empty() {
+            return Ok(matches_metadata_filter(&node.metadata, filter));
+        }
+        for row in rows {
+            let doc_id: String = row
+                .try_get("doc_id")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let meta_val: Value = row
+                .try_get("metadata")
+                .unwrap_or(Value::Object(Default::default()));
+            let meta: BTreeMap<String, Value> =
+                serde_json::from_value(meta_val).unwrap_or_default();
+            if matches_metadata_filter(&meta, filter) {
+                node.doc_id = Some(doc_id);
+                node.metadata = meta;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn qualify_pg_metadata(clause: &str, alias: &str) -> String {

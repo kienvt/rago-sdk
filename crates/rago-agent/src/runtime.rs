@@ -800,15 +800,44 @@ async fn execute_fresh_loop(
         )
     });
 
-    // External/internal KnowledgeRetriever hook (#6): retrieve grounded passages BEFORE
-    // model generation, elevate HWM classification, record citations, and wrap snippets in
-    // `<!-- RAGO_PUBLIC_START -->` so NgramLeakGuard never blocks quoting retrieved sources.
-    if let Some(retriever) = &agent.retriever {
-        let query_text = if !input.message.trim().is_empty() {
-            input.message.clone()
+    // S29: Run Ingress Guardian (prompt injection check + PII/secret masking) BEFORE calling
+    // any external/internal `KnowledgeRetriever` so raw PII is NEVER sent to retrieval services!
+    let user_text = if let Some(g) = &guardian {
+        let res = g.guard_ingress(&input.message).await?;
+        res.sanitized_text
+    } else {
+        input.message
+    };
+
+    let mut messages = if input.history.is_empty() && agent.session_history_limit > 0 {
+        if let Some(store) = &agent.storage {
+            // S30: Scope session history strictly by `(session_id, tenant_id, subject_id)` so
+            // two tenants/subjects reusing the same `session_id` never cross-read histories!
+            let subject_id = ctx.principal.as_ref().map(|p| p.subject_id.as_str());
+            store
+                .list_messages_scoped(
+                    &ctx.session_id,
+                    &ctx.tenant_id,
+                    subject_id,
+                    agent.session_history_limit,
+                )
+                .await?
         } else {
-            input
-                .history
+            Vec::new()
+        }
+    } else {
+        sanitize_client_history(input.history, guardian.as_ref(), input.trust_system_history)
+            .await?
+    };
+
+    // External/internal KnowledgeRetriever hook (#6): retrieve grounded passages using the
+    // Guardian-sanitized query text (S29), elevate HWM classification, record citations, and
+    // wrap snippets in `<!-- RAGO_PUBLIC_START -->` so NgramLeakGuard allows quoting sources.
+    if let Some(retriever) = &agent.retriever {
+        let query_text = if !user_text.trim().is_empty() {
+            user_text.clone()
+        } else {
+            messages
                 .iter()
                 .rev()
                 .find(|m| m.role == Role::User)
@@ -833,6 +862,7 @@ async fn execute_fresh_loop(
                     ));
                     new_citations.push(serde_json::json!({
                         "source_id": snip.source_id,
+                        "doc_id": snip.source_id,
                         "title": snip.title,
                         "score": snip.score,
                         "data_classification": u8::from(snip.data_classification),
@@ -854,27 +884,6 @@ async fn execute_fresh_loop(
             }
         }
     }
-
-    // Ingress Guardian: normalize, block prompt injections, mask PII/secrets.
-    let user_text = if let Some(g) = &guardian {
-        let res = g.guard_ingress(&input.message).await?;
-        res.sanitized_text
-    } else {
-        input.message
-    };
-
-    let mut messages = if input.history.is_empty() && agent.session_history_limit > 0 {
-        if let Some(store) = &agent.storage {
-            store
-                .list_messages(&ctx.session_id, agent.session_history_limit)
-                .await?
-        } else {
-            Vec::new()
-        }
-    } else {
-        sanitize_client_history(input.history, guardian.as_ref(), input.trust_system_history)
-            .await?
-    };
 
     // Append a User message only when message text or attachments are present (or history is empty),
     // allowing `RunInput::from_messages(...)` ending in `Role::Tool`/`Role::System` to continue cleanly.

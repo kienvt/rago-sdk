@@ -182,6 +182,35 @@ impl Storage for InMemoryStore {
         Ok(msgs.iter().skip(skip).map(|m| m.message.clone()).collect())
     }
 
+    async fn list_messages_scoped(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        let Some(msgs) = guard.messages.get(session_id) else {
+            return Ok(Vec::new());
+        };
+        let filtered: Vec<Message> = msgs
+            .iter()
+            .filter(|m| {
+                m.tenant_id == tenant_id
+                    && match subject_id {
+                        Some(sub) => m.subject_id.as_deref() == Some(sub),
+                        None => m.subject_id.is_none(),
+                    }
+            })
+            .map(|m| m.message.clone())
+            .collect();
+        let skip = filtered.len().saturating_sub(limit);
+        Ok(filtered.into_iter().skip(skip).collect())
+    }
+
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
         self.save_checkpoint_with_subject(cp, cp.subject_id.as_deref())
     }

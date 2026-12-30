@@ -236,6 +236,19 @@ pub trait Storage: Send + Sync {
         session_id: &str,
         limit: usize,
     ) -> Result<Vec<Message>, RagoError>;
+
+    /// Lists up to `limit` most recent messages strictly scoped to `(session_id, tenant_id, subject_id)`
+    /// so embedded SDK callers sharing a storage backend never cross-read histories on colliding
+    /// `session_id` values (S30).
+    async fn list_messages_scoped(
+        &self,
+        session_id: &str,
+        _tenant_id: &str,
+        _subject_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>, RagoError> {
+        self.list_messages(session_id, limit).await
+    }
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError>;
     async fn load_checkpoint(
         &self,

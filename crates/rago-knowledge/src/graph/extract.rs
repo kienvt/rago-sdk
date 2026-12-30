@@ -669,12 +669,19 @@ impl GraphExtractor for LlmEntityRelationExtractor {
                 continue;
             };
 
+            let tenant = doc
+                .metadata
+                .get("tenant_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("default");
             for (i, triple) in parsed.triples.into_iter().enumerate() {
                 if triple.subject.trim().is_empty() || triple.object.trim().is_empty() {
                     continue;
                 }
-                let s_id = format!("ent::llm::{}", slugify_ref(&triple.subject));
-                let o_id = format!("ent::llm::{}", slugify_ref(&triple.object));
+                // S27: Always tenant-scope LLM-extracted entity IDs so distinct tenants never
+                // merge or leak shared entity nodes/metadata!
+                let s_id = format!("ent::{tenant}::llm::{}", slugify_ref(&triple.subject));
+                let o_id = format!("ent::{tenant}::llm::{}", slugify_ref(&triple.object));
                 let rel = parse_relation(&triple.relation);
 
                 sub.nodes.push(GraphNode {

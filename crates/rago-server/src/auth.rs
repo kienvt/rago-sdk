@@ -244,6 +244,12 @@ pub trait ServerAuthorizer: Send + Sync {
     fn can_cancel_run(&self, principal: &Principal, owner_subject_id: Option<&str>) -> bool {
         self.can_access_run(principal, owner_subject_id)
     }
+
+    /// Whether `principal` may register or overwrite shared `AgentSpec` definitions via `POST /v1/agents` (S28).
+    /// Defaults to admin-only (`OwnerOrAdminAuthorizer`), while allowing custom RBAC overrides.
+    fn can_manage_agents(&self, principal: &Principal) -> bool {
+        principal.roles.iter().any(|r| r == "admin")
+    }
 }
 
 /// Default safe-by-default authorizer: permits the owning subject or any principal holding
@@ -289,5 +295,9 @@ impl ServerAuthorizer for OwnerOrAdminAuthorizer {
             Some(owner) => owner == principal.subject_id,
             None => true,
         }
+    }
+
+    fn can_manage_agents(&self, principal: &Principal) -> bool {
+        self.is_admin(principal)
     }
 }

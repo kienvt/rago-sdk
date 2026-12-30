@@ -397,6 +397,73 @@ impl Storage for PostgresStore {
         Ok(msgs)
     }
 
+    async fn list_messages_scoped(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Message>, RagoError> {
+        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = if let Some(sub) = subject_id {
+            sqlx::query(
+                "SELECT role, content_json, created_at FROM (
+                     SELECT id, role, content_json, created_at
+                     FROM messages
+                     WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3
+                     ORDER BY id DESC
+                     LIMIT $4
+                 ) sub ORDER BY id ASC",
+            )
+            .bind(session_id)
+            .bind(tenant_id)
+            .bind(sub)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                RagoError::Storage(format!("failed listing scoped postgres messages: {e}"))
+            })?
+        } else {
+            sqlx::query(
+                "SELECT role, content_json, created_at FROM (
+                     SELECT id, role, content_json, created_at
+                     FROM messages
+                     WHERE session_id = $1 AND tenant_id = $2 AND subject_id IS NULL
+                     ORDER BY id DESC
+                     LIMIT $3
+                 ) sub ORDER BY id ASC",
+            )
+            .bind(session_id)
+            .bind(tenant_id)
+            .bind(limit_i64)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| {
+                RagoError::Storage(format!("failed listing scoped postgres messages: {e}"))
+            })?
+        };
+
+        let mut msgs = Vec::with_capacity(rows.len());
+        for row in rows {
+            let role_str: String = row
+                .try_get("role")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let content_val: serde_json::Value = row
+                .try_get("content_json")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            let timestamp: DateTime<Utc> = row
+                .try_get("created_at")
+                .map_err(|e| RagoError::Storage(e.to_string()))?;
+            msgs.push(Message {
+                role: str_to_role(&role_str),
+                content: serde_json::from_value(content_val)?,
+                timestamp,
+            });
+        }
+        Ok(msgs)
+    }
+
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
         self.save_checkpoint_with_subject(cp, cp.subject_id.as_deref())
             .await
@@ -599,17 +666,21 @@ impl Storage for PostgresStore {
             .await
             .map_err(|e| RagoError::Storage(format!("failed erasing postgres memories: {e}")))?;
 
-        let _ = sqlx::query("DELETE FROM runs WHERE tenant_id = $1 AND subject_id = $2")
+        // S32: Propagate ALL delete errors inside the PostgreSQL transaction — swallowing an error
+        // leaves the tx in aborted state so `commit()` rolls back while falsely reporting success!
+        sqlx::query("DELETE FROM runs WHERE tenant_id = $1 AND subject_id = $2")
             .bind(tenant_id)
             .bind(subject_id)
             .execute(&mut *tx)
-            .await;
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing postgres runs: {e}")))?;
 
-        let _ = sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND subject_id = $2")
+        sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND subject_id = $2")
             .bind(tenant_id)
             .bind(subject_id)
             .execute(&mut *tx)
-            .await;
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing postgres sessions: {e}")))?;
 
         tx.commit()
             .await
