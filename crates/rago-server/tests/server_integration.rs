@@ -15,7 +15,6 @@ use rago_knowledge::{InMemoryVectorStore, VectorRecord, VectorStore};
 use rago_security::{PolicyGate, SecurityGuard};
 use rago_server::{
     AgentRegistry, ApiKeyPrincipal, AppState, GatewayBridgeConfig, ServerAuth, build_router,
-    sign_gateway_payload,
 };
 use rago_storage::SqliteStore;
 use serde_json::json;
@@ -141,6 +140,7 @@ capabilities = ["write_fs"]
             "ext-chat".to_string(),
             "bridge-secret-123".to_string(),
         )]),
+        ..GatewayBridgeConfig::default()
     };
 
     let state = AppState::new(registry, storage.clone())
@@ -378,15 +378,21 @@ capabilities = ["write_fs"]
         .unwrap();
     assert_eq!(bad_gw.status(), StatusCode::UNAUTHORIZED);
 
-    // Valid HMAC signature -> 200
-    let sig = sign_gateway_payload("bridge-secret-123", &gw_payload).unwrap();
+    // Valid replay-protected HMAC-SHA256 v2 signature -> 200 (S18)
+    let ts = chrono::Utc::now().timestamp();
+    let nonce = "nonce-unique-1";
+    let sig =
+        rago_server::sign_gateway_payload_v2("bridge-secret-123", ts, nonce, &gw_payload).unwrap();
     let ok_gw = app
+        .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/v1/gateways/ext-chat/webhook")
-                .header("x-rago-signature", sig)
-                .body(Body::from(gw_payload))
+                .header("x-rago-timestamp", ts.to_string())
+                .header("x-rago-nonce", nonce)
+                .header("x-rago-signature", &sig)
+                .body(Body::from(gw_payload.clone()))
                 .unwrap(),
         )
         .await
@@ -394,4 +400,45 @@ capabilities = ["write_fs"]
     assert_eq!(ok_gw.status(), StatusCode::OK);
     let gw_json = body_to_json(ok_gw).await;
     assert_eq!(gw_json["text"], "Phản hồi qua Gateway Webhook Bridge!");
+
+    // Replaying the EXACT same signed webhook MUST be rejected with 401 (S18)!
+    let replay_gw = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/gateways/ext-chat/webhook")
+                .header("x-rago-timestamp", ts.to_string())
+                .header("x-rago-nonce", nonce)
+                .header("x-rago-signature", &sig)
+                .body(Body::from(gw_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay_gw.status(), StatusCode::UNAUTHORIZED);
+
+    // Expired timestamp (> 300s old) MUST be rejected with 401 (S18)!
+    let old_ts = ts - 600;
+    let old_sig = rago_server::sign_gateway_payload_v2(
+        "bridge-secret-123",
+        old_ts,
+        "nonce-old-1",
+        &gw_payload,
+    )
+    .unwrap();
+    let expired_gw = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/gateways/ext-chat/webhook")
+                .header("x-rago-timestamp", old_ts.to_string())
+                .header("x-rago-nonce", "nonce-old-1")
+                .header("x-rago-signature", old_sig)
+                .body(Body::from(gw_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(expired_gw.status(), StatusCode::UNAUTHORIZED);
 }

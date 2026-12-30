@@ -1,12 +1,16 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
+use chrono::Utc;
 use futures::stream::StreamExt;
 use rago_agent::Agent;
 use rago_core::{
-    AuditRecord, Member, RagoError, RunContext, RunEvent, RunInput, Storage, TokenUsage,
+    AuditRecord, ContentPart, DataClassification, Member, Message, RagoError, RunCheckpoint,
+    RunContext, RunEvent, RunInput, Storage, TaintLevel, TokenUsage,
 };
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -15,9 +19,11 @@ use crate::coalescer::{DeltaCoalescer, DeltaCoalescerConfig};
 use crate::error::GatewayError;
 use crate::guard::{GatewayPolicy, IdempotencyCache, RateLimiter};
 use crate::plugin::{
-    ApprovalPrompt, ChannelTarget, GatewayPlugin, InboundApproval, InboundEvent, InboundMessage,
-    InboundSink,
+    ApprovalPrompt, ChannelTarget, GatewayPlugin, InboundApproval, InboundAttachment, InboundEvent,
+    InboundMessage, InboundSink,
 };
+
+const MAX_INLINE_ATTACHMENT_CHARS: usize = 32_768;
 
 /// Target Rago runtime hosted behind `GatewayHost`.
 #[derive(Clone)]
@@ -28,73 +34,347 @@ pub enum GatewayRuntime {
     Member(Arc<dyn Member>),
 }
 
-#[derive(Debug, Clone)]
-struct PendingApprovalBinding {
-    conversation_key: String,
-    tenant_id: String,
+/// Persisted ownership binding for a pending HITL approval prompt (S17, #50).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingApprovalBinding {
+    pub conversation_key: String,
+    pub tenant_id: String,
+    /// User who triggered the run; only this user (or explicit `allowed_approver_user_ids`)
+    /// may approve/deny in shared group chats (S17).
+    #[serde(default)]
+    pub requester_user_id: Option<String>,
 }
 
-#[derive(Debug, Clone, Default)]
-struct ChatSessionStats {
-    session_id: String,
-    runs: u64,
-    total_usage: TokenUsage,
+/// Persisted session metadata per `(channel_id, chat_id[, thread_id])` (#50).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChatSessionStats {
+    pub session_id: String,
+    pub runs: u64,
+    pub total_usage: TokenUsage,
+}
+
+/// Pluggable state backend for `SessionMapper` enabling restart-safe and multi-instance
+/// deployments (#50) as well as atomic approval verification (S17).
+#[async_trait]
+pub trait GatewayStateStore: Send + Sync {
+    async fn get_session(&self, conv_key: &str) -> Result<Option<ChatSessionStats>, GatewayError>;
+    async fn upsert_session(
+        &self,
+        conv_key: &str,
+        stats: &ChatSessionStats,
+    ) -> Result<(), GatewayError>;
+    async fn save_pending_approval(
+        &self,
+        checkpoint_id: &str,
+        binding: &PendingApprovalBinding,
+    ) -> Result<(), GatewayError>;
+    /// Atomically verifies conversation + approver authorization AND consumes the pending
+    /// approval so concurrent double-clicks can never both succeed (S17).
+    async fn verify_and_take_approval(
+        &self,
+        checkpoint_id: &str,
+        target: &ChannelTarget,
+        allowed_approvers: Option<&HashSet<String>>,
+    ) -> Result<PendingApprovalBinding, GatewayError>;
+}
+
+fn verify_binding_authorization(
+    checkpoint_id: &str,
+    binding: &PendingApprovalBinding,
+    target: &ChannelTarget,
+    allowed_approvers: Option<&HashSet<String>>,
+) -> Result<(), GatewayError> {
+    if binding.conversation_key != target.conversation_key() {
+        return Err(GatewayError::CrossChannelApprovalDenied(
+            checkpoint_id.to_string(),
+        ));
+    }
+    // S17: In group chats (or whenever a requester user_id was recorded), prevent arbitrary
+    // other participants from approving someone else's privileged tool execution!
+    let approver_uid = target.user_id.as_deref();
+    if let Some(explicit_approvers) = allowed_approvers {
+        if !approver_uid.is_some_and(|uid| explicit_approvers.contains(uid)) {
+            return Err(GatewayError::UnauthorizedSender(target.channel_id.clone()));
+        }
+    } else if let Some(ref requester) = binding.requester_user_id
+        && approver_uid != Some(requester.as_str())
+    {
+        return Err(GatewayError::UnauthorizedSender(target.channel_id.clone()));
+    }
+    Ok(())
+}
+
+/// Default in-memory `GatewayStateStore` using single-lock atomic approval consumption (S17).
+#[derive(Default)]
+pub struct InMemoryGatewayStateStore {
+    sessions: RwLock<HashMap<String, ChatSessionStats>>,
+    pending_approvals: RwLock<HashMap<String, PendingApprovalBinding>>,
+}
+
+impl InMemoryGatewayStateStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[async_trait]
+impl GatewayStateStore for InMemoryGatewayStateStore {
+    async fn get_session(&self, conv_key: &str) -> Result<Option<ChatSessionStats>, GatewayError> {
+        Ok(self.sessions.read().await.get(conv_key).cloned())
+    }
+
+    async fn upsert_session(
+        &self,
+        conv_key: &str,
+        stats: &ChatSessionStats,
+    ) -> Result<(), GatewayError> {
+        self.sessions
+            .write()
+            .await
+            .insert(conv_key.to_string(), stats.clone());
+        Ok(())
+    }
+
+    async fn save_pending_approval(
+        &self,
+        checkpoint_id: &str,
+        binding: &PendingApprovalBinding,
+    ) -> Result<(), GatewayError> {
+        self.pending_approvals
+            .write()
+            .await
+            .insert(checkpoint_id.to_string(), binding.clone());
+        Ok(())
+    }
+
+    async fn verify_and_take_approval(
+        &self,
+        checkpoint_id: &str,
+        target: &ChannelTarget,
+        allowed_approvers: Option<&HashSet<String>>,
+    ) -> Result<PendingApprovalBinding, GatewayError> {
+        // S17: Single write lock — verify authorization BEFORE removing, atomically preventing
+        // both unauthorized destruction and concurrent double-approval!
+        let mut guard = self.pending_approvals.write().await;
+        let binding = guard.get(checkpoint_id).cloned().ok_or_else(|| {
+            GatewayError::InvalidApproval(format!(
+                "no pending approval found for checkpoint '{checkpoint_id}'"
+            ))
+        })?;
+        verify_binding_authorization(checkpoint_id, &binding, target, allowed_approvers)?;
+        guard.remove(checkpoint_id);
+        Ok(binding)
+    }
+}
+
+/// Durable `GatewayStateStore` backed by any `rago_core::Storage` (SQLite / PostgreSQL),
+/// surviving process restarts and enabling multi-instance gateway deployments (#50).
+#[derive(Clone)]
+pub struct StorageBackedGatewayStateStore {
+    storage: Arc<dyn Storage>,
+}
+
+impl StorageBackedGatewayStateStore {
+    pub fn new(storage: Arc<dyn Storage>) -> Self {
+        Self { storage }
+    }
+
+    fn sess_key(conv_key: &str) -> String {
+        format!("gw_sess::{conv_key}")
+    }
+
+    fn approval_key(checkpoint_id: &str) -> String {
+        format!("gw_ap::{checkpoint_id}")
+    }
+}
+
+#[async_trait]
+impl GatewayStateStore for StorageBackedGatewayStateStore {
+    async fn get_session(&self, conv_key: &str) -> Result<Option<ChatSessionStats>, GatewayError> {
+        let key = Self::sess_key(conv_key);
+        let cp = self
+            .storage
+            .load_checkpoint(&key)
+            .await
+            .map_err(GatewayError::Runtime)?;
+        match cp {
+            Some(c) => {
+                let stats: ChatSessionStats = serde_json::from_value(c.state_json)
+                    .map_err(|e| GatewayError::Transport(e.to_string()))?;
+                Ok(Some(stats))
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn upsert_session(
+        &self,
+        conv_key: &str,
+        stats: &ChatSessionStats,
+    ) -> Result<(), GatewayError> {
+        let key = Self::sess_key(conv_key);
+        let state_json =
+            serde_json::to_value(stats).map_err(|e| GatewayError::Transport(e.to_string()))?;
+        self.storage
+            .save_checkpoint(&RunCheckpoint {
+                checkpoint_id: key.clone(),
+                run_id: key,
+                session_id: stats.session_id.clone(),
+                tenant_id: "gateway".to_string(),
+                subject_id: None,
+                agent_id: "gateway_session_store".to_string(),
+                state_json,
+                taint: TaintLevel::Trusted,
+                data_classification: DataClassification::Level1Public,
+                created_at: Utc::now(),
+            })
+            .await
+            .map_err(GatewayError::Runtime)
+    }
+
+    async fn save_pending_approval(
+        &self,
+        checkpoint_id: &str,
+        binding: &PendingApprovalBinding,
+    ) -> Result<(), GatewayError> {
+        let key = Self::approval_key(checkpoint_id);
+        let state_json =
+            serde_json::to_value(binding).map_err(|e| GatewayError::Transport(e.to_string()))?;
+        self.storage
+            .save_checkpoint(&RunCheckpoint {
+                checkpoint_id: key,
+                run_id: checkpoint_id.to_string(),
+                session_id: binding.conversation_key.clone(),
+                tenant_id: binding.tenant_id.clone(),
+                subject_id: binding.requester_user_id.clone(),
+                agent_id: "gateway_approval_store".to_string(),
+                state_json,
+                taint: TaintLevel::Trusted,
+                data_classification: DataClassification::Level1Public,
+                created_at: Utc::now(),
+            })
+            .await
+            .map_err(GatewayError::Runtime)
+    }
+
+    async fn verify_and_take_approval(
+        &self,
+        checkpoint_id: &str,
+        target: &ChannelTarget,
+        allowed_approvers: Option<&HashSet<String>>,
+    ) -> Result<PendingApprovalBinding, GatewayError> {
+        let key = Self::approval_key(checkpoint_id);
+        // Peek & authorize first so an unauthorized user cannot destroy a valid pending approval!
+        let preview = self
+            .storage
+            .load_checkpoint(&key)
+            .await
+            .map_err(GatewayError::Runtime)?
+            .ok_or_else(|| {
+                GatewayError::InvalidApproval(format!(
+                    "no pending approval found for checkpoint '{checkpoint_id}'"
+                ))
+            })?;
+        let preview_binding: PendingApprovalBinding = serde_json::from_value(preview.state_json)
+            .map_err(|e| GatewayError::Transport(e.to_string()))?;
+        verify_binding_authorization(checkpoint_id, &preview_binding, target, allowed_approvers)?;
+
+        // Atomic DELETE ... RETURNING on SQLite/Postgres guarantees one-time consumption!
+        let consumed = self
+            .storage
+            .take_checkpoint(&key)
+            .await
+            .map_err(GatewayError::Runtime)?
+            .ok_or_else(|| {
+                GatewayError::InvalidApproval(format!(
+                    "approval for checkpoint '{checkpoint_id}' was already consumed"
+                ))
+            })?;
+        let binding: PendingApprovalBinding = serde_json::from_value(consumed.state_json)
+            .map_err(|e| GatewayError::Transport(e.to_string()))?;
+        Ok(binding)
+    }
 }
 
 /// Thread-safe mapper tracking `(channel_id, chat_id) <-> rago_session_id`,
 /// active run cancellation tokens (`/stop`), and pending HITL checkpoint ownership.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct SessionMapper {
-    sessions: Arc<RwLock<HashMap<String, ChatSessionStats>>>,
+    store: Arc<dyn GatewayStateStore>,
     chat_locks: Arc<RwLock<HashMap<String, Arc<Mutex<()>>>>>,
     active_cancels: Arc<RwLock<HashMap<String, CancellationToken>>>,
-    pending_approvals: Arc<RwLock<HashMap<String, PendingApprovalBinding>>>,
+}
+
+impl Default for SessionMapper {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionMapper {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            store: Arc::new(InMemoryGatewayStateStore::new()),
+            chat_locks: Arc::new(RwLock::new(HashMap::new())),
+            active_cancels: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Creates a `SessionMapper` backed by a durable `GatewayStateStore` (#50).
+    pub fn with_state_store(store: Arc<dyn GatewayStateStore>) -> Self {
+        Self {
+            store,
+            chat_locks: Arc::new(RwLock::new(HashMap::new())),
+            active_cancels: Arc::new(RwLock::new(HashMap::new())),
+        }
     }
 
     pub async fn get_or_create_session(&self, target: &ChannelTarget) -> String {
         let key = target.conversation_key();
-        if let Some(existing) = self.sessions.read().await.get(&key) {
-            return existing.session_id.clone();
+        if let Ok(Some(existing)) = self.store.get_session(&key).await {
+            return existing.session_id;
         }
-        let mut guard = self.sessions.write().await;
-        let entry = guard.entry(key).or_insert_with(|| ChatSessionStats {
+        let stats = ChatSessionStats {
             session_id: format!("gw_{}", Uuid::new_v4()),
             runs: 0,
             total_usage: TokenUsage::default(),
-        });
-        entry.session_id.clone()
+        };
+        let _ = self.store.upsert_session(&key, &stats).await;
+        stats.session_id
     }
 
     pub async fn reset_session(&self, target: &ChannelTarget) -> String {
         let key = target.conversation_key();
-        let new_id = format!("gw_{}", Uuid::new_v4());
-        self.sessions.write().await.insert(
-            key,
-            ChatSessionStats {
-                session_id: new_id.clone(),
-                runs: 0,
-                total_usage: TokenUsage::default(),
-            },
-        );
-        new_id
+        let stats = ChatSessionStats {
+            session_id: format!("gw_{}", Uuid::new_v4()),
+            runs: 0,
+            total_usage: TokenUsage::default(),
+        };
+        let _ = self.store.upsert_session(&key, &stats).await;
+        stats.session_id
     }
 
     pub async fn record_usage(&self, target: &ChannelTarget, usage: TokenUsage) {
         let key = target.conversation_key();
-        if let Some(entry) = self.sessions.write().await.get_mut(&key) {
-            entry.runs = entry.runs.saturating_add(1);
-            entry.total_usage.add_assign(usage);
-        }
+        let mut stats = self
+            .store
+            .get_session(&key)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| ChatSessionStats {
+                session_id: format!("gw_{}", Uuid::new_v4()),
+                runs: 0,
+                total_usage: TokenUsage::default(),
+            });
+        stats.runs = stats.runs.saturating_add(1);
+        stats.total_usage.add_assign(usage);
+        let _ = self.store.upsert_session(&key, &stats).await;
     }
 
     pub async fn status_summary(&self, target: &ChannelTarget) -> String {
         let key = target.conversation_key();
-        match self.sessions.read().await.get(&key) {
+        match self.store.get_session(&key).await.ok().flatten() {
             Some(st) => format!(
                 "Session: {}\nRuns: {}\nTokens: {} (prompt: {}, completion: {})",
                 st.session_id,
@@ -149,39 +429,26 @@ impl SessionMapper {
         checkpoint_id: String,
         target: &ChannelTarget,
         tenant_id: String,
-    ) {
-        self.pending_approvals.write().await.insert(
-            checkpoint_id,
-            PendingApprovalBinding {
-                conversation_key: target.conversation_key(),
-                tenant_id,
-            },
-        );
+    ) -> Result<(), GatewayError> {
+        let binding = PendingApprovalBinding {
+            conversation_key: target.conversation_key(),
+            tenant_id,
+            requester_user_id: target.user_id.clone(),
+        };
+        self.store
+            .save_pending_approval(&checkpoint_id, &binding)
+            .await
     }
 
     async fn verify_and_take_approval(
         &self,
         checkpoint_id: &str,
         target: &ChannelTarget,
+        allowed_approvers: Option<&HashSet<String>>,
     ) -> Result<PendingApprovalBinding, GatewayError> {
-        let binding = self
-            .pending_approvals
-            .read()
+        self.store
+            .verify_and_take_approval(checkpoint_id, target, allowed_approvers)
             .await
-            .get(checkpoint_id)
-            .cloned()
-            .ok_or_else(|| {
-                GatewayError::InvalidApproval(format!(
-                    "no pending approval found for checkpoint '{checkpoint_id}'"
-                ))
-            })?;
-        if binding.conversation_key != target.conversation_key() {
-            return Err(GatewayError::CrossChannelApprovalDenied(
-                checkpoint_id.to_string(),
-            ));
-        }
-        self.pending_approvals.write().await.remove(checkpoint_id);
-        Ok(binding)
     }
 }
 
@@ -220,6 +487,13 @@ impl GatewayHost {
 
     pub fn with_policy(mut self, policy: GatewayPolicy) -> Self {
         self.policy = policy;
+        self
+    }
+
+    /// Configures a durable `GatewayStateStore` (e.g. `StorageBackedGatewayStateStore`)
+    /// so sessions and pending approvals survive restarts and scale across instances (#50).
+    pub fn with_state_store(mut self, store: Arc<dyn GatewayStateStore>) -> Self {
+        self.sessions = SessionMapper::with_state_store(store);
         self
     }
 
@@ -318,10 +592,24 @@ impl GatewayHost {
     }
 
     async fn handle_message(&self, msg: InboundMessage) -> Result<(), GatewayError> {
-        if let Some(ref event_id) = msg.event_id {
+        let channel_id = msg.target.channel_id.clone();
+        let event_id_opt = msg.event_id.clone();
+        // #52: Scope idempotency per `(channel_id, event_id)` and release key if processing fails!
+        if let Some(ref event_id) = event_id_opt {
             self.idempotency
-                .check_and_mark(event_id, self.policy.idempotency_ttl)?;
+                .try_begin(&channel_id, event_id, self.policy.idempotency_ttl)?;
         }
+
+        let res = self.handle_message_inner(msg).await;
+        if res.is_err()
+            && let Some(ref event_id) = event_id_opt
+        {
+            self.idempotency.release_on_error(&channel_id, event_id);
+        }
+        res
+    }
+
+    async fn handle_message_inner(&self, msg: InboundMessage) -> Result<(), GatewayError> {
         self.policy.check_sender(&msg.target)?;
 
         let reg = self.get_plugin(&msg.target.channel_id).await?;
@@ -345,7 +633,6 @@ impl GatewayHost {
         let lock = self.sessions.chat_mutex(&msg.target).await;
         let _guard = lock.lock().await;
 
-        // Built-in lightweight gateway commands.
         if trimmed.eq_ignore_ascii_case("/help") {
             return reg
                 .plugin
@@ -379,23 +666,17 @@ impl GatewayHost {
         ctx.principal = msg.principal.clone();
         ctx.cancel = cancel.clone();
 
-        let mut prompt = msg.text.clone();
-        if !msg.attachments.is_empty() {
-            let att_list: Vec<String> = msg
-                .attachments
-                .iter()
-                .map(|a| format!("{} ({}, {} bytes)", a.filename, a.mime_type, a.size_bytes))
-                .collect();
-            prompt = format!("{prompt}\n\n[Attachments: {}]", att_list.join("; "));
+        // #51: Forward real attachment payloads (images -> multimodal ImageUrl, text -> inline content)
+        // and elevate taint when untrusted user files are included.
+        let (run_input, has_payload) =
+            build_run_input_with_attachments(&msg.text, &msg.attachments);
+        if has_payload {
+            ctx.elevate_taint(TaintLevel::Untrusted);
         }
 
         let stream_res = match &self.runtime {
-            GatewayRuntime::Agent(agent) => {
-                agent.run_stream(ctx.clone(), RunInput::new(prompt)).await
-            }
-            GatewayRuntime::Member(member) => {
-                member.run_stream(ctx.clone(), RunInput::new(prompt)).await
-            }
+            GatewayRuntime::Agent(agent) => agent.run_stream(ctx.clone(), run_input).await,
+            GatewayRuntime::Member(member) => member.run_stream(ctx.clone(), run_input).await,
         };
 
         let result = match stream_res {
@@ -418,26 +699,38 @@ impl GatewayHost {
     }
 
     async fn handle_approval(&self, approval: InboundApproval) -> Result<(), GatewayError> {
-        if let Some(ref event_id) = approval.event_id {
+        let channel_id = approval.target.channel_id.clone();
+        let event_id_opt = approval.event_id.clone();
+        if let Some(ref event_id) = event_id_opt {
             self.idempotency
-                .check_and_mark(event_id, self.policy.idempotency_ttl)?;
+                .try_begin(&channel_id, event_id, self.policy.idempotency_ttl)?;
         }
+
+        let res = self.handle_approval_inner(approval).await;
+        if res.is_err()
+            && let Some(ref event_id) = event_id_opt
+        {
+            self.idempotency.release_on_error(&channel_id, event_id);
+        }
+        res
+    }
+
+    async fn handle_approval_inner(&self, approval: InboundApproval) -> Result<(), GatewayError> {
         self.policy.check_sender(&approval.target)?;
 
+        // S17: Atomic verify (conversation + requester/approver) & consume!
         let binding = self
             .sessions
-            .verify_and_take_approval(&approval.checkpoint_id, &approval.target)
+            .verify_and_take_approval(
+                &approval.checkpoint_id,
+                &approval.target,
+                self.policy.allowed_approver_user_ids.as_ref(),
+            )
             .await?;
 
         let reg = self.get_plugin(&approval.target.channel_id).await?;
         let lock = self.sessions.chat_mutex(&approval.target).await;
         let _guard = lock.lock().await;
-
-        let GatewayRuntime::Agent(agent) = &self.runtime else {
-            return Err(GatewayError::InvalidApproval(
-                "HITL approval resume requires GatewayRuntime::Agent".to_string(),
-            ));
-        };
 
         if let Some(store) = &self.audit_storage {
             let actor = approval
@@ -464,15 +757,33 @@ impl GatewayHost {
         ctx.tenant_id = binding.tenant_id.clone();
         ctx.cancel = cancel.clone();
 
-        let stream = agent
-            .resume_stream_with_feedback(
-                ctx.clone(),
-                &approval.checkpoint_id,
-                approval.decision,
-                approval.feedback,
-            )
-            .await
-            .map_err(GatewayError::Runtime)?;
+        let stream = match &self.runtime {
+            GatewayRuntime::Agent(agent) => agent
+                .resume_stream_with_feedback(
+                    ctx.clone(),
+                    &approval.checkpoint_id,
+                    approval.decision,
+                    approval.feedback,
+                )
+                .await
+                .map_err(GatewayError::Runtime)?,
+            GatewayRuntime::Member(member) => {
+                let decision_str = match approval.decision {
+                    rago_security::ApprovalDecision::ApproveOnce => "approve_once",
+                    rago_security::ApprovalDecision::ApproveSession => "approve_session",
+                    rago_security::ApprovalDecision::Deny => "deny",
+                };
+                member
+                    .resume_approval_stream(
+                        ctx.clone(),
+                        &approval.checkpoint_id,
+                        decision_str,
+                        approval.feedback,
+                    )
+                    .await
+                    .map_err(GatewayError::Runtime)?
+            }
+        };
 
         let result = self
             .pump_run_stream(
@@ -498,7 +809,6 @@ impl GatewayHost {
         tenant_id: &str,
         cancel: &CancellationToken,
     ) -> Result<(), GatewayError> {
-        // Optional periodic typing heartbeat while waiting for LLM/tools.
         let typing_cancel = cancel.child_token();
         let typing_plugin = Arc::clone(&reg.plugin);
         let typing_target = target.clone();
@@ -523,11 +833,18 @@ impl GatewayHost {
         while let Some(evt_res) = stream.next().await {
             match evt_res {
                 Ok(RunEvent::TextDelta { text }) => {
-                    if let Some(delta) = coalescer.push(&text)
-                        && let Err(e) = reg.plugin.send_delta(target, &delta).await
-                    {
-                        out_err = Some(e);
-                        break;
+                    if let Some(delta) = coalescer.push(&text) {
+                        // #53: Retry transient delta errors and NEVER break/abandon the agent stream
+                        // on an intermediate chunk error — always keep pumping toward `send_final`!
+                        if let Err(e) =
+                            send_delta_with_retry(reg.plugin.as_ref(), target, &delta).await
+                        {
+                            tracing::warn!(
+                                channel = %target.channel_id,
+                                error = %e,
+                                "transient send_delta failed; continuing stream to deliver final response"
+                            );
+                        }
                     }
                 }
                 Ok(RunEvent::ApprovalRequired {
@@ -538,11 +855,11 @@ impl GatewayHost {
                     diff_preview,
                 }) => {
                     if let Some(delta) = coalescer.flush() {
-                        let _ = reg.plugin.send_delta(target, &delta).await;
+                        let _ = send_delta_with_retry(reg.plugin.as_ref(), target, &delta).await;
                     }
                     self.sessions
                         .bind_approval(checkpoint_id.clone(), target, tenant_id.to_string())
-                        .await;
+                        .await?;
                     let prompt = ApprovalPrompt {
                         checkpoint_id,
                         run_id: run_id.to_string(),
@@ -558,10 +875,13 @@ impl GatewayHost {
                 }
                 Ok(RunEvent::RunCompleted { output }) => {
                     if let Some(delta) = coalescer.flush() {
-                        let _ = reg.plugin.send_delta(target, &delta).await;
+                        let _ = send_delta_with_retry(reg.plugin.as_ref(), target, &delta).await;
                     }
                     self.sessions.record_usage(target, output.usage).await;
-                    if let Err(e) = reg.plugin.send_final(target, &output).await {
+                    // #53: Always deliver final output with bounded retry!
+                    if let Err(e) =
+                        send_final_with_retry(reg.plugin.as_ref(), target, &output).await
+                    {
                         out_err = Some(e);
                     }
                     break;
@@ -591,5 +911,116 @@ impl GatewayHost {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+}
+
+async fn send_delta_with_retry(
+    plugin: &dyn GatewayPlugin,
+    target: &ChannelTarget,
+    delta: &crate::plugin::OutboundDelta,
+) -> Result<(), GatewayError> {
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        match plugin.send_delta(target, delta).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(25 * (1u64 << attempt))).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| GatewayError::Transport("send_delta failed".to_string())))
+}
+
+async fn send_final_with_retry(
+    plugin: &dyn GatewayPlugin,
+    target: &ChannelTarget,
+    output: &rago_core::RunOutput,
+) -> Result<(), GatewayError> {
+    let mut last_err = None;
+    for attempt in 0..3u32 {
+        match plugin.send_final(target, output).await {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_millis(50 * (1u64 << attempt))).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| GatewayError::Transport("send_final failed".to_string())))
+}
+
+fn build_run_input_with_attachments(
+    base_text: &str,
+    attachments: &[InboundAttachment],
+) -> (RunInput, bool) {
+    if attachments.is_empty() {
+        return (RunInput::new(base_text.to_string()), false);
+    }
+
+    let mut prompt = base_text.to_string();
+    let mut media_parts: Vec<ContentPart> = Vec::new();
+    let mut has_payload = false;
+
+    for att in attachments {
+        prompt.push_str(&format!(
+            "\n\n[Attachment: {} ({}, {} bytes)]",
+            att.filename, att.mime_type, att.size_bytes
+        ));
+        if let Some(ref txt) = att.text_content {
+            has_payload = true;
+            let preview: String = txt.chars().take(MAX_INLINE_ATTACHMENT_CHARS).collect();
+            prompt.push_str("\n--- BEGIN ATTACHMENT CONTENT ---\n");
+            prompt.push_str(&preview);
+            prompt.push_str("\n--- END ATTACHMENT CONTENT ---");
+        }
+        if att.mime_type.to_lowercase().starts_with("image/") {
+            if let Some(ref b64) = att.data_base64 {
+                has_payload = true;
+                media_parts.push(ContentPart::Image {
+                    url: None,
+                    base64: Some(b64.clone()),
+                    mime_type: att.mime_type.clone(),
+                });
+            } else if let Some(ref url) = att.remote_ref
+                && (url.starts_with("http://")
+                    || url.starts_with("https://")
+                    || url.starts_with("data:"))
+            {
+                has_payload = true;
+                media_parts.push(ContentPart::Image {
+                    url: Some(url.clone()),
+                    base64: None,
+                    mime_type: att.mime_type.clone(),
+                });
+            }
+        } else if let Some(ref b64) = att.data_base64 {
+            has_payload = true;
+            media_parts.push(ContentPart::File {
+                filename: att.filename.clone(),
+                mime_type: att.mime_type.clone(),
+                base64: Some(b64.clone()),
+                url: att.remote_ref.clone(),
+            });
+        } else if let Some(ref url) = att.remote_ref
+            && att.text_content.is_none()
+        {
+            prompt.push_str(&format!("\nReference: {url}"));
+        }
+    }
+
+    if media_parts.is_empty() {
+        (RunInput::new(prompt), has_payload)
+    } else {
+        let mut parts = vec![ContentPart::Text { text: prompt }];
+        parts.extend(media_parts);
+        (
+            RunInput::from_messages(vec![Message::user_with_parts(parts)]),
+            has_payload,
+        )
     }
 }

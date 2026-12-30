@@ -48,8 +48,19 @@ impl JobManager {
         backend: Arc<dyn SandboxBackend>,
         spec: SandboxExecSpec,
     ) -> Result<String, RagoError> {
+        self.spawn_job_linked(backend, spec, CancellationToken::new())
+    }
+
+    /// Spawns a background job whose `CancellationToken` is linked as a child of `parent_cancel`
+    /// so cancelling the parent run automatically terminates the background process (#56).
+    pub fn spawn_job_linked(
+        &self,
+        backend: Arc<dyn SandboxBackend>,
+        spec: SandboxExecSpec,
+        parent_cancel: CancellationToken,
+    ) -> Result<String, RagoError> {
         let job_id = format!("job_{}", Uuid::new_v4().simple());
-        let cancel = CancellationToken::new();
+        let cancel = parent_cancel.child_token();
         let snapshot = JobSnapshot {
             job_id: job_id.clone(),
             command: spec.command.clone(),

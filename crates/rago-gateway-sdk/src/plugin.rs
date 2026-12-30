@@ -48,7 +48,7 @@ impl ChannelTarget {
     }
 }
 
-/// Optional file/document attachment metadata carried on an inbound chat message.
+/// Optional file/document attachment metadata and payload carried on an inbound chat message (#51).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InboundAttachment {
     pub filename: String,
@@ -56,6 +56,40 @@ pub struct InboundAttachment {
     pub size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub remote_ref: Option<String>,
+    /// Extracted or inline text content (e.g., plain text, markdown, CSV, JSON, OCR text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<String>,
+    /// Optional base64-encoded binary payload (e.g., inline image/document bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
+impl InboundAttachment {
+    pub fn new(filename: impl Into<String>, mime_type: impl Into<String>, size_bytes: u64) -> Self {
+        Self {
+            filename: filename.into(),
+            mime_type: mime_type.into(),
+            size_bytes,
+            remote_ref: None,
+            text_content: None,
+            data_base64: None,
+        }
+    }
+
+    pub fn with_remote_ref(mut self, remote_ref: impl Into<String>) -> Self {
+        self.remote_ref = Some(remote_ref.into());
+        self
+    }
+
+    pub fn with_text_content(mut self, text: impl Into<String>) -> Self {
+        self.text_content = Some(text.into());
+        self
+    }
+
+    pub fn with_data_base64(mut self, b64: impl Into<String>) -> Self {
+        self.data_base64 = Some(b64.into());
+        self
+    }
 }
 
 /// User message delivered by a `GatewayPlugin` into `GatewayHost`.

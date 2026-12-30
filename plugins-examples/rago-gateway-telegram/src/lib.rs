@@ -265,6 +265,8 @@ pub fn parse_telegram_update(update: &Value, tenant_id: &str) -> Option<InboundE
             mime_type,
             size_bytes,
             remote_ref,
+            text_content: None,
+            data_base64: None,
         });
     }
 

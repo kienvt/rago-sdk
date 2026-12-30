@@ -229,6 +229,8 @@ pub fn parse_zalo_webhook(payload: &Value, tenant_id: &str) -> Option<InboundEve
                     mime_type: "application/octet-stream".to_string(),
                     size_bytes,
                     remote_ref,
+                    text_content: None,
+                    data_base64: None,
                 });
             }
         }

@@ -10,6 +10,8 @@ use crate::plugin::ChannelTarget;
 pub struct GatewayPolicy {
     pub allowed_chat_ids: Option<HashSet<String>>,
     pub allowed_user_ids: Option<HashSet<String>>,
+    /// Optional explicit set of user IDs authorized to approve HITL prompts in shared/group chats (S17).
+    pub allowed_approver_user_ids: Option<HashSet<String>>,
     /// Maximum inbound messages allowed per `(channel_id, chat_id)` within 60 seconds (`0` = unlimited).
     pub max_messages_per_minute: u32,
     /// TTL for deduplicating repeated webhook `event_id`s.
@@ -21,6 +23,7 @@ impl Default for GatewayPolicy {
         Self {
             allowed_chat_ids: None,
             allowed_user_ids: None,
+            allowed_approver_user_ids: None,
             max_messages_per_minute: 30,
             idempotency_ttl: Duration::from_secs(300),
         }
@@ -87,6 +90,8 @@ impl RateLimiter {
 }
 
 /// Bounded TTL cache preventing duplicate execution when chat platforms retry webhook deliveries.
+/// Keys are scoped per `(channel_id, event_id)` and use two-phase `try_begin` / `release_on_error`
+/// so two channels sharing an event ID never collide AND transient failures allow safe retries (#52).
 #[derive(Default)]
 pub struct IdempotencyCache {
     seen: Mutex<HashMap<String, Instant>>,
@@ -97,28 +102,52 @@ impl IdempotencyCache {
         Self::default()
     }
 
-    /// Returns `Ok(())` on first sight of `event_id`, or `Err(GatewayError::DuplicateEvent)` if already seen within `ttl`.
+    fn scoped_key(channel_id: &str, event_id: &str) -> String {
+        format!("{channel_id}:{event_id}")
+    }
+
+    /// Backwards-compatible check/mark for single-channel callers.
     pub fn check_and_mark(&self, event_id: &str, ttl: Duration) -> Result<(), GatewayError> {
+        self.try_begin("_default", event_id, ttl)
+    }
+
+    /// Marks `(channel_id, event_id)` as in-flight; returns `DuplicateEvent` if already in-flight
+    /// or completed within `ttl` (#52).
+    pub fn try_begin(
+        &self,
+        channel_id: &str,
+        event_id: &str,
+        ttl: Duration,
+    ) -> Result<(), GatewayError> {
         if event_id.trim().is_empty() || ttl.is_zero() {
             return Ok(());
         }
+        let key = Self::scoped_key(channel_id, event_id);
         let now = Instant::now();
         let mut map = self
             .seen
             .lock()
             .map_err(|_| GatewayError::Transport("idempotency cache lock poisoned".to_string()))?;
 
-        // Opportunistic prune to keep memory bounded.
         if map.len() > 4096 {
             map.retain(|_, ts| now.saturating_duration_since(*ts) < ttl);
         }
 
-        if let Some(prev) = map.get(event_id)
+        if let Some(prev) = map.get(&key)
             && now.saturating_duration_since(*prev) < ttl
         {
             return Err(GatewayError::DuplicateEvent(event_id.to_string()));
         }
-        map.insert(event_id.to_string(), now);
+        map.insert(key, now);
         Ok(())
+    }
+
+    /// Releases an in-flight event key when handling fails so subsequent webhook retries
+    /// are NOT silently dropped (#52).
+    pub fn release_on_error(&self, channel_id: &str, event_id: &str) {
+        let key = Self::scoped_key(channel_id, event_id);
+        if let Ok(mut map) = self.seen.lock() {
+            map.remove(&key);
+        }
     }
 }

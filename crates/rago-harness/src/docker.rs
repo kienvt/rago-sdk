@@ -99,6 +99,7 @@ pub fn build_docker_container_spec(
         ..Default::default()
     };
 
+    let working_dir = crate::sandbox::sandbox_container_cwd(spec);
     ContainerCreateBody {
         image: Some(cfg.image.clone()),
         cmd: Some(vec![
@@ -106,7 +107,7 @@ pub fn build_docker_container_spec(
             "-c".to_string(),
             spec.command.clone(),
         ]),
-        working_dir: Some("/workspace".to_string()),
+        working_dir: Some(working_dir),
         env: Some(env_list),
         network_disabled: Some(cfg.air_gapped_only || !spec.network_allowed),
         attach_stdout: Some(true),

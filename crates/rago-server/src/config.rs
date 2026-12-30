@@ -145,11 +145,33 @@ pub struct GovVnModulesToggle {
     pub admin_docs: bool,
 }
 
-/// HMAC shared secrets per external polyglot gateway channel (`channel_id -> secret`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_webhook_skew_secs() -> i64 {
+    300
+}
+
+/// HMAC shared secrets per external polyglot gateway channel (`channel_id -> secret`)
+/// with replay protection (`X-Rago-Timestamp` + `X-Rago-Nonce`) enabled by default (S18).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatewayBridgeConfig {
     #[serde(default)]
     pub channel_secrets: BTreeMap<String, String>,
+    /// Maximum allowed clock skew in seconds for `X-Rago-Timestamp` (default 300s).
+    #[serde(default = "default_webhook_skew_secs")]
+    pub max_timestamp_skew_secs: i64,
+    /// Optional compatibility switch for legacy body-only signatures without timestamp/nonce
+    /// (default `false` — fail-closed against replay attacks per S18).
+    #[serde(default)]
+    pub allow_legacy_body_only_hmac: bool,
+}
+
+impl Default for GatewayBridgeConfig {
+    fn default() -> Self {
+        Self {
+            channel_secrets: BTreeMap::new(),
+            max_timestamp_skew_secs: default_webhook_skew_secs(),
+            allow_legacy_body_only_hmac: false,
+        }
+    }
 }
 
 impl PlatformConfig {

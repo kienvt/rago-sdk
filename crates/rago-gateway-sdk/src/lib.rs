@@ -11,7 +11,10 @@ pub use chunker::split_platform_message;
 pub use coalescer::{DeltaCoalescer, DeltaCoalescerConfig};
 pub use error::GatewayError;
 pub use guard::{GatewayPolicy, IdempotencyCache, RateLimiter};
-pub use host::{GatewayHost, GatewayRuntime, SessionMapper};
+pub use host::{
+    ChatSessionStats, GatewayHost, GatewayRuntime, GatewayStateStore, InMemoryGatewayStateStore,
+    PendingApprovalBinding, SessionMapper, StorageBackedGatewayStateStore,
+};
 pub use plugin::{
     ApprovalPrompt, ChannelTarget, GatewayPlugin, InboundApproval, InboundAttachment, InboundEvent,
     InboundMessage, InboundSink, OutboundDelta,

@@ -1703,6 +1703,7 @@ dependencies = [
  "rand 0.9.5",
  "regex",
  "serde",
+ "serde_json",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1722,9 +1723,11 @@ dependencies = [
  "rago-core",
  "rago-security",
  "regex",
+ "reqwest 0.12.28",
  "schemars",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
  "tokio-util",
  "tracing",
@@ -1739,12 +1742,18 @@ version = "0.1.0"
 dependencies = [
  "ahash",
  "async-trait",
+ "base64 0.22.1",
+ "blake3",
+ "chrono",
  "rago-core",
  "regex",
+ "reqwest 0.12.28",
  "schemars",
  "serde",
  "serde_json",
+ "sqlx",
  "tokio",
+ "tokio-util",
  "tracing",
  "uuid",
 ]
@@ -1764,6 +1773,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "rago-core",
+ "rago-knowledge",
  "rmcp",
  "serde",
  "serde_json",
@@ -1787,6 +1797,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -1794,6 +1805,7 @@ name = "rago-security"
 version = "0.1.0"
 dependencies = [
  "ahash",
+ "blake3",
  "globset",
  "rago-core",
  "serde",
@@ -1841,6 +1853,7 @@ name = "rago-team"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "chrono",
  "futures",
  "rago-core",
  "rago-security",

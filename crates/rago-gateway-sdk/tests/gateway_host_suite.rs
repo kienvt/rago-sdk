@@ -270,6 +270,7 @@ async fn gateway_host_enforces_allowlist_rate_limit_idempotency_and_builtin_comm
     let host = GatewayHost::new(GatewayRuntime::Agent(agent)).with_policy(GatewayPolicy {
         allowed_chat_ids: Some(HashSet::from(["vip_1".to_string()])),
         allowed_user_ids: None,
+        allowed_approver_user_ids: None,
         max_messages_per_minute: 2,
         idempotency_ttl: Duration::from_secs(60),
     });

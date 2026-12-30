@@ -211,10 +211,65 @@ impl SandboxBackend for SeatbeltSandbox {
     }
 }
 
+/// Default per-stream RAM capture cap (2 MiB) protecting against OOM on noisy commands (#55).
+pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maps `spec.cwd` relative to `spec.workspace_root` into `/workspace[/rel]` (#54).
+pub fn sandbox_container_cwd(spec: &SandboxExecSpec) -> String {
+    let rel = spec
+        .cwd
+        .strip_prefix(&spec.workspace_root)
+        .ok()
+        .or_else(|| {
+            let root_c = std::fs::canonicalize(&spec.workspace_root).ok()?;
+            let cwd_c = std::fs::canonicalize(&spec.cwd).ok()?;
+            cwd_c.strip_prefix(root_c).ok().map(|p| {
+                // Keep relative path components safely inside `/workspace`.
+                let _ = p;
+                std::path::Path::new("")
+            })
+        });
+    let rel_path = if let Ok(r) = spec.cwd.strip_prefix(&spec.workspace_root) {
+        Some(r.to_path_buf())
+    } else if let (Ok(root_c), Ok(cwd_c)) = (
+        std::fs::canonicalize(&spec.workspace_root),
+        std::fs::canonicalize(&spec.cwd),
+    ) {
+        cwd_c
+            .strip_prefix(root_c)
+            .ok()
+            .map(std::path::Path::to_path_buf)
+    } else {
+        let _ = rel;
+        None
+    };
+
+    match rel_path {
+        Some(p) if !p.as_os_str().is_empty() => {
+            let joined = p
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(seg) => Some(seg.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("/");
+            if joined.is_empty() {
+                "/workspace".to_string()
+            } else {
+                format!("/workspace/{joined}")
+            }
+        }
+        _ => "/workspace".to_string(),
+    }
+}
+
 /// Generates hardened `bwrap` (Linux Bubblewrap) arguments with `--unshare-all`,
-/// read-only system mounts, writable workspace bind, and optional network sharing.
+/// read-only system mounts (including `/lib64` & `/usr/lib64` via `--ro-bind-try` for x86_64
+/// distros — #54), writable workspace bind, mapped `--chdir` (#54), and optional network sharing.
 pub fn build_bubblewrap_args(spec: &SandboxExecSpec) -> Vec<String> {
     let ws = spec.workspace_root.to_string_lossy().into_owned();
+    let chdir = sandbox_container_cwd(spec);
     let mut args = vec![
         "--unshare-all".to_string(),
         "--die-with-parent".to_string(),
@@ -228,6 +283,12 @@ pub fn build_bubblewrap_args(spec: &SandboxExecSpec) -> Vec<String> {
         "--ro-bind".to_string(),
         "/lib".to_string(),
         "/lib".to_string(),
+        "--ro-bind-try".to_string(),
+        "/lib64".to_string(),
+        "/lib64".to_string(),
+        "--ro-bind-try".to_string(),
+        "/usr/lib64".to_string(),
+        "/usr/lib64".to_string(),
         "--proc".to_string(),
         "/proc".to_string(),
         "--dev".to_string(),
@@ -235,10 +296,10 @@ pub fn build_bubblewrap_args(spec: &SandboxExecSpec) -> Vec<String> {
         "--tmpfs".to_string(),
         "/tmp".to_string(),
         "--bind".to_string(),
-        ws.clone(),
+        ws,
         "/workspace".to_string(),
         "--chdir".to_string(),
-        "/workspace".to_string(),
+        chdir,
     ];
     if spec.network_allowed {
         args.push("--share-net".to_string());
@@ -393,22 +454,21 @@ pub(crate) async fn exec_process_group(
     })?;
 
     let child_pid = child.id();
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
+    // #55: Bounded streaming capture prevents OOM when a command outputs gigabytes of text.
     let stdout_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf).await;
+        match stdout_pipe {
+            Some(pipe) => read_bounded_async(pipe, DEFAULT_MAX_CAPTURE_BYTES).await,
+            None => String::new(),
         }
-        String::from_utf8_lossy(&buf).into_owned()
     });
     let stderr_task = tokio::spawn(async move {
-        let mut buf = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf).await;
+        match stderr_pipe {
+            Some(pipe) => read_bounded_async(pipe, DEFAULT_MAX_CAPTURE_BYTES).await,
+            None => String::new(),
         }
-        String::from_utf8_lossy(&buf).into_owned()
     });
 
     let wait_result = tokio::select! {
@@ -471,6 +531,65 @@ pub(crate) fn kill_process_group(pid: Option<u32>) {
 #[cfg(not(unix))]
 pub(crate) fn kill_process_group(_pid: Option<u32>) {}
 
+async fn read_bounded_async<R: tokio::io::AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> String {
+    let mut captured = Vec::new();
+    let mut scratch = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut scratch).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let room = max_bytes - captured.len();
+                    let take = n.min(room);
+                    captured.extend_from_slice(&scratch[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    let mut out = String::from_utf8_lossy(&captured).into_owned();
+    if truncated {
+        out.push_str("\n[output stream truncated at capture memory cap]");
+    }
+    out
+}
+
+fn read_bounded_sync<R: Read>(mut reader: R, max_bytes: usize) -> String {
+    let mut captured = Vec::new();
+    let mut scratch = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        match reader.read(&mut scratch) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < max_bytes {
+                    let room = max_bytes - captured.len();
+                    let take = n.min(room);
+                    captured.extend_from_slice(&scratch[..take]);
+                    if take < n {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+        }
+    }
+    let mut out = String::from_utf8_lossy(&captured).into_owned();
+    if truncated {
+        out.push_str("\n[PTY output stream truncated at capture memory cap]");
+    }
+    out
+}
+
 async fn exec_in_pty(
     spec: SandboxExecSpec,
     env: BTreeMap<String, String>,
@@ -478,6 +597,17 @@ async fn exec_in_pty(
     backend_name: &'static str,
 ) -> Result<SandboxExecOutput, RagoError> {
     let timeout = spec.timeout;
+    // #56: Share child PID + ChildKiller handle so timeout/cancellation immediately kills
+    // the PTY child and its entire process group rather than leaving orphans alive!
+    type PtyKillerHandle = (
+        Option<u32>,
+        Box<dyn portable_pty::ChildKiller + Send + Sync>,
+    );
+    type PtyKillerSlot = std::sync::Arc<std::sync::Mutex<Option<PtyKillerHandle>>>;
+
+    let killer_slot: PtyKillerSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let killer_for_task = std::sync::Arc::clone(&killer_slot);
+
     let task = tokio::task::spawn_blocking(move || -> Result<SandboxExecOutput, RagoError> {
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -508,9 +638,14 @@ async fn exec_in_pty(
                 tool: "exec_command".to_string(),
                 reason: format!("failed spawning PTY command: {e}"),
             })?;
+        let child_pid = child.process_id();
+        let killer = child.clone_killer();
+        if let Ok(mut guard) = killer_for_task.lock() {
+            *guard = Some((child_pid, killer));
+        }
         drop(pair.slave);
 
-        let mut reader = pair
+        let reader = pair
             .master
             .try_clone_reader()
             .map_err(|e| RagoError::ToolExecution {
@@ -519,31 +654,46 @@ async fn exec_in_pty(
             })?;
         drop(pair.master);
 
-        let mut output_bytes = Vec::new();
-        let _ = reader.read_to_end(&mut output_bytes);
+        let stdout = read_bounded_sync(reader, DEFAULT_MAX_CAPTURE_BYTES);
         let status = child.wait().map_err(|e| RagoError::ToolExecution {
             tool: "exec_command".to_string(),
             reason: format!("failed waiting on PTY child: {e}"),
         })?;
+        kill_process_group(child_pid);
 
         Ok(SandboxExecOutput {
             exit_code: i32::try_from(status.exit_code()).unwrap_or(-1),
-            stdout: String::from_utf8_lossy(&output_bytes).into_owned(),
+            stdout,
             stderr: String::new(),
             timed_out: false,
             backend: format!("{backend_name}+pty"),
         })
     });
 
+    let terminate_pty = |slot: &PtyKillerSlot| {
+        if let Ok(mut guard) = slot.lock()
+            && let Some((pid, mut killer)) = guard.take()
+        {
+            let _ = killer.kill();
+            kill_process_group(pid);
+        }
+    };
+
     tokio::select! {
-        _ = cancel.cancelled() => Err(RagoError::Cancelled),
-        _ = tokio::time::sleep(timeout) => Ok(SandboxExecOutput {
-            exit_code: -1,
-            stdout: String::new(),
-            stderr: "PTY command timed out".to_string(),
-            timed_out: true,
-            backend: format!("{backend_name}+pty"),
-        }),
+        _ = cancel.cancelled() => {
+            terminate_pty(&killer_slot);
+            Err(RagoError::Cancelled)
+        }
+        _ = tokio::time::sleep(timeout) => {
+            terminate_pty(&killer_slot);
+            Ok(SandboxExecOutput {
+                exit_code: -1,
+                stdout: String::new(),
+                stderr: "PTY command timed out".to_string(),
+                timed_out: true,
+                backend: format!("{backend_name}+pty"),
+            })
+        }
         res = task => res.map_err(|e| RagoError::Internal(format!("PTY task panicked: {e}")))?,
     }
 }

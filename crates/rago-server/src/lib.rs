@@ -23,6 +23,6 @@ pub use registry::{AgentBuilderFn, AgentRegistry, RegisteredAgent};
 pub use routes::{
     AgentSummary, ApiError, AppState, ApproveDecisionDto, ApproveRunRequest, CreateRunRequest,
     CreateRunResponse, ErasureResponse, ErrorBody, GatewayApprovalRequest, GatewayWebhookRequest,
-    HealthResponse, build_router, sign_gateway_payload,
+    HealthResponse, build_router, sign_gateway_payload, sign_gateway_payload_v2,
 };
 pub use telemetry::{TelemetryGuard, init_telemetry};

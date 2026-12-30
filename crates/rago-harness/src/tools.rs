@@ -30,6 +30,8 @@ pub struct HarnessContext {
     pub spill_dir: PathBuf,
     pub max_output_bytes: usize,
     pub default_timeout: Duration,
+    /// Hard upper ceiling on per-command timeout requested by the model (#55).
+    pub max_timeout: Duration,
     pub network_allowed: bool,
     pub shell_policy: Option<PolicyGate>,
 }
@@ -45,6 +47,7 @@ impl HarnessContext {
             spill_dir,
             max_output_bytes: 16 * 1024,
             default_timeout: Duration::from_secs(30),
+            max_timeout: Duration::from_secs(300),
             network_allowed: false,
             shell_policy: None,
         })
@@ -62,6 +65,15 @@ impl HarnessContext {
 
     pub fn with_default_timeout(mut self, timeout: Duration) -> Self {
         self.default_timeout = timeout;
+        if timeout > self.max_timeout {
+            self.max_timeout = timeout;
+        }
+        self
+    }
+
+    /// Sets the hard maximum timeout ceiling any model call to `exec_command` can request (#55).
+    pub fn with_max_timeout(mut self, max_timeout: Duration) -> Self {
+        self.max_timeout = max_timeout.max(Duration::from_secs(1));
         self
     }
 
@@ -542,10 +554,12 @@ impl Tool for ExecCommandTool {
             None => self.0.jail.root().to_path_buf(),
         };
 
+        // #55: Clamp model-supplied timeout strictly to `self.0.max_timeout` ceiling!
         let timeout = parsed
             .timeout_secs
             .map(Duration::from_secs)
-            .unwrap_or(self.0.default_timeout);
+            .unwrap_or(self.0.default_timeout)
+            .min(self.0.max_timeout);
 
         let spec = SandboxExecSpec {
             workspace_root: self.0.jail.root().to_path_buf(),
@@ -557,9 +571,14 @@ impl Tool for ExecCommandTool {
             use_pty: parsed.use_pty.unwrap_or(false),
         };
 
-        // 3. Background job vs synchronous execution.
+        // 3. Background job (linked to `ctx.cancel` so cancelling the run kills the job — #56)
+        // vs synchronous execution.
         if parsed.background.unwrap_or(false) {
-            let job_id = self.0.jobs.spawn_job(Arc::clone(&self.0.sandbox), spec)?;
+            let job_id = self.0.jobs.spawn_job_linked(
+                Arc::clone(&self.0.sandbox),
+                spec,
+                ctx.cancel.clone(),
+            )?;
             return Ok(ToolOutput::ok(
                 json!({ "job_id": job_id, "status": "running" }).to_string(),
             ));

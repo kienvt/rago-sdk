@@ -62,6 +62,8 @@ pub struct AppState {
     run_ttl: Duration,
     max_retained_runs: usize,
     runs: Arc<RwLock<BTreeMap<String, ActiveRunHandle>>>,
+    /// Bounded nonce replay cache (`channel_id:nonce -> unix_ts`) protecting webhook endpoints (S18).
+    webhook_nonces: Arc<RwLock<std::collections::HashMap<String, i64>>>,
 }
 
 #[derive(Clone)]
@@ -92,6 +94,7 @@ impl AppState {
             run_ttl: DEFAULT_RUN_TTL,
             max_retained_runs: DEFAULT_MAX_RETAINED_RUNS,
             runs: Arc::new(RwLock::new(BTreeMap::new())),
+            webhook_nonces: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -1584,7 +1587,14 @@ pub(crate) async fn gateway_webhook_bridge(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<CreateRunResponse>, ApiError> {
-    verify_gateway_hmac(&state.gateway_bridge, &channel_id, &headers, &body)?;
+    verify_gateway_hmac(
+        &state.gateway_bridge,
+        &state.webhook_nonces,
+        &channel_id,
+        &headers,
+        &body,
+    )
+    .await?;
     let req: GatewayWebhookRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_PAYLOAD", e.to_string()))?;
 
@@ -1640,7 +1650,14 @@ pub(crate) async fn gateway_approval_bridge(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Json<CreateRunResponse>, ApiError> {
-    verify_gateway_hmac(&state.gateway_bridge, &channel_id, &headers, &body)?;
+    verify_gateway_hmac(
+        &state.gateway_bridge,
+        &state.webhook_nonces,
+        &channel_id,
+        &headers,
+        &body,
+    )
+    .await?;
     let req: GatewayApprovalRequest = serde_json::from_slice(&body)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_PAYLOAD", e.to_string()))?;
 
@@ -1668,7 +1685,7 @@ pub(crate) async fn gateway_approval_bridge(
     }))
 }
 
-/// Computes hex-encoded HMAC-SHA256 signature for external gateway bridge payloads.
+/// Computes hex-encoded HMAC-SHA256 signature over raw payload bytes (legacy v1).
 pub fn sign_gateway_payload(secret: &str, payload: &[u8]) -> Result<String, RagoError> {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
         .map_err(|_| RagoError::Internal("invalid HMAC secret key".to_string()))?;
@@ -1676,8 +1693,26 @@ pub fn sign_gateway_payload(secret: &str, payload: &[u8]) -> Result<String, Rago
     Ok(hex::encode(mac.finalize().into_bytes()))
 }
 
-fn verify_gateway_hmac(
+/// Computes replay-protected HMAC-SHA256 signature over `"{timestamp}.{nonce}.{payload}"` (S18).
+pub fn sign_gateway_payload_v2(
+    secret: &str,
+    timestamp: i64,
+    nonce: &str,
+    payload: &[u8],
+) -> Result<String, RagoError> {
+    let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
+        .map_err(|_| RagoError::Internal("invalid HMAC secret key".to_string()))?;
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(nonce.as_bytes());
+    mac.update(b".");
+    mac.update(payload);
+    Ok(hex::encode(mac.finalize().into_bytes()))
+}
+
+async fn verify_gateway_hmac(
     cfg: &GatewayBridgeConfig,
+    nonce_cache: &RwLock<std::collections::HashMap<String, i64>>,
     channel_id: &str,
     headers: &HeaderMap,
     body: &[u8],
@@ -1708,21 +1743,96 @@ fn verify_gateway_hmac(
         )
     })?;
 
-    let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| {
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "HMAC_ERROR",
-            "failed initializing HMAC verifier",
-        )
-    })?;
-    mac.update(body);
-    mac.verify_slice(&provided).map_err(|_| {
-        ApiError::new(
+    let ts_hdr = headers
+        .get("x-rago-timestamp")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let nonce_hdr = headers
+        .get("x-rago-nonce")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    match (ts_hdr, nonce_hdr) {
+        (Some(ts_raw), Some(nonce)) => {
+            let ts: i64 = ts_raw.parse().map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "INVALID_TIMESTAMP",
+                    "malformed X-Rago-Timestamp header",
+                )
+            })?;
+            let now = chrono::Utc::now().timestamp();
+            let skew = cfg.max_timestamp_skew_secs.max(1);
+            if (now - ts).abs() > skew {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "EXPIRED_TIMESTAMP",
+                    "webhook timestamp outside allowed replay window",
+                ));
+            }
+
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "HMAC_ERROR",
+                    "failed initializing HMAC verifier",
+                )
+            })?;
+            mac.update(ts_raw.as_bytes());
+            mac.update(b".");
+            mac.update(nonce.as_bytes());
+            mac.update(b".");
+            mac.update(body);
+            mac.verify_slice(&provided).map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "INVALID_SIGNATURE",
+                    "gateway HMAC signature verification failed",
+                )
+            })?;
+
+            // S18: Atomically check & record `(channel_id, nonce)` so replayed webhooks fail closed!
+            let replay_key = format!("{channel_id}:{nonce}");
+            let mut guard = nonce_cache.write().await;
+            if guard.len() > 8192 {
+                guard.retain(|_, seen_ts| (now - *seen_ts).abs() <= skew);
+            }
+            if let Some(prev_ts) = guard.get(&replay_key)
+                && (now - *prev_ts).abs() <= skew
+            {
+                return Err(ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "REPLAY_DETECTED",
+                    "webhook nonce already used",
+                ));
+            }
+            guard.insert(replay_key, now);
+            Ok(())
+        }
+        (None, None) if cfg.allow_legacy_body_only_hmac => {
+            let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|_| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "HMAC_ERROR",
+                    "failed initializing HMAC verifier",
+                )
+            })?;
+            mac.update(body);
+            mac.verify_slice(&provided).map_err(|_| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "INVALID_SIGNATURE",
+                    "gateway HMAC signature verification failed",
+                )
+            })
+        }
+        _ => Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
-            "INVALID_SIGNATURE",
-            "gateway HMAC signature verification failed",
-        )
-    })
+            "MISSING_REPLAY_HEADERS",
+            "missing required X-Rago-Timestamp and X-Rago-Nonce headers",
+        )),
+    }
 }
 
 fn authenticate_or_401(
