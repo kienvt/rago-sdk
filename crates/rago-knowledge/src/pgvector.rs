@@ -325,6 +325,26 @@ impl VectorStore for PgVectorStore {
         Ok(res.rows_affected())
     }
 
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError> {
+        let sql = format!(
+            "DELETE FROM {} WHERE doc_id = $1 AND metadata->>'tenant_id' = $2",
+            self.table_name
+        );
+        let res = sqlx::query(AssertSqlSafe(sql))
+            .bind(doc_id)
+            .bind(tenant_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| {
+                RagoError::Storage(format!("pgvector delete_by_doc_for_tenant failed: {e}"))
+            })?;
+        Ok(res.rows_affected())
+    }
+
     async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
         let sql = format!("DELETE FROM {} WHERE doc_id = $1", self.table_name);
         let res = sqlx::query(AssertSqlSafe(sql))

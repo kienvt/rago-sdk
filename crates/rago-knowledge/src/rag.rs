@@ -12,7 +12,9 @@ use serde_json::json;
 
 use crate::chunker::{Document, StructuralChunker};
 use crate::engine::DefaultTenantRagFilter;
-use crate::store::{SearchHit, VectorRecord, VectorStore};
+use crate::store::{
+    SearchHit, VectorRecord, VectorStore, scope_doc_id_for_tenant, unscope_doc_id_for_tenant,
+};
 
 /// Unified Knowledge Base coordinating structural chunking, embeddings, `VectorStore`,
 /// and mandatory Pre-Filtered `RagFilterHook`.
@@ -55,6 +57,16 @@ impl KnowledgeBase {
             .metadata
             .entry("tenant_id".to_string())
             .or_insert_with(|| json!("default"));
+        // S36: `delete_by_doc` and chunk IDs are keyed by document ID alone, so the ID itself has
+        // to tell tenants apart. Already scoped IDs (from `rago-server`) are kept as they are.
+        let tenant_id = normalized_doc
+            .metadata
+            .get("tenant_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("default")
+            .to_string();
+        let raw_id = unscope_doc_id_for_tenant(&tenant_id, &doc.id);
+        normalized_doc.id = scope_doc_id_for_tenant(&tenant_id, &raw_id);
         let chunks = self.chunker.chunk(&normalized_doc);
         if chunks.is_empty() {
             return Ok(0);
@@ -81,7 +93,15 @@ impl KnowledgeBase {
         let count = records.len();
         // #115: Remove any previous chunks of this document before upserting so re-ingesting
         // a shorter or edited version never leaves stale trailing chunks behind.
-        let _ = self.store.delete_by_doc(&normalized_doc.id).await?;
+        self.store
+            .delete_by_doc_for_tenant(&tenant_id, &normalized_doc.id)
+            .await?;
+        if raw_id != normalized_doc.id {
+            // Copy written under the unscoped ID by v0.4.0 or earlier.
+            self.store
+                .delete_by_doc_for_tenant(&tenant_id, &raw_id)
+                .await?;
+        }
         self.store.upsert(records).await?;
         Ok(count)
     }
@@ -101,7 +121,17 @@ impl KnowledgeBase {
         let query_vec = vecs.into_iter().next().ok_or_else(|| {
             RagoError::Internal("embedder returned empty vector list".to_string())
         })?;
-        self.store.search(&query_vec, query.top_k, &filter).await
+        let mut hits = self.store.search(&query_vec, query.top_k, &filter).await?;
+        for hit in &mut hits {
+            let owner = hit
+                .metadata
+                .get("tenant_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("default");
+            hit.doc_id = unscope_doc_id_for_tenant(owner, &hit.doc_id);
+            hit.id = unscope_doc_id_for_tenant(owner, &hit.id);
+        }
+        Ok(hits)
     }
 }
 

@@ -2,7 +2,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use rago_core::{ContentPart, Message, Model, ModelRequest, RagoError, Role};
+use rago_core::{ContentPart, Message, Model, ModelRequest, ModelSpec, RagoError, Role};
 
 /// Default threshold (bytes) above which stale tool results are pruned to save prompt tokens.
 pub const DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES: usize = 512;
@@ -141,12 +141,15 @@ pub(crate) fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     i
 }
 
-/// Default token-lean compactor combining two passes:
-/// 1. **Stale Tool-Result Pruning:** shrinks large `ToolResult` payloads older than
-///    `prune_protect_recent_messages` to a compact UTF-8 preview, saving 40–70% prompt tokens
-///    in multi-turn tool loops even before hitting the full context limit.
-/// 2. **Sliding-Window Compaction:** when estimated tokens still exceed `max_context_tokens`,
-///    preserves the opening user message and the most recent `keep_recent_messages`.
+/// Default compactor. It leaves the conversation alone until the estimate exceeds
+/// `max_context_tokens`, then stops at the first step that makes it fit (#145):
+/// 1. Shrink large tool results that belong to earlier questions.
+/// 2. Shrink the oldest tool results of the current question, one at a time.
+/// 3. Drop the middle of the conversation, keeping the opening message, the current question and
+///    the most recent `keep_recent_messages`.
+///
+/// `with_tool_result_pruning` switches step 1 to eager mode, which trades answer quality for fewer
+/// prompt tokens.
 #[derive(Debug, Clone, Copy)]
 pub struct SlidingWindowCompactor {
     pub max_context_tokens: usize,
@@ -154,6 +157,9 @@ pub struct SlidingWindowCompactor {
     pub prune_protect_recent_messages: usize,
     pub tool_result_prune_threshold_bytes: usize,
     pub tool_result_prune_preview_bytes: usize,
+    /// Shrinks every large result older than `prune_protect_recent_messages` on each turn, even
+    /// when the conversation fits and even if the current question still needs it.
+    pub eager_tool_result_pruning: bool,
 }
 
 impl Default for SlidingWindowCompactor {
@@ -164,6 +170,7 @@ impl Default for SlidingWindowCompactor {
             prune_protect_recent_messages: DEFAULT_PRUNE_PROTECT_RECENT_MESSAGES,
             tool_result_prune_threshold_bytes: DEFAULT_TOOL_PRUNE_THRESHOLD_BYTES,
             tool_result_prune_preview_bytes: DEFAULT_TOOL_PRUNE_PREVIEW_BYTES,
+            eager_tool_result_pruning: false,
         }
     }
 }
@@ -177,6 +184,7 @@ impl SlidingWindowCompactor {
         }
     }
 
+    /// Enables eager pruning. See [`Self::eager_tool_result_pruning`].
     pub fn with_tool_result_pruning(
         mut self,
         protect_recent_messages: usize,
@@ -186,7 +194,25 @@ impl SlidingWindowCompactor {
         self.prune_protect_recent_messages = protect_recent_messages;
         self.tool_result_prune_threshold_bytes = threshold_bytes;
         self.tool_result_prune_preview_bytes = preview_bytes;
+        self.eager_tool_result_pruning = true;
         self
+    }
+
+    /// Sizes the limit for a model with `context_window_tokens` set: the window minus the room its
+    /// answer needs, minus `prompt_tokens` (instructions and tool schemas), minus 10% because token
+    /// counts are estimates (#151). Returns `None` when the window is not configured.
+    pub fn for_model(model: &ModelSpec, prompt_tokens: usize) -> Option<Self> {
+        const MIN_CONTEXT_TOKENS: usize = 1_024;
+        let window = usize::try_from(model.context_window_tokens?).unwrap_or(usize::MAX);
+        let answer = model.max_output_tokens.map_or_else(
+            || (window / 4).min(8_192),
+            |n| usize::try_from(n).unwrap_or(usize::MAX),
+        );
+        let usable = window.saturating_sub(answer).saturating_sub(prompt_tokens);
+        Some(Self {
+            max_context_tokens: (usable - usable / 10).max(MIN_CONTEXT_TOKENS),
+            ..Self::default()
+        })
     }
 
     pub fn estimate_tokens(messages: &[Message]) -> usize {
@@ -200,6 +226,7 @@ impl SlidingWindowCompactor {
                         ContentPart::Text { text } | ContentPart::Thinking { text, .. } => {
                             text.chars().count()
                         }
+                        ContentPart::RedactedThinking { data } => data.len(),
                         ContentPart::Image { .. } => 256,
                         ContentPart::File { filename, .. } => filename.chars().count() + 128,
                         ContentPart::ToolCall(tc) => {
@@ -218,37 +245,89 @@ impl SlidingWindowCompactor {
         if self.tool_result_prune_threshold_bytes == 0 {
             return;
         }
-        let cutoff = messages
+        let protected_from = messages
             .len()
             .saturating_sub(self.prune_protect_recent_messages);
-        if cutoff == 0 {
+        if self.eager_tool_result_pruning {
+            for msg in &mut messages[..protected_from] {
+                self.prune_message(msg);
+            }
             return;
         }
-        for msg in &mut messages[..cutoff] {
-            for part in &mut msg.content {
-                if let ContentPart::ToolResult { output, .. } = part
-                    && output.len() > self.tool_result_prune_threshold_bytes
-                    && !output.ends_with("tokens]")
-                {
-                    let original_bytes = output.len();
-                    let cut = floor_char_boundary(output, self.tool_result_prune_preview_bytes);
-                    let preview = &output[..cut];
-                    let omitted = original_bytes.saturating_sub(cut);
-                    *output = format!(
-                        "{preview}\n[... pruned {omitted} bytes from earlier tool result to save context tokens]"
-                    );
-                }
+        let mut excess = Self::estimate_tokens(messages).saturating_sub(self.max_context_tokens);
+        if excess == 0 {
+            return;
+        }
+        let question = last_user_index(messages).unwrap_or(0);
+        for msg in &mut messages[..question] {
+            excess = excess.saturating_sub(self.prune_message(msg));
+        }
+        for msg in &mut messages[question.min(protected_from)..protected_from] {
+            if excess == 0 {
+                return;
             }
+            excess = excess.saturating_sub(self.prune_message(msg));
         }
     }
+
+    /// Shrinks the large tool results of one message and returns the estimated tokens saved.
+    fn prune_message(&self, msg: &mut Message) -> usize {
+        let mut saved_chars = 0usize;
+        for part in &mut msg.content {
+            if let ContentPart::ToolResult { output, .. } = part
+                && output.len() > self.tool_result_prune_threshold_bytes
+                && !output.ends_with("tokens]")
+            {
+                let chars_before = output.chars().count();
+                let cut = floor_char_boundary(output, self.tool_result_prune_preview_bytes);
+                let omitted = output.len().saturating_sub(cut);
+                *output = format!(
+                    "{}\n[... pruned {omitted} bytes from earlier tool result to save context tokens]",
+                    &output[..cut]
+                );
+                saved_chars += chars_before.saturating_sub(output.chars().count());
+            }
+        }
+        saved_chars / 3
+    }
+
+    /// Replaces the middle of the conversation with `summary`, never losing the current question.
+    fn drop_middle(messages: &mut Vec<Message>, drop_end: usize, summary: Message) {
+        let mut kept = vec![summary];
+        if let Some(question) = last_user_index(messages)
+            && (1..drop_end).contains(&question)
+        {
+            kept.push(messages[question].clone());
+        }
+        messages.splice(1..drop_end, kept);
+        normalize_tool_history(messages);
+    }
+}
+
+/// Keeps the last `turns` questions together with everything that followed them (#137).
+pub(crate) fn keep_last_turns(messages: &mut Vec<Message>, turns: usize) {
+    if turns == 0 {
+        messages.clear();
+        return;
+    }
+    let start = messages
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, m)| m.role == Role::User)
+        .nth(turns - 1)
+        .map_or(0, |(idx, _)| idx);
+    messages.drain(..start);
+}
+
+fn last_user_index(messages: &[Message]) -> Option<usize> {
+    messages.iter().rposition(|m| m.role == Role::User)
 }
 
 impl ContextCompactor for SlidingWindowCompactor {
     fn compact(&self, messages: &mut Vec<Message>) {
-        // Pass 1: Prune stale, oversized ToolResult payloads first (works even on short histories).
         self.prune_stale_tool_results(messages);
 
-        // Pass 2: Sliding-window drop if estimated tokens still exceed context budget.
         if messages.len() <= self.keep_recent_messages + 1 {
             return;
         }
@@ -268,8 +347,7 @@ impl ContextCompactor for SlidingWindowCompactor {
         let summary_msg = Message::assistant(format!(
             "[Context compacted: {dropped_count} earlier messages omitted to stay within context window.]"
         ));
-        messages.splice(1..drop_end, std::iter::once(summary_msg));
-        normalize_tool_history(messages);
+        Self::drop_middle(messages, drop_end, summary_msg);
     }
 }
 
@@ -358,8 +436,7 @@ impl AsyncContextCompactor for LlmSummarizationCompactor {
                     drop_end - 1,
                     resp.text.trim()
                 ));
-                messages.splice(1..drop_end, std::iter::once(summary_msg));
-                normalize_tool_history(messages);
+                SlidingWindowCompactor::drop_middle(messages, drop_end, summary_msg);
             }
             _ => {
                 self.fallback.compact(messages);
@@ -371,6 +448,8 @@ impl AsyncContextCompactor for LlmSummarizationCompactor {
 
 #[cfg(test)]
 mod tests {
+    use rago_core::ToolCallRequest;
+
     use super::*;
 
     #[test]
@@ -383,6 +462,57 @@ mod tests {
         compactor.compact(&mut msgs);
         assert_eq!(msgs.len(), 4); // first + summary + 2 recent
         assert!(msgs[1].text_content().contains("Context compacted"));
+    }
+
+    fn tool_turn(i: usize, output: &str) -> [Message; 2] {
+        let id = format!("c{i}");
+        [
+            Message::assistant_with_parts(vec![ContentPart::ToolCall(ToolCallRequest {
+                call_id: id.clone(),
+                name: "q".into(),
+                arguments: serde_json::json!({}),
+            })]),
+            Message::tool_result(id, output, false),
+        ]
+    }
+
+    #[test]
+    fn results_the_current_question_needs_survive_while_there_is_room() {
+        let data = "x".repeat(3_000);
+        let mut msgs = vec![Message::user("so sánh")];
+        (0..5).for_each(|i| msgs.extend(tool_turn(i, &data)));
+        let before = msgs.clone();
+        SlidingWindowCompactor::default().compact(&mut msgs);
+        assert_eq!(msgs, before);
+    }
+
+    #[test]
+    fn earlier_questions_are_pruned_before_the_current_one() {
+        let data = "x".repeat(3_000);
+        let mut msgs = vec![Message::user("câu cũ")];
+        (0..3).for_each(|i| msgs.extend(tool_turn(i, &data)));
+        msgs.push(Message::user("câu mới"));
+        (3..6).for_each(|i| msgs.extend(tool_turn(i, &data)));
+        let full = |m: &[Message]| format!("{m:?}").matches(&data).count();
+
+        // Old results are enough to get under the limit.
+        let mut fits = msgs.clone();
+        SlidingWindowCompactor::new(4_000, 12).compact(&mut fits);
+        assert_eq!(full(&fits), 3);
+
+        // Not enough: the oldest result of the current question goes too, the latest stay.
+        SlidingWindowCompactor::new(2_600, 12).compact(&mut msgs);
+        assert_eq!(full(&msgs), 2);
+    }
+
+    #[test]
+    fn the_current_question_is_never_dropped() {
+        let mut msgs = vec![Message::user("câu cũ"), Message::assistant("ok")];
+        msgs.push(Message::user("CÂU ĐANG HỎI"));
+        (0..12).for_each(|i| msgs.extend(tool_turn(i, &"y".repeat(400))));
+        SlidingWindowCompactor::new(500, 6).compact(&mut msgs);
+        assert!(msgs.len() < 12);
+        assert!(msgs.iter().any(|m| m.text_content() == "CÂU ĐANG HỎI"));
     }
 
     #[test]

@@ -10,8 +10,8 @@ use rago_core::{
 use serde_json::{Value, json};
 use uuid::Uuid;
 
-use crate::events::{AgUiEvent, ReasoningEventMode};
-use crate::types::{AgUiMessage, AgUiResume, AgUiRole, AgUiTool, RunAgentInput};
+use crate::events::{AgUiEvent, AgUiInterrupt, AgUiRunOutcome, ReasoningEventMode};
+use crate::types::{AgUiMessage, AgUiResume, AgUiResumeStatus, AgUiRole, AgUiTool, RunAgentInput};
 
 /// Open, transport-agnostic resolver selecting (or constructing on-the-fly) the target
 /// `rago_core::Member` (`Agent`, `Team`, `Nested Team`, or custom `Member`) for an AG-UI run.
@@ -123,12 +123,7 @@ impl AgUiAdapter {
 
         // #94: Support native AG-UI 1.0 HITL interrupt resume via `input.resume`
         // (or `input.forwardedProps.resume` fallback).
-        let resume_req = input.resume.clone().or_else(|| {
-            input
-                .forwarded_props
-                .get("resume")
-                .and_then(|v| serde_json::from_value::<AgUiResume>(v.clone()).ok())
-        });
+        let resume_req = resolve_resume_entry(&input)?;
 
         let raw_stream = if let Some(resume) = resume_req {
             let checkpoint_id = resume
@@ -148,7 +143,7 @@ impl AgUiAdapter {
                     )
                 })?
                 .to_string();
-            let decision = extract_resume_decision(&resume.payload);
+            let decision = extract_resume_decision(&resume)?;
             let feedback = resume
                 .payload
                 .get("feedback")
@@ -171,28 +166,66 @@ impl AgUiAdapter {
     }
 }
 
-fn extract_resume_decision(payload: &Value) -> String {
-    if let Some(b) = payload.as_bool() {
-        return if b { "approve_once" } else { "deny" }.to_string();
+/// Selects the `ResumeEntry` to act on. A paused run raises exactly one interrupt at a time, so
+/// answering several at once is rejected instead of silently ignoring all but the first (#116).
+fn resolve_resume_entry(input: &RunAgentInput) -> Result<Option<AgUiResume>, RagoError> {
+    let mut entries = match &input.resume {
+        Some(entries) => entries.clone(),
+        None => match input.forwarded_props.get("resume") {
+            None | Some(Value::Null) => return Ok(None),
+            Some(Value::Array(items)) => items
+                .iter()
+                .map(|item| serde_json::from_value(item.clone()))
+                .collect::<Result<_, _>>()
+                .map_err(|e| RagoError::InvalidSpec(format!("invalid AG-UI resume entry: {e}")))?,
+            Some(other) => {
+                vec![serde_json::from_value(other.clone()).map_err(|e| {
+                    RagoError::InvalidSpec(format!("invalid AG-UI resume entry: {e}"))
+                })?]
+            }
+        },
+    };
+    if entries.len() > 1 {
+        return Err(RagoError::InvalidSpec(
+            "AG-UI resume must answer one interrupt at a time".to_string(),
+        ));
     }
-    if let Some(s) = payload.as_str() {
-        return normalize_decision_str(s);
-    }
-    if let Some(s) = payload.get("decision").and_then(Value::as_str) {
-        return normalize_decision_str(s);
-    }
-    if let Some(b) = payload.get("approved").and_then(Value::as_bool) {
-        return if b { "approve_once" } else { "deny" }.to_string();
-    }
-    "approve_once".to_string()
+    Ok(entries.pop())
 }
 
-fn normalize_decision_str(raw: &str) -> String {
+/// Maps a `ResumeEntry` to an approval decision. Anything that is not an explicit approval is
+/// either a denial or an error, never an approval (S34).
+fn extract_resume_decision(resume: &AgUiResume) -> Result<String, RagoError> {
+    if resume.status == Some(AgUiResumeStatus::Cancelled) {
+        return Ok("deny".to_string());
+    }
+    let payload = &resume.payload;
+    let answer = match payload {
+        Value::Object(map) => ["decision", "approved", "approve"]
+            .iter()
+            .find_map(|key| map.get(*key)),
+        other => Some(other),
+    };
+    let decision = match answer {
+        Some(Value::Bool(true)) => Some("approve_once"),
+        Some(Value::Bool(false)) => Some("deny"),
+        Some(Value::String(raw)) => normalize_decision_str(raw),
+        _ => None,
+    };
+    decision.map(str::to_string).ok_or_else(|| {
+        RagoError::InvalidSpec(
+            "AG-UI resume payload has no recognizable decision; send {\"decision\": \"approve_once\" | \"approve_session\" | \"deny\"} or {\"approved\": true | false}"
+                .to_string(),
+        )
+    })
+}
+
+fn normalize_decision_str(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "approve" | "approved" | "approve_once" | "allow" | "yes" => "approve_once".to_string(),
-        "approve_session" | "allow_session" | "always" => "approve_session".to_string(),
-        "deny" | "denied" | "reject" | "rejected" | "no" => "deny".to_string(),
-        other => other.to_string(),
+        "approve" | "approved" | "approve_once" | "allow" | "yes" | "true" => Some("approve_once"),
+        "approve_session" | "allow_session" | "always" => Some("approve_session"),
+        "deny" | "denied" | "reject" | "rejected" | "no" | "false" => Some("deny"),
+        _ => None,
     }
 }
 
@@ -313,7 +346,7 @@ pub fn agui_input_to_rago_input(input: &RunAgentInput) -> RunInput {
     // `Assistant`, keep the full ordered transcript in `RunInput::from_messages(...)`.
     let ends_with_user = matches!(llm_messages.last(), Some(m) if m.role == AgUiRole::User);
 
-    if ends_with_user {
+    let run_input = if ends_with_user {
         let split_at = llm_messages.len().saturating_sub(1);
         let history: Vec<Message> = llm_messages[..split_at]
             .iter()
@@ -357,7 +390,9 @@ pub fn agui_input_to_rago_input(input: &RunAgentInput) -> RunInput {
             );
         }
         RunInput::from_messages(all_msgs).with_frontend_tools(frontend_tools)
-    }
+    };
+    // #129, #130, #144: the transcript is supplied by the client, so the runtime must not trust it.
+    run_input.with_client_history(true)
 }
 
 /// Stateful finite-state machine converting `rago_core::RunEvent` into a strictly valid
@@ -490,6 +525,9 @@ impl AgUiEventTranslator {
                 if !run_id.is_empty() {
                     self.run_id = run_id;
                 }
+                self.ensure_started(&mut out);
+            }
+            RunEvent::ThinkingDelta { .. } if self.reasoning_mode == ReasoningEventMode::Hidden => {
                 self.ensure_started(&mut out);
             }
             RunEvent::ThinkingDelta { text } => {
@@ -822,12 +860,18 @@ impl AgUiEventTranslator {
                         "status": "paused_approval_required",
                         "checkpointId": checkpoint_id
                     })),
-                    outcome: Some("interrupt".to_string()),
-                    interrupt: Some(json!({
-                        "id": checkpoint_id,
-                        "reason": "approval_required",
-                        "payload": interrupt_payload
-                    })),
+                    outcome: Some(AgUiRunOutcome::Interrupt {
+                        interrupts: vec![AgUiInterrupt {
+                            message: interrupt_payload
+                                .get("summary")
+                                .and_then(Value::as_str)
+                                .map(str::to_string),
+                            id: checkpoint_id,
+                            reason: "approval_required".to_string(),
+                            tool_call_id: None,
+                            metadata: Some(interrupt_payload),
+                        }],
+                    }),
                     timestamp: Some(AgUiEvent::now_ms()),
                 });
             }
@@ -891,8 +935,7 @@ impl AgUiEventTranslator {
                     thread_id: self.thread_id.clone(),
                     run_id: self.run_id.clone(),
                     result: Some(result_obj),
-                    outcome: Some("success".to_string()),
-                    interrupt: None,
+                    outcome: Some(AgUiRunOutcome::Success),
                     timestamp: Some(AgUiEvent::now_ms()),
                 });
             }
@@ -928,8 +971,7 @@ impl AgUiEventTranslator {
                 thread_id: self.thread_id.clone(),
                 run_id: self.run_id.clone(),
                 result: None,
-                outcome: Some("success".to_string()),
-                interrupt: None,
+                outcome: Some(AgUiRunOutcome::Success),
                 timestamp: Some(AgUiEvent::now_ms()),
             });
         }

@@ -54,7 +54,8 @@ if let Some(dieu_18) = outline.find_node("dieu-18") {
 
 ### 2.2 `DocumentLoader` & `LoaderRegistry`
 - Built-in pure-Rust (zero bloat): `MarkdownLoader`, `PlainTextLoader`, `HtmlLoader`, `JsonCsvLoader` (chuyển bảng CSV/JSON thành Markdown table).
-- Mở rộng PDF / DOCX / OCR: implement `ExternalTextExtractor` và bọc bằng `OcrLoaderBridge::new(vec!["pdf", "docx"], extractor)` rồi đăng ký vào `LoaderRegistry`.
+- Feature `office`: `DocxLoader` (Word) và `SpreadsheetLoader` (`.xlsx`, `.xls`, `.ods`), tự có trong `LoaderRegistry::with_defaults()`.
+- Mở rộng PDF / OCR: implement `ExternalTextExtractor` và bọc bằng `OcrLoaderBridge::new(vec!["pdf"], extractor)` rồi đăng ký vào `LoaderRegistry`.
 
 ---
 

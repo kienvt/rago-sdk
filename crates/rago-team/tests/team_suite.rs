@@ -320,6 +320,7 @@ async fn budget_inheritance_prevents_sub_agent_from_exceeding_parent_budget() {
             max_tokens: 50_000,
             max_cost_usd: 10.0,
             max_parallel_tools: 4,
+            ..Default::default()
         },
     );
 
@@ -335,6 +336,7 @@ async fn budget_inheritance_prevents_sub_agent_from_exceeding_parent_budget() {
         max_tokens: 100,
         max_cost_usd: 1.0,
         max_parallel_tools: 4,
+        ..Default::default()
     });
 
     let err = team

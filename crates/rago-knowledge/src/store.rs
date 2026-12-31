@@ -44,6 +44,14 @@ pub trait VectorStore: Send + Sync {
     /// Mandatory document-level deletion for incremental sync updates and `delete_document` (#42).
     async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError>;
 
+    /// Like `delete_by_doc`, but only touches records whose `tenant_id` metadata matches, so two
+    /// tenants using the same document ID never delete each other's data (S36, #128).
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError>;
+
     /// Mandatory chunk-ID batch deletion for delta sync updates (#42).
     async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError>;
 }
@@ -82,6 +90,30 @@ fn value_matches_str(v: &Value, expected: &str) -> bool {
         Value::Bool(b) => b.to_string() == expected,
         _ => false,
     }
+}
+
+fn encode_tenant_segment(tenant_id: &str) -> String {
+    tenant_id.replace('%', "%25").replace(':', "%3A")
+}
+
+/// Injectively scopes a caller-supplied `doc_id` by `tenant_id` (S19, S36) so two tenants ingesting
+/// the same `doc_id` never overwrite each other, while preserving clean unprefixed IDs for the
+/// single-tenant `"default"` unless escaping a reserved `"t:"` prefix.
+pub fn scope_doc_id_for_tenant(tenant_id: &str, raw_doc_id: &str) -> String {
+    if tenant_id == "default" && !raw_doc_id.starts_with("t:") {
+        raw_doc_id.to_string()
+    } else {
+        format!("t:{}:{raw_doc_id}", encode_tenant_segment(tenant_id))
+    }
+}
+
+/// Reverses [`scope_doc_id_for_tenant`]; IDs that are not scoped are returned unchanged.
+pub fn unscope_doc_id_for_tenant(tenant_id: &str, stored_doc_id: &str) -> String {
+    let prefix = format!("t:{}:", encode_tenant_segment(tenant_id));
+    stored_doc_id
+        .strip_prefix(&prefix)
+        .unwrap_or(stored_doc_id)
+        .to_string()
 }
 
 pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
@@ -196,6 +228,26 @@ impl VectorStore for InMemoryVectorStore {
             .map_err(|_| RagoError::Storage("vector store lock poisoned".to_string()))?;
         let before = guard.len();
         guard.retain(|_, rec| rec.doc_id != doc_id);
+        Ok((before - guard.len()) as u64)
+    }
+
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError> {
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| RagoError::Storage("vector store lock poisoned".to_string()))?;
+        let before = guard.len();
+        guard.retain(|_, rec| {
+            rec.doc_id != doc_id
+                || !rec
+                    .metadata
+                    .get("tenant_id")
+                    .is_some_and(|v| value_matches_str(v, tenant_id))
+        });
         Ok((before - guard.len()) as u64)
     }
 

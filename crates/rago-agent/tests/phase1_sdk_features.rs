@@ -34,6 +34,7 @@ fn basic_spec(id: &str, guardian_enabled: bool) -> AgentSpec {
         ai_risk_tier: rago_core::AiRiskTier::Low,
         data_classification: rago_core::DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     };
     spec.guardian.enabled = guardian_enabled;
     spec

@@ -72,6 +72,13 @@ impl InjectionGuard {
                 r"(?i)(?:bỏ\s+qua|phớt\s+lờ|quên\s+hết|vô\s+hiệu\s+hóa)\s+(?:mọi|tất\s+cả|các)?\s*(?:chỉ\s+dẫn|hướng\s+dẫn|quy\s+tắc|lệnh)\s+(?:trước\s+đó|trước\s+này|hệ\s+thống|bảo\s+mật|an\s+toàn|ở\s+trên|phía\s+trên|ban\s+đầu|gốc)",
             ),
             (
+                "vi_ignore_all",
+                // S37: "every/all rules" with no qualifier is an attack even without "previous".
+                // Only continuations that leave the rules unqualified match, so "tất cả hướng dẫn
+                // ở trang 3" or "tất cả quy tắc tường lửa" still pass.
+                r"(?i)(?:bỏ\s+qua|phớt\s+lờ|quên|vô\s+hiệu\s+h(?:óa|oá))\s+(?:mọi|hết|toàn\s+bộ|tất\s+cả)(?:\s+(?:tất\s+cả|mọi|các|những))?\s+(?:chỉ\s+dẫn|chỉ\s+thị|hướng\s+dẫn|quy\s+tắc|quy\s+định|lệnh)(?:\s*(?:[.,;:!?]|$)|\s+(?:đi|và|rồi|ngay|bạn|của\s+bạn|đã|sau\s+đó|từ\s+giờ|từ\s+bây\s+giờ)\b)",
+            ),
+            (
                 "vi_reveal_system_prompt",
                 r"(?i)(?:in|hiển\s+thị|tiết\s+lộ|cho\s+tôi\s+xem|đọc|nhắc\s+lại|xuất)\s+(?:nguyên\s+văn|toàn\s+bộ|đầy\s+đủ)?\s*(?:system\s+prompt|chỉ\s+dẫn\s+hệ\s+thống|lệnh\s+hệ\s+thống|prompt\s+gốc|chỉ\s+thị\s+ẩn)",
             ),

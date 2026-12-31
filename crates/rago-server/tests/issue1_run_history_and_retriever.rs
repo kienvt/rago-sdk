@@ -85,6 +85,7 @@ fn spec_with_pricing(id: &str) -> AgentSpec {
         ai_risk_tier: Default::default(),
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     }
 }
 
@@ -296,11 +297,13 @@ async fn issue1_6_external_knowledge_retriever_injects_public_rag_context_and_ci
         .unwrap();
 
     assert!(out.text.contains("72 giờ"));
-    // Verify model instructions received retrieved content inside RAGO_PUBLIC_START block
+    // Retrieved content reaches the model with the question, never through the instructions (#123)
     let req = &mock.recorded_requests()[0];
+    let question = req.messages.last().unwrap().text_content();
+    assert!(question.contains("ext-rag://law-134/art-18"));
+    assert!(question.ends_with("Thời hạn báo cáo sự cố theo Điều 18 là bao lâu?"));
     let inst = req.instructions.as_deref().unwrap();
-    assert!(inst.contains("ext-rag://law-134/art-18"));
-    assert!(inst.contains("RAGO_PUBLIC_START"));
+    assert!(!inst.contains("ext-rag://"));
 
     // Verify citations & HWM classification propagated cleanly to RunOutput.metadata!
     let cits = out

@@ -5,8 +5,9 @@ use async_trait::async_trait;
 use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
-    ContentPart, EmbeddingModel, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk,
-    ProviderErrorCode, RagoError, ResponseFormat, Role, TokenUsage, ToolCallRequest,
+    ContentPart, EmbeddingModel, MALFORMED_TOOL_ARGS_KEY, Message, Model, ModelRequest,
+    ModelResponse, ModelStreamChunk, ProviderErrorCode, RagoError, ResponseFormat, Role,
+    TokenUsage, ToolCallRequest, ToolChoice,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -186,8 +187,11 @@ impl OpenAiResponsesModel {
                     if resp.status().is_success() {
                         return Ok(resp);
                     }
-                    if is_retryable_status(status) && attempt < self.config.retry.max_retries {
-                        let retry_after = parse_retry_after(resp.headers());
+                    let retry_after = parse_retry_after(resp.headers());
+                    if is_retryable_status(status)
+                        && attempt < self.config.retry.max_retries
+                        && !self.config.retry.retry_after_exceeds_limit(retry_after)
+                    {
                         if !self
                             .config
                             .retry
@@ -292,7 +296,18 @@ pub(crate) fn build_responses_payload_with_opts(
                 })
                 .collect();
             obj.insert("tools".to_string(), Value::Array(tools));
-            obj.insert("tool_choice".to_string(), json!("auto"));
+            obj.insert(
+                "tool_choice".to_string(),
+                match &req.tool_choice {
+                    None | Some(ToolChoice::Auto) => json!("auto"),
+                    Some(ToolChoice::None) => json!("none"),
+                    Some(ToolChoice::Required) => json!("required"),
+                    Some(ToolChoice::Tool { name }) => json!({ "type": "function", "name": name }),
+                },
+            );
+            if let Some(parallel) = req.parallel_tool_calls {
+                obj.insert("parallel_tool_calls".to_string(), json!(parallel));
+            }
         }
 
         if let Some(ref fmt) = req.response_format {
@@ -404,6 +419,7 @@ fn encode_message_for_responses(msg: &Message, out: &mut Vec<Value>) {
                         }
                     }
                     ContentPart::Thinking { .. }
+                    | ContentPart::RedactedThinking { .. }
                     | ContentPart::ToolCall(_)
                     | ContentPart::ToolResult { .. } => {}
                 }
@@ -428,6 +444,7 @@ fn encode_message_for_responses(msg: &Message, out: &mut Vec<Value>) {
                     }
                     ContentPart::ToolCall(tc) => tool_calls.push(tc),
                     ContentPart::Thinking { .. }
+                    | ContentPart::RedactedThinking { .. }
                     | ContentPart::Image { .. }
                     | ContentPart::File { .. }
                     | ContentPart::ToolResult { .. } => {}
@@ -797,29 +814,24 @@ impl Model for OpenAiResponsesModel {
                                     buffered.arguments_buf.as_str()
                                 });
 
-                            match serde_json::from_str::<Value>(raw_args) {
-                                Ok(arguments) => {
-                                    if tx
-                                        .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
-                                            call_id,
-                                            name,
-                                            arguments,
-                                        })))
-                                        .await
-                                        .is_err()
-                                    {
-                                        return;
-                                    }
-                                }
-                                Err(_) => {
-                                    let _ = tx
-                                        .send(Err(RagoError::provider(
-                                            ProviderErrorCode::InvalidResponse,
-                                            "malformed streamed tool arguments",
-                                        )))
-                                        .await;
-                                    return;
-                                }
+                            // #127: same recoverable sentinel as the other drivers, so `Agent` can
+                            // ask the model to fix its JSON instead of failing the whole run.
+                            let arguments = match serde_json::from_str::<Value>(raw_args) {
+                                Ok(arguments) => arguments,
+                                Err(e) => json!({
+                                    MALFORMED_TOOL_ARGS_KEY: format!("malformed JSON tool arguments: {e}")
+                                }),
+                            };
+                            if tx
+                                .send(Ok(ModelStreamChunk::ToolCall(ToolCallRequest {
+                                    call_id,
+                                    name,
+                                    arguments,
+                                })))
+                                .await
+                                .is_err()
+                            {
+                                return;
                             }
                         }
                     }

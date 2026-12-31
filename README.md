@@ -59,14 +59,14 @@ flowchart TB
 | **Enterprise** | `enterprise` | `standard` + `provider-openai-compat`, `provider-anthropic`, `provider-gemini`, `agui`, `acp`, `eval`, `postgres`, `pgvector`, `qdrant`, `opensearch`, `milvus`, `neo4j`, `docker-sandbox`, `enterprise-routing`, `enterprise-iam`, `enterprise-audit` | Nền tảng AI doanh nghiệp đa tenant, Hybrid Cloud/On-Prem, SIEM |
 | **Gov-VN** | `gov-vn` | `enterprise` + `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs` | Cơ quan Nhà nước, tổ chức tài chính/y tế tuân thủ pháp luật Việt Nam & Air-Gapped |
 
-Các feature mở rộng độc lập khác: `server` (`rago-server`), `ml-guard` (`ort` `load-dynamic` + `tokenizers 1.0`), `enterprise-routing`, `enterprise-iam`, `enterprise-audit`, `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs`.
+Các feature mở rộng độc lập khác: `server` (`rago-server`), `office` (đọc Word, Excel), `ml-guard` (`ort` `load-dynamic` + `tokenizers 1.0`), `enterprise-routing`, `enterprise-iam`, `enterprise-audit`, `gov-vn-compliance`, `gov-vn-data-sec`, `gov-vn-docs`.
 
 ---
 
 ## Quick Start
 
 ### Yêu cầu môi trường
-- Rust toolchain `>= 1.85` (khuyến nghị bản mới nhất hỗ trợ Edition 2024; cài nhanh qua `./scripts/bootstrap_dev_env.sh`).
+- Rust toolchain `>= 1.94` (khuyến nghị bản mới nhất hỗ trợ Edition 2024; cài nhanh qua `./scripts/bootstrap_dev_env.sh`).
 
 ### 1. Nhúng `rago` SDK vào dự án Rust
 ```toml
@@ -98,9 +98,10 @@ cargo run -p rago-examples --features gov-vn --bin m6_enterprise_gov_demo
 cargo run -p rago-examples --bin p1_sdk_upgrade_demo
 cargo run -p rago-examples --bin p2_hybrid_graph_rag_demo
 cargo run -p rago-examples --bin p3_ecosystem_agui_acp_eval_demo
+cargo run -p rago-examples --bin embed_in_app
 ```
 
-### 4. Kiểm định Toàn bộ Workspace (224 tests + 3 Profiles)
+### 4. Kiểm định Toàn bộ Workspace (test + 3 Profiles)
 ```bash
 ./.agents/skills/rago-milestone-driver/scripts/verify_milestone.sh m6
 ```
@@ -149,6 +150,9 @@ cargo run -p rago-examples --bin p3_ecosystem_agui_acp_eval_demo
 
 ## Tài liệu Chuyên sâu
 
+- **[Nhúng vào hệ thống có sẵn](docs/INTEGRATION_GUIDE.md)**
+- **[Số đo hiệu năng](docs/PERFORMANCE.md)**
+- **[Changelog](CHANGELOG.md)** & **[Ghi chú nâng cấp](docs/UPGRADE_NOTES.md)**
 - **[Hướng dẫn Coding-Agent CLI & Gateway Plugins (tại RAGO Studio)](https://github.com/kienvt/rago-studio)**
 - **[Hướng dẫn Hybrid RAG, Document TOC & Dual-Layer Graph KB](docs/KNOWLEDGE_AND_GRAPH_GUIDE.md)**
 - **[Hướng dẫn Multi-Provider (Anthropic & Gemini), AG-UI (CopilotKit), ACP & Eval Harness](docs/PROTOCOLS_AND_EVAL_GUIDE.md)**

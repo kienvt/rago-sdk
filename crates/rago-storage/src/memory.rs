@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError,
-    RunCheckpoint, RunRecord, SessionOwner, Storage,
+    RunCheckpoint, RunRecord, SessionOwner, SessionSummary, Storage,
 };
 
 /// Backward-compatible alias for `rago_core::MemoryRecord`.
@@ -14,6 +15,7 @@ pub type MemoryEntry = MemoryRecord;
 struct StoredMessage {
     tenant_id: String,
     subject_id: Option<String>,
+    run_id: Option<String>,
     message: Message,
 }
 
@@ -26,6 +28,37 @@ struct StoreState {
     session_vaults: HashMap<(String, String, String), Vec<u8>>,
     memories: Vec<MemoryEntry>,
     audit_logs: Vec<AuditRecord>,
+}
+
+impl StoreState {
+    fn remove_session(&mut self, tenant_id: &str, session_id: &str) -> bool {
+        let mut removed = false;
+        if self
+            .sessions
+            .get(session_id)
+            .is_some_and(|owner| owner.tenant_id == tenant_id)
+        {
+            self.sessions.remove(session_id);
+            removed = true;
+        }
+        if let Some(msgs) = self.messages.get_mut(session_id) {
+            let before = msgs.len();
+            msgs.retain(|m| m.tenant_id != tenant_id);
+            removed |= msgs.len() < before;
+            if msgs.is_empty() {
+                self.messages.remove(session_id);
+            }
+        }
+        let before = self.runs.len() + self.checkpoints.len() + self.session_vaults.len();
+        self.runs
+            .retain(|_, r| !(r.tenant_id == tenant_id && r.session_id == session_id));
+        self.checkpoints
+            .retain(|_, (_, cp)| !(cp.tenant_id == tenant_id && cp.session_id == session_id));
+        self.session_vaults
+            .retain(|(t, s, _), _| !(t == tenant_id && s == session_id));
+        removed |= self.runs.len() + self.checkpoints.len() + self.session_vaults.len() < before;
+        removed
+    }
 }
 
 /// Fast in-memory `Storage` implementation for unit tests and ephemeral runs.
@@ -46,6 +79,17 @@ impl InMemoryStore {
         subject_id: Option<&str>,
         msg: &Message,
     ) -> Result<(), RagoError> {
+        self.insert_message(session_id, tenant_id, subject_id, None, msg)
+    }
+
+    fn insert_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        run_id: Option<&str>,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
         let mut guard = self
             .state
             .write()
@@ -64,6 +108,7 @@ impl InMemoryStore {
             .push(StoredMessage {
                 tenant_id: tenant_id.to_string(),
                 subject_id: subject_id.map(ToOwned::to_owned),
+                run_id: run_id.map(ToOwned::to_owned),
                 message: msg.clone(),
             });
         Ok(())
@@ -147,6 +192,113 @@ impl Storage for InMemoryStore {
         msg: &Message,
     ) -> Result<(), RagoError> {
         self.append_message_with_subject(session_id, tenant_id, subject_id, msg)
+    }
+
+    async fn append_run_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        _data_classification: DataClassification,
+        run_id: &str,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.insert_message(session_id, tenant_id, subject_id, Some(run_id), msg)
+    }
+
+    async fn list_run_messages(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<Vec<Message>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        Ok(guard
+            .messages
+            .values()
+            .flatten()
+            .filter(|m| m.tenant_id == tenant_id && m.run_id.as_deref() == Some(run_id))
+            .map(|m| m.message.clone())
+            .collect())
+    }
+
+    async fn list_sessions(
+        &self,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SessionSummary>, RagoError> {
+        let guard = self
+            .state
+            .read()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        let mut sessions: Vec<SessionSummary> = guard
+            .sessions
+            .iter()
+            .filter(|(_, owner)| {
+                owner.tenant_id == tenant_id
+                    && subject_id.is_none_or(|sub| owner.subject_id.as_deref() == Some(sub))
+            })
+            .filter_map(|(session_id, owner)| {
+                let messages = guard.messages.get(session_id)?;
+                let times = || messages.iter().map(|m| m.message.timestamp);
+                Some(SessionSummary {
+                    session_id: session_id.clone(),
+                    tenant_id: owner.tenant_id.clone(),
+                    subject_id: owner.subject_id.clone(),
+                    message_count: messages.len() as u64,
+                    created_at: times().min()?,
+                    last_activity_at: times().max()?,
+                })
+            })
+            .collect();
+        sessions.sort_by(|a, b| {
+            (b.last_activity_at, &a.session_id).cmp(&(a.last_activity_at, &b.session_id))
+        });
+        Ok(sessions.into_iter().skip(offset).take(limit).collect())
+    }
+
+    async fn delete_session(&self, tenant_id: &str, session_id: &str) -> Result<bool, RagoError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        Ok(guard.remove_session(tenant_id, session_id))
+    }
+
+    async fn delete_inactive_sessions(
+        &self,
+        tenant_id: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, RagoError> {
+        let mut guard = self
+            .state
+            .write()
+            .map_err(|_| RagoError::Storage("in-memory store lock poisoned".to_string()))?;
+        let inactive: Vec<(String, String)> = guard
+            .sessions
+            .iter()
+            .filter(|(session_id, owner)| {
+                tenant_id.is_none_or(|t| owner.tenant_id == t)
+                    && guard
+                        .messages
+                        .get(*session_id)
+                        .is_none_or(|msgs| msgs.iter().all(|m| m.message.timestamp < cutoff))
+                    && guard
+                        .runs
+                        .values()
+                        .filter(|r| &r.session_id == *session_id)
+                        .all(|r| r.updated_at < cutoff)
+            })
+            .map(|(session_id, owner)| (owner.tenant_id.clone(), session_id.clone()))
+            .collect();
+        for (tenant_id, session_id) in &inactive {
+            guard.remove_session(tenant_id, session_id);
+        }
+        Ok(inactive.len() as u64)
     }
 
     async fn get_session_owner(&self, session_id: &str) -> Result<Option<SessionOwner>, RagoError> {
@@ -285,7 +437,7 @@ impl Storage for InMemoryStore {
             })
             .cloned()
             .collect();
-        matched.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        matched.sort_by(|a, b| (b.created_at, &a.run_id).cmp(&(a.created_at, &b.run_id)));
         matched.truncate(limit);
         Ok(matched)
     }

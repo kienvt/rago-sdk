@@ -237,6 +237,7 @@ async fn issue34_delegate_tool_budget_is_per_run_and_parallel_fanout_splits_budg
             max_tokens: 1000,
             max_cost_usd: 1.0,
             max_parallel_tools: 1,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -267,6 +268,7 @@ async fn issue34_delegate_tool_budget_is_per_run_and_parallel_fanout_splits_budg
         max_tokens: 400,
         max_cost_usd: 4.0,
         max_parallel_tools: 4,
+        ..Default::default()
     });
     let child_ctx = derive_child_context_with_options(
         &RunContext::new(),

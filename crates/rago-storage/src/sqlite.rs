@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError, Role,
-    RunCheckpoint, RunRecord, SessionOwner, Storage, TaintLevel, TokenUsage,
+    RunCheckpoint, RunQuery, RunRecord, SessionOwner, SessionSummary, Storage, TaintLevel,
+    TokenUsage,
 };
 use sqlx::Row;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
@@ -118,6 +119,26 @@ impl SqliteStore {
         data_classification: DataClassification,
         msg: &Message,
     ) -> Result<(), RagoError> {
+        self.insert_message(
+            session_id,
+            tenant_id,
+            subject_id,
+            data_classification,
+            None,
+            msg,
+        )
+        .await
+    }
+
+    async fn insert_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        data_classification: DataClassification,
+        run_id: Option<&str>,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
         let role = role_to_str(msg.role);
         let content_json = serde_json::to_string(&msg.content)?;
         let created_at = msg.timestamp.to_rfc3339();
@@ -139,8 +160,8 @@ impl SqliteStore {
         .map_err(|e| RagoError::Storage(format!("failed inserting session: {e}")))?;
 
         sqlx::query(
-            "INSERT INTO messages (session_id, tenant_id, subject_id, role, content_json, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages (session_id, tenant_id, subject_id, role, content_json, created_at, run_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(session_id)
         .bind(tenant_id)
@@ -148,6 +169,7 @@ impl SqliteStore {
         .bind(role)
         .bind(content_json)
         .bind(created_at)
+        .bind(run_id)
         .execute(&self.pool)
         .await
         .map_err(|e| RagoError::Storage(format!("failed inserting message: {e}")))?;
@@ -342,6 +364,155 @@ impl Storage for SqliteStore {
             .await
     }
 
+    async fn append_run_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        data_classification: DataClassification,
+        run_id: &str,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.insert_message(
+            session_id,
+            tenant_id,
+            subject_id,
+            data_classification,
+            Some(run_id),
+            msg,
+        )
+        .await
+    }
+
+    async fn list_run_messages(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<Vec<Message>, RagoError> {
+        let rows = sqlx::query("SELECT role, content_json, created_at FROM messages WHERE tenant_id = ?1 AND run_id = ?2 ORDER BY id ASC")
+            .bind(tenant_id)
+            .bind(run_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed listing run messages: {e}")))?;
+        rows.iter().map(row_to_message).collect()
+    }
+
+    async fn list_sessions(
+        &self,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SessionSummary>, RagoError> {
+        let failed = |e: sqlx::Error| RagoError::Storage(format!("failed listing sessions: {e}"));
+        let rows = sqlx::query(
+            "SELECT s.session_id, s.tenant_id, s.subject_id, s.created_at,
+                    COUNT(m.id) AS message_count,
+                    COALESCE(MAX(m.created_at), s.created_at) AS last_activity_at
+             FROM sessions s
+             LEFT JOIN messages m ON m.session_id = s.session_id AND m.tenant_id = s.tenant_id
+             WHERE s.tenant_id = ?1 AND (?2 IS NULL OR s.subject_id = ?2)
+             GROUP BY s.session_id, s.tenant_id, s.subject_id, s.created_at
+             ORDER BY last_activity_at DESC, s.session_id
+             LIMIT ?3 OFFSET ?4",
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        rows.iter()
+            .map(|row| {
+                Ok(SessionSummary {
+                    session_id: row.try_get("session_id").map_err(failed)?,
+                    tenant_id: row.try_get("tenant_id").map_err(failed)?,
+                    subject_id: row.try_get("subject_id").map_err(failed)?,
+                    message_count: u64::try_from(
+                        row.try_get::<i64, _>("message_count").map_err(failed)?,
+                    )
+                    .unwrap_or(0),
+                    created_at: time_column(row, "created_at")?,
+                    last_activity_at: time_column(row, "last_activity_at")?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_session(&self, tenant_id: &str, session_id: &str) -> Result<bool, RagoError> {
+        let failed = |e: sqlx::Error| RagoError::Storage(format!("failed deleting session: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut deleted = 0;
+        deleted += sqlx::query("DELETE FROM messages WHERE tenant_id = ?1 AND session_id = ?2")
+            .bind(tenant_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?
+            .rows_affected();
+        deleted +=
+            sqlx::query("DELETE FROM run_checkpoints WHERE tenant_id = ?1 AND session_id = ?2")
+                .bind(tenant_id)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?
+                .rows_affected();
+        deleted += sqlx::query("DELETE FROM runs WHERE tenant_id = ?1 AND session_id = ?2")
+            .bind(tenant_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?
+            .rows_affected();
+        deleted +=
+            sqlx::query("DELETE FROM session_vaults WHERE tenant_id = ?1 AND session_id = ?2")
+                .bind(tenant_id)
+                .bind(session_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(failed)?
+                .rows_affected();
+        deleted += sqlx::query("DELETE FROM sessions WHERE tenant_id = ?1 AND session_id = ?2")
+            .bind(tenant_id)
+            .bind(session_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?
+            .rows_affected();
+        tx.commit().await.map_err(failed)?;
+        Ok(deleted > 0)
+    }
+
+    async fn delete_inactive_sessions(
+        &self,
+        tenant_id: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, RagoError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT s.tenant_id, s.session_id FROM sessions s
+             WHERE (?1 IS NULL OR s.tenant_id = ?1)
+               AND s.created_at < ?2
+               AND NOT EXISTS (SELECT 1 FROM messages m
+                               WHERE m.session_id = s.session_id AND m.created_at >= ?2)
+               AND NOT EXISTS (SELECT 1 FROM runs r
+                               WHERE r.tenant_id = s.tenant_id AND r.session_id = s.session_id
+                                 AND r.updated_at >= ?2)",
+        )
+        .bind(tenant_id)
+        .bind(cutoff.to_rfc3339())
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed listing inactive sessions: {e}")))?;
+        let mut deleted = 0;
+        for (tenant_id, session_id) in rows {
+            deleted += u64::from(Storage::delete_session(self, &tenant_id, &session_id).await?);
+        }
+        Ok(deleted)
+    }
+
     async fn get_session_owner(&self, session_id: &str) -> Result<Option<SessionOwner>, RagoError> {
         let row_opt =
             sqlx::query("SELECT tenant_id, subject_id FROM sessions WHERE session_id = ?")
@@ -400,27 +571,7 @@ impl Storage for SqliteStore {
         .await
         .map_err(|e| RagoError::Storage(format!("failed listing messages: {e}")))?;
 
-        let mut msgs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let role_str: String = row
-                .try_get("role")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let content_str: String = row
-                .try_get("content_json")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let created_str: String = row
-                .try_get("created_at")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let timestamp = DateTime::parse_from_rfc3339(&created_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            msgs.push(Message {
-                role: str_to_role(&role_str),
-                content: serde_json::from_str(&content_str)?,
-                timestamp,
-            });
-        }
-        Ok(msgs)
+        rows.iter().map(row_to_message).collect()
     }
 
     async fn list_messages_scoped(
@@ -466,27 +617,7 @@ impl Storage for SqliteStore {
             .map_err(|e| RagoError::Storage(format!("failed listing scoped messages: {e}")))?
         };
 
-        let mut msgs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let role_str: String = row
-                .try_get("role")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let content_str: String = row
-                .try_get("content_json")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let created_str: String = row
-                .try_get("created_at")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let timestamp = DateTime::parse_from_rfc3339(&created_str)
-                .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|_| Utc::now());
-            msgs.push(Message {
-                role: str_to_role(&role_str),
-                content: serde_json::from_str(&content_str)?,
-                timestamp,
-            });
-        }
-        Ok(msgs)
+        rows.iter().map(row_to_message).collect()
     }
 
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
@@ -621,39 +752,47 @@ impl Storage for SqliteStore {
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>, RagoError> {
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = if let Some(sid) = session_id {
-            sqlx::query(
-                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
-                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
-                        tools_used_json, finish_reason, error_message, created_at, updated_at
-                 FROM runs
-                 WHERE tenant_id = ? AND session_id = ?
-                 ORDER BY created_at DESC
-                 LIMIT ?",
-            )
-            .bind(tenant_id)
-            .bind(sid)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            sqlx::query(
-                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
-                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
-                        tools_used_json, finish_reason, error_message, created_at, updated_at
-                 FROM runs
-                 WHERE tenant_id = ?
-                 ORDER BY created_at DESC
-                 LIMIT ?",
-            )
-            .bind(tenant_id)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await
-        }
-        .map_err(|e| RagoError::Storage(format!("failed listing runs: {e}")))?;
+        let query = RunQuery {
+            session_id: session_id.map(ToOwned::to_owned),
+            limit,
+            ..RunQuery::default()
+        };
+        self.query_runs(tenant_id, &query).await
+    }
 
+    async fn query_runs(
+        &self,
+        tenant_id: &str,
+        query: &RunQuery,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        let rows = sqlx::query(
+            "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                    prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                    tools_used_json, finish_reason, error_message, created_at, updated_at
+             FROM runs
+             WHERE tenant_id = ?1
+               AND (?2 IS NULL OR session_id = ?2)
+               AND (?3 IS NULL OR agent_id = ?3)
+               AND (?4 IS NULL OR status = ?4)
+               AND (?5 IS NULL OR subject_id = ?5 OR (?6 AND subject_id IS NULL))
+               AND (?7 IS NULL OR created_at >= ?7)
+               AND (?8 IS NULL OR created_at < ?8)
+             ORDER BY created_at DESC, run_id
+             LIMIT ?9 OFFSET ?10",
+        )
+        .bind(tenant_id)
+        .bind(&query.session_id)
+        .bind(&query.agent_id)
+        .bind(&query.status)
+        .bind(&query.subject_id)
+        .bind(query.include_unowned)
+        .bind(query.created_from.map(|t| t.to_rfc3339()))
+        .bind(query.created_to.map(|t| t.to_rfc3339()))
+        .bind(i64::try_from(query.limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(query.offset).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed listing runs: {e}")))?;
         rows.iter().map(row_to_run_record).collect()
     }
 
@@ -677,10 +816,16 @@ impl Storage for SqliteStore {
         tenant_id: &str,
         subject_id: &str,
     ) -> Result<ErasureReport, RagoError> {
+        // S38: all or nothing, so a failure never reports data as erased while some of it is left.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed starting erasure: {e}")))?;
         let msg_res = sqlx::query("DELETE FROM messages WHERE tenant_id = ? AND subject_id = ?")
             .bind(tenant_id)
             .bind(subject_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| RagoError::Storage(format!("failed erasing messages: {e}")))?;
 
@@ -688,35 +833,41 @@ impl Storage for SqliteStore {
             sqlx::query("DELETE FROM run_checkpoints WHERE tenant_id = ? AND subject_id = ?")
                 .bind(tenant_id)
                 .bind(subject_id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(|e| RagoError::Storage(format!("failed erasing checkpoints: {e}")))?;
 
         let mem_res = sqlx::query("DELETE FROM memories WHERE tenant_id = ? AND subject_id = ?")
             .bind(tenant_id)
             .bind(subject_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| RagoError::Storage(format!("failed erasing memories: {e}")))?;
 
-        let _ = sqlx::query("DELETE FROM runs WHERE tenant_id = ? AND subject_id = ?")
+        sqlx::query("DELETE FROM runs WHERE tenant_id = ? AND subject_id = ?")
             .bind(tenant_id)
             .bind(subject_id)
-            .execute(&self.pool)
-            .await;
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing runs: {e}")))?;
 
-        let _ = sqlx::query("DELETE FROM sessions WHERE tenant_id = ? AND subject_id = ?")
+        sqlx::query("DELETE FROM sessions WHERE tenant_id = ? AND subject_id = ?")
             .bind(tenant_id)
             .bind(subject_id)
-            .execute(&self.pool)
-            .await;
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed erasing sessions: {e}")))?;
 
         sqlx::query("DELETE FROM session_vaults WHERE tenant_id = ? AND subject_key = ?")
             .bind(tenant_id)
             .bind(subject_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|e| RagoError::Storage(format!("failed erasing session vaults: {e}")))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed committing erasure: {e}")))?;
 
         Ok(ErasureReport {
             tenant_id: tenant_id.to_string(),
@@ -780,6 +931,26 @@ impl Storage for SqliteStore {
             None => Ok(None),
         }
     }
+}
+
+fn time_column(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<DateTime<Utc>, RagoError> {
+    let raw: String = row
+        .try_get(column)
+        .map_err(|e| RagoError::Storage(e.to_string()))?;
+    Ok(DateTime::parse_from_rfc3339(&raw)
+        .map(|dt| dt.with_timezone(&Utc))
+        .unwrap_or_else(|_| Utc::now()))
+}
+
+fn row_to_message(row: &sqlx::sqlite::SqliteRow) -> Result<Message, RagoError> {
+    let failed = |e: sqlx::Error| RagoError::Storage(e.to_string());
+    let role: String = row.try_get("role").map_err(failed)?;
+    let content: String = row.try_get("content_json").map_err(failed)?;
+    Ok(Message {
+        role: str_to_role(&role),
+        content: serde_json::from_str(&content)?,
+        timestamp: time_column(row, "created_at")?,
+    })
 }
 
 fn row_to_run_record(row: &sqlx::sqlite::SqliteRow) -> Result<RunRecord, RagoError> {

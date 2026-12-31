@@ -551,6 +551,22 @@ impl VectorStore for OpenSearchStore {
         LexicalIndex::delete_by_doc(self, doc_id).await
     }
 
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError> {
+        self.delete_by_query(json!({
+            "bool": {
+                "filter": [
+                    { "term": { "doc_id": doc_id } },
+                    { "term": { "metadata.tenant_id": tenant_id } }
+                ]
+            }
+        }))
+        .await
+    }
+
     async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError> {
         LexicalIndex::delete_by_ids(self, ids).await
     }

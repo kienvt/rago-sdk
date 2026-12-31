@@ -203,6 +203,7 @@ model:
                     },
                 }]),
                 tool_call_id: None,
+                activity_type: None,
             },
             AgUiMessage::tool("m3", "fe_confirm_1", "{\"approved\":true}"),
         ],

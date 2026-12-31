@@ -25,6 +25,10 @@ pub enum ContentPart {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    /// Provider-encrypted reasoning block that must be replayed verbatim (#122).
+    RedactedThinking {
+        data: String,
+    },
     Image {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<String>,
@@ -111,6 +115,17 @@ impl Message {
             }],
             timestamp: Utc::now(),
         }
+    }
+
+    /// Removes provider reasoning blocks, which are only needed to continue the same question.
+    pub fn without_reasoning(mut self) -> Self {
+        self.content.retain(|part| {
+            !matches!(
+                part,
+                ContentPart::Thinking { .. } | ContentPart::RedactedThinking { .. }
+            )
+        });
+        self
     }
 
     pub fn text_content(&self) -> String {
@@ -324,6 +339,26 @@ pub struct ModelRequest {
     /// Optional deterministic routing key for provider-side prompt caching (e.g., OpenAI `prompt_cache_key`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_key: Option<String>,
+    /// Controls whether and which tool the model must call (`None` = provider default, #150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<ToolChoice>,
+    /// Allows or forbids several tool calls in one turn (`None` = provider default, #150).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parallel_tool_calls: Option<bool>,
+}
+
+/// Provider-neutral tool selection directive (#150).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// The model decides whether to call a tool.
+    Auto,
+    /// The model must answer without calling any tool.
+    None,
+    /// The model must call at least one tool.
+    Required,
+    /// The model must call this tool.
+    Tool { name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -343,6 +378,10 @@ pub enum ModelStreamChunk {
     /// Cryptographic reasoning signature emitted by Anthropic (`signature_delta`, #107) or
     /// Google Gemini 2.5/3 (`thoughtSignature`, #106) for multi-turn tool-call round-tripping.
     ThinkingSignature(String),
+    /// A finished `ContentPart::Thinking` / `ContentPart::RedactedThinking` block exactly as the
+    /// provider produced it (#120, #121, #122). It is kept for replay only and must never be shown
+    /// to users: displayable reasoning is streamed separately as `ThinkingDelta`.
+    ThinkingBlock(ContentPart),
     TextDelta(String),
     ToolCall(ToolCallRequest),
     Usage(TokenUsage),
@@ -444,6 +483,41 @@ pub struct RunInput {
     /// any `Role::System` message inside `history` is rejected by the runtime.
     #[serde(skip)]
     pub trust_system_history: bool,
+    /// Marks `history` as a transcript sent by an untrusted client (AG-UI, HTTP) rather than built
+    /// by host code (#129, #130, #144). The runtime then prefers the history it stored itself, and
+    /// only accepts tool results that answer a frontend tool call it is waiting for.
+    #[serde(skip)]
+    pub client_history: bool,
+}
+
+/// Removes everything a client could forge in a transcript it sent back: reasoning blocks, tool
+/// calls whose name fails `keep_tool`, and tool results that do not answer a kept call (#130).
+pub fn strip_unverified_client_parts(
+    history: Vec<Message>,
+    keep_tool: impl Fn(&str) -> bool,
+) -> Vec<Message> {
+    let mut kept_calls: BTreeSet<String> = BTreeSet::new();
+    history
+        .into_iter()
+        .filter_map(|mut msg| {
+            let role = msg.role;
+            msg.content.retain(|part| match part {
+                ContentPart::Thinking { .. } | ContentPart::RedactedThinking { .. } => false,
+                ContentPart::ToolCall(call) => {
+                    let keep = role == Role::Assistant && keep_tool(&call.name);
+                    if keep {
+                        kept_calls.insert(call.call_id.clone());
+                    }
+                    keep
+                }
+                ContentPart::ToolResult { call_id, .. } => {
+                    role == Role::Tool && kept_calls.remove(call_id)
+                }
+                _ => true,
+            });
+            (!msg.content.is_empty()).then_some(msg)
+        })
+        .collect()
 }
 
 impl RunInput {
@@ -456,6 +530,7 @@ impl RunInput {
             response_format: None,
             frontend_tools: Vec::new(),
             trust_system_history: false,
+            client_history: false,
         }
     }
 
@@ -470,6 +545,7 @@ impl RunInput {
             response_format: None,
             frontend_tools: Vec::new(),
             trust_system_history: false,
+            client_history: false,
         }
     }
 
@@ -492,6 +568,12 @@ impl RunInput {
     /// are permitted. Never enable for untrusted client/HTTP payloads.
     pub fn with_trusted_system_history(mut self, trust: bool) -> Self {
         self.trust_system_history = trust;
+        self
+    }
+
+    /// Marks `history` as supplied by an untrusted client. See [`RunInput::client_history`].
+    pub fn with_client_history(mut self, client_history: bool) -> Self {
+        self.client_history = client_history;
         self
     }
 
@@ -582,6 +664,72 @@ pub struct RunRecord {
     pub error_message: Option<String>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+}
+
+/// Filters for `Storage::query_runs` (#148). An unset field matches everything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RunQuery {
+    pub session_id: Option<String>,
+    pub subject_id: Option<String>,
+    /// With `subject_id` set, also returns runs that have no subject.
+    pub include_unowned: bool,
+    pub agent_id: Option<String>,
+    pub status: Option<String>,
+    /// Inclusive.
+    pub created_from: Option<DateTime<Utc>>,
+    /// Exclusive, so consecutive ranges never count a run twice.
+    pub created_to: Option<DateTime<Utc>>,
+    pub limit: usize,
+    pub offset: usize,
+}
+
+impl Default for RunQuery {
+    fn default() -> Self {
+        Self {
+            session_id: None,
+            subject_id: None,
+            include_unowned: false,
+            agent_id: None,
+            status: None,
+            created_from: None,
+            created_to: None,
+            limit: 100,
+            offset: 0,
+        }
+    }
+}
+
+impl RunQuery {
+    pub fn matches(&self, run: &RunRecord) -> bool {
+        let same = |wanted: &Option<String>, actual: &str| {
+            wanted.as_deref().is_none_or(|wanted| wanted == actual)
+        };
+        same(&self.session_id, &run.session_id)
+            && same(&self.agent_id, &run.agent_id)
+            && same(&self.status, &run.status)
+            && self
+                .subject_id
+                .as_ref()
+                .is_none_or(|wanted| match &run.subject_id {
+                    Some(actual) => actual == wanted,
+                    None => self.include_unowned,
+                })
+            && self.created_from.is_none_or(|from| run.created_at >= from)
+            && self.created_to.is_none_or(|to| run.created_at < to)
+    }
+}
+
+/// One stored conversation, as returned by `Storage::list_sessions` (#147).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_id: Option<String>,
+    pub message_count: u64,
+    pub created_at: DateTime<Utc>,
+    pub last_activity_at: DateTime<Utc>,
 }
 
 /// External or internal RAG context snippet returned by `KnowledgeRetriever` before model invocation.

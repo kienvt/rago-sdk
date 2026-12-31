@@ -65,15 +65,22 @@ impl RetryPolicy {
             .await
     }
 
+    /// Whether the upstream asked for a longer pause than `max_delay_ms` allows (#125). Waiting
+    /// less would only be rejected again, so callers should return the error at once and let
+    /// `FallbackModel` move on. Raise `max_delay_ms` to wait out long `Retry-After` hints instead.
+    pub fn retry_after_exceeds_limit(&self, retry_after: Option<Duration>) -> bool {
+        retry_after.is_some_and(|hint| hint > Duration::from_millis(self.max_delay_ms))
+    }
+
     /// Sleeps before retry, honoring an upstream HTTP `Retry-After` duration hint (capped at
-    /// `max(max_delay_ms, 60_000)` ms) when provided.
+    /// `max_delay_ms`) when provided.
     pub async fn sleep_before_retry_with_hint(
         &self,
         attempt: u32,
         retry_after: Option<Duration>,
         cancel: &CancellationToken,
     ) -> bool {
-        let cap = Duration::from_millis(self.max_delay_ms.max(60_000));
+        let cap = Duration::from_millis(self.max_delay_ms);
         let delay = retry_after
             .map(|hint| hint.min(cap))
             .unwrap_or_else(|| self.backoff_delay(attempt));

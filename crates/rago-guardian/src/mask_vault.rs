@@ -4,7 +4,7 @@ use std::sync::{Arc, LazyLock};
 
 use base64::Engine;
 use rago_core::{PiiDetectorPlugin, RagoError};
-use rand::RngCore;
+use rand::{Rng, RngCore};
 use regex::Regex;
 use zeroize::Zeroizing;
 
@@ -24,11 +24,41 @@ static JWT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
 static PLACEHOLDER_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"\[\[RAGO_[A-Z0-9_]+_\d+\]\]").ok());
 
+/// Numeric one-time codes and card/PIN secrets, recognized by the words that introduce them (#139).
+static OTP_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\botp\b|\bcv[vc]2?\b|mã\s+pin\b|\bpin\s+code\b|mật\s+khẩu|\bpassword\b|\bpasscode\b|mã\s+xác\s+(?:thực|nhận|minh))(?:[\s:=,.-]|(?:của|là|is|code|số|mã|em|anh|chị|tôi|mình|cháu|bác|my|your|được|nhận|vừa|gửi|đây|này|ạ|thì|nó)\b){1,16}(\d(?:[\s.-]?\d){2,9})\b",
+    )
+    .ok()
+});
+static PASSWORD_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:mật\s+khẩu|\bpassword\b|\bpasscode\b)(?:\s+của\s+\w+)?\s*(?:là|is|[:=])\s*(\S{6,64})",
+    )
+    .ok()
+});
+
+/// Text shown in place of a value that must stay hidden.
+pub const DEFAULT_REDACTION_TEXT: &str = "[REDACTED]";
+
+/// Secrets that may reach an authorized tool during the run they were typed in, but are never
+/// written to storage and never shown again (#139).
+const ONE_WAY_TYPES: &[&str] = &["SECRET_OTP", "SECRET_PASSWORD"];
+
+fn is_one_way(placeholder: &str) -> bool {
+    placeholder.strip_prefix("[[RAGO_").is_some_and(|rest| {
+        ONE_WAY_TYPES
+            .iter()
+            .any(|t| rest.strip_prefix(t).is_some_and(|r| r.starts_with('_')))
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnmaskPolicy {
     /// Restore original secret/PII values for authorized callers.
     UnmaskAuthorized,
-    /// Keep placeholders redacted (safe for untrusted outputs or logs).
+    /// Never show PII: placeholders and any PII found in the answer itself are replaced with
+    /// `GuardianConfig::redaction_text` (safe for untrusted outputs or logs, #138).
     KeepRedacted,
 }
 
@@ -64,30 +94,68 @@ const VAULT_BLOB_VERSION: u8 = 1;
 const VAULT_NONCE_LEN: usize = 24;
 const VAULT_TAG_LEN: usize = 32;
 
+/// Key material used when neither `with_vault_key` nor `RAGO_VAULT_KEY` is configured (S33).
+///
+/// It is random and lives only in this process, so a leaked database cannot be decrypted. The
+/// price is that placeholders created before a restart can no longer be resolved.
+static EPHEMERAL_MASTER: LazyLock<Zeroizing<[u8; 32]>> = LazyLock::new(|| {
+    let mut key = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(key.as_mut_slice());
+    key
+});
+
+fn env_vault_master() -> Option<Zeroizing<[u8; 32]>> {
+    let raw = Zeroizing::new(std::env::var("RAGO_VAULT_KEY").ok()?);
+    if raw.trim().is_empty() {
+        return None;
+    }
+    Some(Zeroizing::new(blake3::derive_key(
+        "rago-vault-env-master-v1",
+        raw.as_bytes(),
+    )))
+}
+
+/// Whether a durable vault key is available, i.e. sealed vaults survive a process restart.
+pub fn vault_key_configured(explicit_key: Option<&[u8; 32]>) -> bool {
+    explicit_key.is_some() || env_vault_master().is_some()
+}
+
 /// Derives a 32-byte authenticated encryption key for persisting `MaskVaultSnapshot` blobs (#75, #82).
 ///
 /// Priority:
 /// 1. Explicit key configured via `Agent::with_vault_key(...)`.
 /// 2. `RAGO_VAULT_KEY` environment variable (arbitrary secret passphrase / hex / base64).
-/// 3. Deterministic tenant/agent fallback key (keeps restarts working in dev/tests while never
-///    storing plaintext PII in SQL/checkpoints; set `RAGO_VAULT_KEY` or `with_vault_key` in prod).
+/// 3. A random key that exists only in this process. Set one of the two above in production, and
+///    whenever several processes share a database.
 pub fn derive_vault_key(explicit_key: Option<&[u8; 32]>, tenant_id: &str, scope: &str) -> [u8; 32] {
-    let master = if let Some(k) = explicit_key {
-        Zeroizing::new(*k)
-    } else if let Ok(raw) = std::env::var("RAGO_VAULT_KEY")
-        && !raw.trim().is_empty()
-    {
-        Zeroizing::new(blake3::derive_key(
-            "rago-vault-env-master-v1",
-            raw.as_bytes(),
-        ))
-    } else {
-        Zeroizing::new(blake3::derive_key(
-            "rago-vault-default-master-v1",
-            b"rago-sdk-default-local-vault-key",
-        ))
-    };
-    let mut hasher = blake3::Hasher::new_keyed(&master);
+    let master = explicit_key
+        .map(|k| Zeroizing::new(*k))
+        .or_else(env_vault_master)
+        .unwrap_or_else(|| EPHEMERAL_MASTER.clone());
+    derive_scoped_key(&master, tenant_id, scope)
+}
+
+/// Reproduces the key used up to v0.4.0, for reading blobs written by those versions only.
+/// Never seal anything with it: without a configured key it is a constant from the source code.
+pub fn derive_legacy_vault_key(
+    explicit_key: Option<&[u8; 32]>,
+    tenant_id: &str,
+    scope: &str,
+) -> [u8; 32] {
+    let master = explicit_key
+        .map(|k| Zeroizing::new(*k))
+        .or_else(env_vault_master)
+        .unwrap_or_else(|| {
+            Zeroizing::new(blake3::derive_key(
+                "rago-vault-default-master-v1",
+                b"rago-sdk-default-local-vault-key",
+            ))
+        });
+    derive_scoped_key(&master, tenant_id, scope)
+}
+
+fn derive_scoped_key(master: &[u8; 32], tenant_id: &str, scope: &str) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new_keyed(master);
     hasher.update(b"tenant:");
     hasher.update(tenant_id.as_bytes());
     hasher.update(b":scope:");
@@ -96,6 +164,29 @@ pub fn derive_vault_key(explicit_key: Option<&[u8; 32]>, tenant_id: &str, scope:
 }
 
 impl MaskVaultSnapshot {
+    /// Combines this snapshot with the one currently in storage, which another run of the same
+    /// session may have written in the meantime. A placeholder that both runs gave to different
+    /// people is blanked out: showing nothing is better than showing somebody else's data (#118).
+    pub fn merge_stored(&mut self, stored: &MaskVaultSnapshot) {
+        let mut by_name: HashMap<String, usize> = HashMap::new();
+        for (idx, (placeholder, _)) in self.entries.iter().enumerate() {
+            by_name.insert(placeholder.clone(), idx);
+        }
+        for (placeholder, secret) in &stored.entries {
+            match by_name.get(placeholder) {
+                Some(&idx) if self.entries[idx].1 != *secret => {
+                    self.entries[idx].1 = Zeroizing::new(String::new());
+                }
+                Some(_) => {}
+                None => self.entries.push((placeholder.clone(), secret.clone())),
+            }
+        }
+        for (kind, count) in &stored.counters {
+            let current = self.counters.entry(kind.clone()).or_insert(0);
+            *current = (*current).max(*count);
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty() && self.counters.is_empty()
     }
@@ -109,9 +200,11 @@ impl MaskVaultSnapshot {
             counters: &'a HashMap<String, usize>,
         }
         let wire = WireSnapshot {
+            // #139: one-time codes and passwords must never reach storage, even encrypted.
             entries: self
                 .entries
                 .iter()
+                .filter(|(k, _)| !is_one_way(k))
                 .map(|(k, v)| (k.as_str(), v.as_str()))
                 .collect(),
             counters: &self.counters,
@@ -229,6 +322,8 @@ pub struct MaskVault {
     placeholder_to_secret: HashMap<String, Zeroizing<String>>,
     secret_to_placeholder: HashMap<String, String>,
     counters: HashMap<String, usize>,
+    /// First index handed out for a type with no counter yet.
+    first_index: usize,
     plugins: Vec<Arc<dyn PiiDetectorPlugin>>,
 }
 
@@ -261,8 +356,16 @@ impl MaskVault {
             placeholder_to_secret: HashMap::new(),
             secret_to_placeholder: HashMap::new(),
             counters: HashMap::new(),
+            first_index: 0,
             plugins: Vec::new(),
         }
+    }
+
+    /// Starts numbering from a random high index. Used when the session already contains
+    /// placeholders this vault cannot read, so a new value never takes over an old number and
+    /// shows one person's data as another's (#118).
+    pub fn avoid_existing_placeholders(&mut self) {
+        self.first_index = rand::rng().random_range(100_000..900_000_000);
     }
 
     pub fn with_plugins(mut self, plugins: Vec<Arc<dyn PiiDetectorPlugin>>) -> Self {
@@ -285,10 +388,48 @@ impl MaskVault {
     /// Scans `text` for secrets & PII (built-in regex/Luhn/entropy + external plugins)
     /// and replaces every match with a deterministic session placeholder `[[RAGO_<TYPE>_<N>]]`.
     pub fn mask(&mut self, text: &str) -> String {
-        let mut spans = self.detect_all(text);
-        if spans.is_empty() {
+        let merged = self.detect_merged(text);
+        if merged.is_empty() {
             return text.to_string();
         }
+        let mut result = String::with_capacity(text.len());
+        let mut cursor = 0usize;
+        for span in merged {
+            result.push_str(&text[cursor..span.range.start]);
+            let secret_slice = &text[span.range.start..span.range.end];
+            let placeholder = self.intern_secret(&span.entity_type, secret_slice);
+            result.push_str(&placeholder);
+            cursor = span.range.end;
+        }
+        result.push_str(&text[cursor..]);
+        result
+    }
+
+    /// Replaces every placeholder and every PII/secret found in `text` with `replacement` (#138).
+    /// `context` is text already released just before `text`; detectors that rely on preceding
+    /// words ("STK …") see it, but it is not returned.
+    pub fn redact(&self, context: &str, text: &str, replacement: &str) -> String {
+        let without_placeholders = match PLACEHOLDER_RE.as_ref() {
+            Some(re) => re.replace_all(text, regex::NoExpand(replacement)),
+            None => text.into(),
+        };
+        let joined = format!("{context}{without_placeholders}");
+        let mut out = String::with_capacity(joined.len());
+        let mut cursor = context.len();
+        for span in self.detect_merged(&joined) {
+            if span.range.end <= cursor {
+                continue;
+            }
+            out.push_str(&joined[cursor..span.range.start.max(cursor)]);
+            out.push_str(replacement);
+            cursor = span.range.end;
+        }
+        out.push_str(&joined[cursor..]);
+        out
+    }
+
+    fn detect_merged(&self, text: &str) -> Vec<DetectedSpan> {
+        let mut spans = self.detect_all(text);
 
         // Sort by start ascending, then longer spans first; resolve overlaps greedily.
         spans.sort_by(|a, b| {
@@ -311,25 +452,19 @@ impl MaskVault {
             last_end = span.range.end;
             merged.push(span);
         }
-
-        let mut result = String::with_capacity(text.len());
-        let mut cursor = 0usize;
-        for span in merged {
-            result.push_str(&text[cursor..span.range.start]);
-            let secret_slice = &text[span.range.start..span.range.end];
-            let placeholder = self.intern_secret(&span.entity_type, secret_slice);
-            result.push_str(&placeholder);
-            cursor = span.range.end;
-        }
-        result.push_str(&text[cursor..]);
-        result
+        merged
     }
 
-    /// Selectively restores placeholders in `text` according to `UnmaskPolicy`.
+    /// Selectively restores placeholders in `text` according to `UnmaskPolicy`. One-time codes and
+    /// passwords are never restored into text, only into authorized tool arguments (#139).
     pub fn unmask(&self, text: &str, policy: UnmaskPolicy) -> String {
-        if policy == UnmaskPolicy::KeepRedacted || self.placeholder_to_secret.is_empty() {
+        if policy == UnmaskPolicy::KeepRedacted {
             return text.to_string();
         }
+        self.restore(text, false)
+    }
+
+    fn restore(&self, text: &str, include_one_way: bool) -> String {
         let Some(re) = PLACEHOLDER_RE.as_ref() else {
             return text.to_string();
         };
@@ -339,7 +474,10 @@ impl MaskVault {
         for m in re.find_iter(text) {
             out.push_str(&text[last..m.start()]);
             let token = m.as_str();
-            if let Some(secret) = self.placeholder_to_secret.get(token) {
+            let secret = self.placeholder_to_secret.get(token);
+            if (!include_one_way && is_one_way(token)) || secret.is_some_and(|s| s.is_empty()) {
+                out.push_str(DEFAULT_REDACTION_TEXT);
+            } else if let Some(secret) = secret {
                 out.push_str(secret.as_str());
             } else {
                 out.push_str(token);
@@ -356,9 +494,7 @@ impl MaskVault {
             return value.clone();
         }
         match value {
-            serde_json::Value::String(s) => {
-                serde_json::Value::String(self.unmask(s, UnmaskPolicy::UnmaskAuthorized))
-            }
+            serde_json::Value::String(s) => serde_json::Value::String(self.restore(s, true)),
             serde_json::Value::Array(items) => {
                 serde_json::Value::Array(items.iter().map(|i| self.unmask_json_value(i)).collect())
             }
@@ -388,8 +524,10 @@ impl MaskVault {
     /// Restores entries from a `MaskVaultSnapshot` into this vault.
     pub fn import_snapshot(&mut self, snapshot: MaskVaultSnapshot) {
         for (placeholder, secret) in &snapshot.entries {
-            self.secret_to_placeholder
-                .insert(secret.as_str().to_string(), placeholder.clone());
+            if !secret.is_empty() {
+                self.secret_to_placeholder
+                    .insert(secret.as_str().to_string(), placeholder.clone());
+            }
             self.placeholder_to_secret
                 .insert(placeholder.clone(), secret.clone());
         }
@@ -413,7 +551,10 @@ impl MaskVault {
                 }
             })
             .collect();
-        let next_idx = self.counters.entry(normalized_type.clone()).or_insert(0);
+        let next_idx = self
+            .counters
+            .entry(normalized_type.clone())
+            .or_insert(self.first_index);
         *next_idx += 1;
         let placeholder = format!("[[RAGO_{normalized_type}_{next_idx}]]");
         self.placeholder_to_secret
@@ -488,6 +629,32 @@ impl MaskVault {
                     spans.push(DetectedSpan {
                         range: pii.byte_range,
                         entity_type: pii.entity_type,
+                    });
+                }
+            }
+        }
+
+        // Last, so that a value another detector recognizes (e.g. a phone number) keeps its type.
+        if let Some(re) = OTP_RE.as_ref() {
+            for m in re.captures_iter(text).filter_map(|c| c.get(1)) {
+                spans.push(DetectedSpan {
+                    range: m.range(),
+                    entity_type: "SECRET_OTP".to_string(),
+                });
+            }
+        }
+        if let Some(re) = PASSWORD_RE.as_ref() {
+            for m in re.captures_iter(text).filter_map(|c| c.get(1)) {
+                let value = m
+                    .as_str()
+                    .trim_end_matches(['.', ',', ';', '!', '?', ')', '"']);
+                if value.len() >= 6
+                    && value.chars().any(|c| c.is_ascii_digit())
+                    && value.chars().any(char::is_alphabetic)
+                {
+                    spans.push(DetectedSpan {
+                        range: m.start()..m.start() + value.len(),
+                        entity_type: "SECRET_PASSWORD".to_string(),
                     });
                 }
             }
@@ -699,6 +866,96 @@ mod tests {
             "Email: [[RAGO_PII_EMAIL_1]] và nhắc lại [[RAGO_PII_EMAIL_1]]"
         );
         assert_eq!(vault.len(), 1);
+    }
+
+    #[test]
+    fn one_time_codes_reach_tools_but_never_text_or_storage() {
+        let mut vault = MaskVault::new();
+        let masked = vault.mask("mã OTP của em là 482913, mật khẩu là Abc@12345.");
+        assert!(
+            !masked.contains("482913") && !masked.contains("Abc@12345"),
+            "{masked}"
+        );
+        assert!(
+            masked.contains("[[RAGO_SECRET_OTP_1]]") && masked.ends_with('.'),
+            "{masked}"
+        );
+        let shown = vault.unmask(
+            "Mã là [[RAGO_SECRET_OTP_1]]",
+            UnmaskPolicy::UnmaskAuthorized,
+        );
+        assert_eq!(shown, "Mã là [REDACTED]");
+        let args = vault.unmask_json_value(&serde_json::json!({"code": "[[RAGO_SECRET_OTP_1]]"}));
+        assert_eq!(args["code"], "482913");
+
+        let key = [3u8; 32];
+        let sealed = vault.export_snapshot().seal(&key).unwrap();
+        let mut restored = MaskVault::new();
+        restored.import_snapshot(MaskVaultSnapshot::open(&key, &sealed).unwrap());
+        assert!(restored.is_empty());
+        assert_eq!(restored.mask("OTP: 555666"), "OTP: [[RAGO_SECRET_OTP_2]]");
+    }
+
+    #[test]
+    fn concurrent_runs_never_swap_values_between_people() {
+        let (mut a, mut b) = (MaskVault::new(), MaskVault::new());
+        a.mask("gọi 0912345678");
+        b.mask("gọi 0987654321, mail x@y.vn");
+        let mut merged = b.export_snapshot();
+        merged.merge_stored(&a.export_snapshot());
+        // The first run saves again and must not bring its own value back.
+        let mut again = a.export_snapshot();
+        again.merge_stored(&merged);
+        let mut next = MaskVault::new();
+        next.import_snapshot(again);
+        let shown = next.unmask(
+            "[[RAGO_PII_PHONE_1]] [[RAGO_PII_EMAIL_1]]",
+            UnmaskPolicy::UnmaskAuthorized,
+        );
+        assert_eq!(shown, "[REDACTED] x@y.vn");
+        assert_eq!(next.mask("0911222333"), "[[RAGO_PII_PHONE_2]]");
+    }
+
+    #[test]
+    fn otp_words_without_a_code_are_left_alone() {
+        let mut vault = MaskVault::new();
+        for text in [
+            "Mã OTP hết hạn sau 300 giây",
+            "Mật khẩu là gì vậy ạ",
+            "Mật khẩu phải có ít nhất 12 ký tự",
+            "Pin 5000 mAh dùng được bao lâu",
+        ] {
+            assert_eq!(vault.mask(text), text);
+        }
+        assert!(vault.mask("OTP số 0912345678").contains("PII_PHONE"));
+    }
+
+    #[test]
+    fn redact_hides_placeholders_and_new_pii_using_context() {
+        let vault = MaskVault::new();
+        assert_eq!(
+            vault.redact(
+                "mã OTP ",
+                "là 482913, gọi 0912345678 [[RAGO_PII_EMAIL_4]]",
+                "***"
+            ),
+            "là ***, gọi *** ***"
+        );
+        assert_eq!(vault.redact("gọi 0912345678 ", "nhé", "***"), "nhé");
+    }
+
+    #[test]
+    fn unconfigured_key_is_not_the_published_constant() {
+        // Reading old blobs still works, but nothing new is sealed with the public constant.
+        assert_ne!(
+            derive_vault_key(None, "t", "a"),
+            derive_legacy_vault_key(None, "t", "a")
+        );
+        let key = [5u8; 32];
+        assert_eq!(
+            derive_vault_key(Some(&key), "t", "a"),
+            derive_legacy_vault_key(Some(&key), "t", "a")
+        );
     }
 
     #[test]

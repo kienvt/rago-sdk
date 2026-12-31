@@ -144,7 +144,9 @@ pub fn derive_child_context_with_options(
 pub fn build_child_input(mode: ContextMode, parent_input: &RunInput, brief: String) -> RunInput {
     match mode {
         ContextMode::Isolated => RunInput::new(brief),
-        ContextMode::Shared => RunInput::new(brief).with_history(parent_input.history.clone()),
+        ContextMode::Shared => RunInput::new(brief)
+            .with_history(parent_input.history.clone())
+            .with_client_history(parent_input.client_history),
     }
 }
 
@@ -169,6 +171,7 @@ mod tests {
             max_tokens: 1000,
             max_cost_usd: 1.0,
             max_parallel_tools: 4,
+            ..Default::default()
         });
         budget.record_turn().unwrap();
         budget

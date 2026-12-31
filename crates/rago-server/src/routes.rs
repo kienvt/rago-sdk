@@ -11,16 +11,16 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use futures::stream::{BoxStream, StreamExt};
 use hmac::{Hmac, KeyInit, Mac};
-use rago_agui::{AgUiAdapter, AgUiTargetResolver, RunAgentInput};
+use rago_agui::{AgUiAdapter, AgUiEvent, AgUiRunOutcome, AgUiTargetResolver, RunAgentInput};
 use rago_core::{
     AgentSpec, AuditExporter, KnowledgeQuery, Member, Message, NoOpAuditExporter, Principal,
-    RagoError, RunContext, RunEvent, RunInput, Storage,
+    RagoError, RunContext, RunEvent, RunInput, RunQuery, RunRecord, Storage,
 };
 #[cfg(not(feature = "gov-vn"))]
 use rago_core::{AuditRecord, ErasureReport};
 use rago_knowledge::{
     Document, GraphQueryMode, GraphQueryRequest, KnowledgeBase, KnowledgeEngine, RetrievalMode,
-    VectorStore,
+    VectorStore, scope_doc_id_for_tenant, unscope_doc_id_for_tenant,
 };
 use rago_security::ApprovalDecision;
 use serde::{Deserialize, Serialize};
@@ -70,6 +70,7 @@ pub struct AppState {
 #[derive(Clone)]
 struct ActiveRunHandle {
     agent_id: String,
+    session_id: String,
     tenant_id: String,
     subject_id: Option<String>,
     cancel: CancellationToken,
@@ -137,6 +138,58 @@ impl AppState {
     pub fn with_max_retained_runs(mut self, max_runs: usize) -> Self {
         self.max_retained_runs = max_runs.max(1);
         self
+    }
+
+    /// Whether a run of this session is executing in this process right now.
+    async fn session_is_busy(&self, tenant_id: &str, session_id: &str) -> Result<bool, RagoError> {
+        let mut candidates = Vec::new();
+        for (run_id, handle) in self.runs.read().await.iter() {
+            if handle.tenant_id == tenant_id
+                && handle.session_id == session_id
+                && handle.completed_at.read().await.is_none()
+            {
+                candidates.push(run_id.clone());
+            }
+        }
+        for run_id in candidates {
+            // A run waiting for approval has no handle activity but is not executing either.
+            if self
+                .storage
+                .get_run(&run_id)
+                .await?
+                .is_none_or(|run| run.status == "running")
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Starts a background task that deletes conversations inactive for longer than `max_age`,
+    /// checking once per `interval` (#147). Abort the returned handle to stop it.
+    pub fn spawn_session_retention(
+        &self,
+        max_age: Duration,
+        interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let storage = Arc::clone(&self.storage);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval.max(Duration::from_secs(1)));
+            loop {
+                ticker.tick().await;
+                let Some(cutoff) = chrono::Duration::from_std(max_age)
+                    .ok()
+                    .and_then(|age| chrono::Utc::now().checked_sub_signed(age))
+                else {
+                    return;
+                };
+                match storage.delete_inactive_sessions(None, cutoff).await {
+                    Ok(0) => {}
+                    Ok(deleted) => tracing::info!(deleted, "deleted inactive sessions"),
+                    Err(err) => tracing::warn!(error = %err, "session retention failed"),
+                }
+            }
+        })
     }
 
     pub async fn active_runs_count(&self) -> usize {
@@ -546,13 +599,17 @@ pub fn build_router(state: AppState) -> Router {
         .route("/readyz", get(readyz))
         .route("/openapi.json", get(openapi_json))
         .route("/v1/agents", get(list_agents).post(upsert_agent))
+        .route("/v1/agents/{id}", delete(delete_agent))
         .route("/v1/ag-ui", post(agui_run_dynamic))
         .route("/v1/ag-ui/{target_id}", post(agui_run_targeted))
         .route("/v1/runs", get(list_runs_api).post(create_run))
         .route("/v1/runs/{id}", get(get_run_api))
+        .route("/v1/runs/{id}/messages", get(list_run_messages))
         .route("/v1/runs/{id}/stream", get(stream_run))
         .route("/v1/runs/{id}/approve", post(approve_run))
         .route("/v1/runs/{id}/cancel", post(cancel_run))
+        .route("/v1/sessions", get(list_sessions))
+        .route("/v1/sessions/{id}", delete(delete_session))
         .route("/v1/sessions/{id}/messages", get(list_session_messages))
         .route("/v1/knowledge/ingest", post(ingest_knowledge))
         .route("/v1/knowledge/docs/{id}/toc", get(get_knowledge_toc))
@@ -640,15 +697,7 @@ pub(crate) async fn upsert_agent(
     Json(raw_spec): Json<serde_json::Value>,
 ) -> Result<Json<AgentSummary>, ApiError> {
     let principal = authenticate_or_401(&state.auth, &headers)?;
-    // S28: Restrict shared Agent registry mutations (`POST /v1/agents`) through `ServerAuthorizer`
-    // (admin-only by default when auth is enabled).
-    if state.auth.require_auth && !state.authorizer.can_manage_agents(&principal) {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "AGENT_MANAGE_FORBIDDEN",
-            "insufficient privileges to register or modify agents",
-        ));
-    }
+    require_agent_manager(&state, &principal)?;
     let spec: AgentSpec = serde_json::from_value(raw_spec)
         .map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, "INVALID_SPEC", e.to_string()))?;
     let stored = state.registry.upsert_spec(spec)?;
@@ -660,6 +709,47 @@ pub(crate) async fn upsert_agent(
         model_id: stored.model.model_id,
         strict_grounded: stored.strict_grounded,
     }))
+}
+
+/// Unregisters an agent (#135). Runs in progress finish normally.
+#[utoipa::path(
+    delete,
+    path = "/v1/agents/{id}",
+    params(("id" = String, Path, description = "Agent identifier")),
+    responses(
+        (status = 204, description = "Agent removed"),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Agent not found", body = ErrorBody)
+    )
+)]
+pub(crate) async fn delete_agent(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(agent_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    require_agent_manager(&state, &principal)?;
+    if !state.registry.remove(&agent_id) {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "AGENT_NOT_FOUND",
+            format!("agent '{agent_id}' not found"),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// S28: Restrict shared Agent registry mutations through `ServerAuthorizer` (admin-only by default
+/// when auth is enabled).
+fn require_agent_manager(state: &AppState, principal: &Principal) -> Result<(), ApiError> {
+    if state.auth.require_auth && !state.authorizer.can_manage_agents(principal) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "AGENT_MANAGE_FORBIDDEN",
+            "insufficient privileges to register or modify agents",
+        ));
+    }
+    Ok(())
 }
 
 /// Dynamic AG-UI 1.0 SSE endpoint (CopilotKit-compatible) resolving any `Agent`, `Team`,
@@ -733,9 +823,7 @@ async fn dispatch_agui_sse(
         ctx.run_id = input.run_id.clone();
     }
     let agui_run_id = ctx.run_id.clone();
-    let agui_tenant_id = principal.tenant_id.clone();
-    let agui_subject_id = Some(principal.subject_id.clone());
-    ctx.principal = Some(principal);
+    ctx.principal = Some(principal.clone());
     if let Some(ref tid) = path_target {
         ctx.metadata
             .insert("rago.agui.path_target".to_string(), json!(tid));
@@ -761,21 +849,54 @@ async fn dispatch_agui_sse(
         .or_else(|| query_target.clone())
         .or_else(|| state.default_agent_id.clone())
         .unwrap_or_default();
+    let _ = state.evict_expired_runs().await;
+    // S35: the client picks `runId`, so it must not be able to name somebody else's run.
+    let run_id_taken = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "RUN_ID_CONFLICT",
+            "runId is already in use; generate a new one",
+        )
+    };
+    if let Some(run) = state.storage.get_run(&agui_run_id).await?
+        && (run.tenant_id != principal.tenant_id
+            || run
+                .subject_id
+                .as_ref()
+                .is_some_and(|owner| *owner != principal.subject_id))
+    {
+        return Err(run_id_taken());
+    }
     let (agui_tx, _) = broadcast::channel::<RunEvent>(64);
-    let agui_completed_at = Arc::new(RwLock::new(None));
-    state.runs.write().await.insert(
-        agui_run_id.clone(),
-        ActiveRunHandle {
-            agent_id: resolved_agent_hint,
-            tenant_id: agui_tenant_id,
-            subject_id: agui_subject_id,
-            cancel: run_cancel,
-            created_at: Instant::now(),
-            completed_at: Arc::clone(&agui_completed_at),
-            history: Arc::new(RwLock::new(Vec::new())),
-            tx: agui_tx,
-        },
-    );
+    let completed_at = Arc::new(RwLock::new(None));
+    {
+        let mut runs = state.runs.write().await;
+        if let Some(existing) = runs.get(&agui_run_id)
+            && (existing.tenant_id != principal.tenant_id
+                || existing.subject_id.as_ref() != Some(&principal.subject_id))
+        {
+            return Err(run_id_taken());
+        }
+        runs.insert(
+            agui_run_id,
+            ActiveRunHandle {
+                agent_id: resolved_agent_hint,
+                session_id: ctx.session_id.clone(),
+                tenant_id: principal.tenant_id,
+                subject_id: Some(principal.subject_id),
+                cancel: run_cancel,
+                created_at: Instant::now(),
+                completed_at: Arc::clone(&completed_at),
+                history: Arc::new(RwLock::new(Vec::new())),
+                tx: agui_tx,
+            },
+        );
+    }
+    let mut tracker = AgUiRunTracker {
+        state: state.clone(),
+        completed_at,
+        paused: false,
+    };
 
     let adapter = if let Some(custom) = &state.agui_adapter {
         Arc::clone(custom)
@@ -791,10 +912,12 @@ async fn dispatch_agui_sse(
 
     let agui_stream = adapter.run_stream(ctx, input).await?;
     let sse_stream = agui_stream
-        .filter_map(|evt| async move {
-            serde_json::to_string(&evt)
+        .filter_map(move |evt| {
+            tracker.observe(&evt);
+            let event = serde_json::to_string(&evt)
                 .ok()
-                .map(|payload| Ok::<Event, Infallible>(Event::default().data(payload)))
+                .map(|payload| Ok::<Event, Infallible>(Event::default().data(payload)));
+            async move { event }
         })
         .boxed();
 
@@ -803,12 +926,81 @@ async fn dispatch_agui_sse(
         .into_response())
 }
 
+/// Marks an AG-UI run as finished once its event stream ends, fails or is dropped by the client,
+/// so `evict_expired_runs` can release it (#119). Runs waiting for approval stay (#95).
+struct AgUiRunTracker {
+    state: AppState,
+    completed_at: Arc<RwLock<Option<Instant>>>,
+    paused: bool,
+}
+
+impl AgUiRunTracker {
+    fn observe(&mut self, evt: &AgUiEvent) {
+        if let AgUiEvent::RunFinished { outcome, .. } = evt {
+            self.paused = matches!(outcome, Some(AgUiRunOutcome::Interrupt { .. }));
+        }
+    }
+}
+
+impl Drop for AgUiRunTracker {
+    fn drop(&mut self) {
+        if self.paused {
+            return;
+        }
+        let now = Instant::now();
+        // Uncontended in practice; the task below covers the rare case of a concurrent reader.
+        let marked = match self.completed_at.try_write() {
+            Ok(mut slot) => {
+                *slot = Some(now);
+                true
+            }
+            Err(_) => false,
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let state = self.state.clone();
+            let completed_at = Arc::clone(&self.completed_at);
+            runtime.spawn(async move {
+                if !marked {
+                    *completed_at.write().await = Some(now);
+                }
+                let _ = state.evict_expired_runs().await;
+            });
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ListSessionsQuery {
+    /// Admins only; everyone else always sees their own sessions.
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    #[serde(default = "default_runs_limit")]
+    pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct ListRunsQuery {
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Admins only; everyone else always sees their own runs.
+    #[serde(default)]
+    pub subject_id: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    /// RFC 3339, inclusive.
+    #[serde(default)]
+    pub created_from: Option<chrono::DateTime<chrono::Utc>>,
+    /// RFC 3339, exclusive.
+    #[serde(default)]
+    pub created_to: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default = "default_runs_limit")]
     pub limit: usize,
+    #[serde(default)]
+    pub offset: usize,
 }
 
 fn default_runs_limit() -> usize {
@@ -824,6 +1016,16 @@ pub struct RunHistoryResponse {
 #[utoipa::path(
     get,
     path = "/v1/runs",
+    params(
+        ("session_id" = Option<String>, Query, description = "Only runs of this session"),
+        ("subject_id" = Option<String>, Query, description = "Only runs of this subject (admin only)"),
+        ("agent_id" = Option<String>, Query, description = "Only runs of this agent"),
+        ("status" = Option<String>, Query, description = "running, completed, paused, awaiting_client, failed or cancelled"),
+        ("created_from" = Option<String>, Query, description = "RFC 3339 time, inclusive"),
+        ("created_to" = Option<String>, Query, description = "RFC 3339 time, exclusive"),
+        ("limit" = Option<usize>, Query, description = "1 to 500, default 50"),
+        ("offset" = Option<usize>, Query, description = "Number of runs to skip")
+    ),
     responses((status = 200, description = "Tenant-scoped persisted run history", body = RunHistoryResponse))
 )]
 pub(crate) async fn list_runs_api(
@@ -835,20 +1037,28 @@ pub(crate) async fn list_runs_api(
     if let Some(ref sid) = query.session_id {
         verify_session_access(state.storage.as_ref(), sid, &principal).await?;
     }
-    let limit = query.limit.clamp(1, 500);
+    let is_admin = principal.roles.iter().any(|r| r == "admin");
+    let filter = RunQuery {
+        session_id: query.session_id,
+        subject_id: if is_admin {
+            query.subject_id
+        } else {
+            Some(principal.subject_id.clone())
+        },
+        include_unowned: !is_admin,
+        agent_id: query.agent_id,
+        status: query.status,
+        created_from: query.created_from,
+        created_to: query.created_to,
+        limit: query.limit.clamp(1, 500),
+        offset: query.offset,
+    };
     let runs = state
         .storage
-        .list_runs(&principal.tenant_id, query.session_id.as_deref(), limit)
+        .query_runs(&principal.tenant_id, &filter)
         .await?;
-    let is_admin = principal.roles.iter().any(|r| r == "admin");
     let visible: Vec<serde_json::Value> = runs
         .into_iter()
-        .filter(|r| {
-            is_admin
-                || r.subject_id
-                    .as_deref()
-                    .is_none_or(|sub| sub == principal.subject_id)
-        })
         .filter_map(|r| serde_json::to_value(r).ok())
         .collect();
     Ok(Json(RunHistoryResponse {
@@ -873,7 +1083,18 @@ pub(crate) async fn get_run_api(
     Path(run_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let principal = authenticate_or_401(&state.auth, &headers)?;
-    let record = state.storage.get_run(&run_id).await?.ok_or_else(|| {
+    let record = load_visible_run(&state, &principal, &run_id).await?;
+    let val = serde_json::to_value(record).map_err(RagoError::from)?;
+    Ok(Json(val))
+}
+
+/// Loads a stored run if the caller may see it.
+async fn load_visible_run(
+    state: &AppState,
+    principal: &Principal,
+    run_id: &str,
+) -> Result<RunRecord, ApiError> {
+    let record = state.storage.get_run(run_id).await?.ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "RUN_NOT_FOUND",
@@ -897,8 +1118,56 @@ pub(crate) async fn get_run_api(
             ));
         }
     }
-    let val = serde_json::to_value(record).map_err(RagoError::from)?;
-    Ok(Json(val))
+    Ok(record)
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct RunMessagesResponse {
+    pub run_id: String,
+    pub count: usize,
+    pub messages: Vec<serde_json::Value>,
+}
+
+/// Messages one run added to its session: the question, tool calls with their results, and the
+/// answer (#132). Personal data is masked, as it is in storage.
+#[utoipa::path(
+    get,
+    path = "/v1/runs/{id}/messages",
+    params(("id" = String, Path, description = "Run identifier")),
+    responses(
+        (status = 200, description = "Messages recorded by this run", body = RunMessagesResponse),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Run not found", body = ErrorBody)
+    )
+)]
+pub(crate) async fn list_run_messages(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(run_id): Path<String>,
+) -> Result<Json<RunMessagesResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let record = load_visible_run(&state, &principal, &run_id).await?;
+    let messages = displayable_messages(
+        state
+            .storage
+            .list_run_messages(&record.tenant_id, &run_id)
+            .await?,
+    );
+    Ok(Json(RunMessagesResponse {
+        run_id,
+        count: messages.len(),
+        messages,
+    }))
+}
+
+/// Reasoning blocks are kept for replay to the model, not for display.
+fn displayable_messages(messages: Vec<Message>) -> Vec<serde_json::Value> {
+    messages
+        .into_iter()
+        .map(Message::without_reasoning)
+        .filter(|m| !m.content.is_empty())
+        .filter_map(|m| serde_json::to_value(m).ok())
+        .collect()
 }
 
 #[utoipa::path(
@@ -948,6 +1217,7 @@ pub(crate) async fn create_run(
     let completed_at = Arc::new(RwLock::new(None));
     let handle = ActiveRunHandle {
         agent_id: req.agent_id.clone(),
+        session_id: session_id.clone(),
         tenant_id: principal.tenant_id.clone(),
         subject_id: Some(principal.subject_id.clone()),
         cancel: run_cancel,
@@ -1354,15 +1624,105 @@ pub(crate) async fn list_session_messages(
     verify_session_access(state.storage.as_ref(), &session_id, &principal).await?;
     let limit = query.limit.clamp(1, 500);
     let msgs: Vec<Message> = state.storage.list_messages(&session_id, limit).await?;
-    let serialized: Vec<serde_json::Value> = msgs
-        .iter()
-        .filter_map(|m| serde_json::to_value(m).ok())
-        .collect();
+    let serialized = displayable_messages(msgs);
     Ok(Json(SessionMessagesResponse {
         session_id,
         count: serialized.len(),
         messages: serialized,
     }))
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+pub struct SessionListResponse {
+    pub count: usize,
+    pub sessions: Vec<serde_json::Value>,
+}
+
+/// Lists stored conversations, most recently active first (#147).
+#[utoipa::path(
+    get,
+    path = "/v1/sessions",
+    params(
+        ("subject_id" = Option<String>, Query, description = "Only sessions of this subject (admin only)"),
+        ("limit" = Option<usize>, Query, description = "1 to 500, default 50"),
+        ("offset" = Option<usize>, Query, description = "Number of sessions to skip")
+    ),
+    responses((status = 200, description = "Stored sessions", body = SessionListResponse))
+)]
+pub(crate) async fn list_sessions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListSessionsQuery>,
+) -> Result<Json<SessionListResponse>, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    let subject_id = if principal.roles.iter().any(|r| r == "admin") {
+        query.subject_id
+    } else {
+        Some(principal.subject_id.clone())
+    };
+    let sessions: Vec<serde_json::Value> = state
+        .storage
+        .list_sessions(
+            &principal.tenant_id,
+            subject_id.as_deref(),
+            query.limit.clamp(1, 500),
+            query.offset,
+        )
+        .await?
+        .into_iter()
+        .filter_map(|s| serde_json::to_value(s).ok())
+        .collect();
+    Ok(Json(SessionListResponse {
+        count: sessions.len(),
+        sessions,
+    }))
+}
+
+/// Deletes one conversation with its messages, runs and checkpoints (#147). Long-term memories
+/// belong to the subject; remove them with `DELETE /v1/subjects/{id}`.
+#[utoipa::path(
+    delete,
+    path = "/v1/sessions/{id}",
+    params(("id" = String, Path, description = "Session identifier")),
+    responses(
+        (status = 204, description = "Session deleted"),
+        (status = 403, description = "Forbidden", body = ErrorBody),
+        (status = 404, description = "Session not found", body = ErrorBody),
+        (status = 409, description = "A run of this session is still executing", body = ErrorBody)
+    )
+)]
+pub(crate) async fn delete_session(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let principal = authenticate_or_401(&state.auth, &headers)?;
+    verify_session_access(state.storage.as_ref(), &session_id, &principal).await?;
+    // A run that is still going would write its answer into the session after the deletion.
+    if state
+        .session_is_busy(&principal.tenant_id, &session_id)
+        .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "SESSION_BUSY",
+            "a run of this session is still executing; cancel it or wait for it to finish",
+        ));
+    }
+    let owner = state.storage.get_session_owner(&session_id).await?;
+    if owner.is_none()
+        || !state
+            .storage
+            .delete_session(&principal.tenant_id, &session_id)
+            .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "SESSION_NOT_FOUND",
+            format!("session '{session_id}' not found"),
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// Enforces tenant and subject ownership on any operation touching an existing `session_id`.
@@ -1454,15 +1814,8 @@ pub(crate) async fn ingest_knowledge(
             let _ = engine.delete_document(&req.doc_id).await;
         }
         if let Some(vs) = &state.vector_store {
-            let legacy_filter = rago_core::MetadataFilter::Equals {
-                field: "tenant_id".to_string(),
-                value: principal.tenant_id.clone(),
-            };
-            if let Ok(hits) = vs.search(&[0.0], 1, &legacy_filter).await
-                && hits.iter().any(|h| h.doc_id == req.doc_id)
-            {
-                let _ = vs.delete_by_doc(&req.doc_id).await;
-            }
+            vs.delete_by_doc_for_tenant(&principal.tenant_id, &req.doc_id)
+                .await?;
         }
     }
 
@@ -2115,27 +2468,4 @@ async fn pump_run_stream(
     if !paused {
         *completed_at.write().await = Some(Instant::now());
     }
-}
-
-fn encode_tenant_segment(tenant_id: &str) -> String {
-    tenant_id.replace('%', "%25").replace(':', "%3A")
-}
-
-/// Injectively scopes a client-supplied `doc_id` by authenticated `tenant_id` (S19) so two
-/// tenants ingesting the same `doc_id` never overwrite each other, while preserving clean
-/// unprefixed IDs for single-tenant `"default"` unless escaping a reserved `"t:"` prefix.
-fn scope_doc_id_for_tenant(tenant_id: &str, raw_doc_id: &str) -> String {
-    if tenant_id == "default" && !raw_doc_id.starts_with("t:") {
-        raw_doc_id.to_string()
-    } else {
-        format!("t:{}:{raw_doc_id}", encode_tenant_segment(tenant_id))
-    }
-}
-
-fn unscope_doc_id_for_tenant(tenant_id: &str, stored_doc_id: &str) -> String {
-    let prefix = format!("t:{}:", encode_tenant_segment(tenant_id));
-    stored_doc_id
-        .strip_prefix(&prefix)
-        .unwrap_or(stored_doc_id)
-        .to_string()
 }

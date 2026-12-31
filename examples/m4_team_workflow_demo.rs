@@ -115,6 +115,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         max_tokens: 5000,
         max_cost_usd: 0.5,
         max_parallel_tools: 2,
+        ..Default::default()
     });
 
     let lp_out = readonly_team

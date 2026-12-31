@@ -2,6 +2,7 @@
 name = "rago"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lints]
@@ -19,7 +20,7 @@ eval = ["dep:rago-eval"]
 guardian = ["dep:rago-guardian"]
 security = ["dep:rago-security"]
 sqlite = ["dep:rago-storage", "rago-storage/sqlite", "rago-knowledge?/sqlite"]
-postgres = ["dep:rago-storage", "rago-storage/postgres"]
+postgres = ["dep:rago-storage", "rago-storage/postgres", "rago-harness?/postgres"]
 harness = ["dep:rago-harness"]
 docker-sandbox = ["harness", "rago-harness/docker-sandbox"]
 ml-guard = ["guardian", "rago-guardian/ml-guard"]
@@ -33,6 +34,7 @@ qdrant = ["knowledge", "rago-knowledge/qdrant"]
 opensearch = ["knowledge", "rago-knowledge/opensearch"]
 milvus = ["knowledge", "rago-knowledge/milvus"]
 neo4j = ["knowledge", "rago-knowledge/neo4j"]
+office = ["knowledge", "rago-knowledge/office"]
 gateway-sdk = ["dep:rago-gateway-sdk"]
 server = ["dep:rago-server"]
 

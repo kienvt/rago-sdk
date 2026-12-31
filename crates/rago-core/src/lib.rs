@@ -21,8 +21,8 @@ pub use hooks::{
 };
 pub use mock::{MockModel, MockTurn};
 pub use spec::{
-    AgentSpec, BudgetSpec, GuardianSpec, ModelPricing, ModelSpec, TeamModeSpec, TeamSpec,
-    WorkflowSpec,
+    AgentSpec, BudgetSpec, EventVisibilitySpec, GuardianSpec, HistorySpec, ModelPricing, ModelSpec,
+    TeamModeSpec, TeamSpec, WorkflowSpec,
 };
 pub use traits::{
     EmbeddingModel, KnowledgeRetriever, Member, Model, SkillCatalog, Storage, Tool,
@@ -32,8 +32,9 @@ pub use types::{
     AiRiskTier, AuditRecord, ContentPart, DataClassification, ErasureReport,
     MALFORMED_TOOL_ARGS_KEY, MemoryRecord, Message, ModelRequest, ModelResponse, ModelStreamChunk,
     Principal, ResponseFormat, RetrievedContext, Role, RunCheckpoint, RunContext, RunInput,
-    RunOutput, RunRecord, SessionOwner, StructuredOutputSpec, TaintLevel, TokenUsage,
-    ToolCallRequest, ToolCapability, ToolDefinition, ToolOutput,
+    RunOutput, RunQuery, RunRecord, SessionOwner, SessionSummary, StructuredOutputSpec, TaintLevel,
+    TokenUsage, ToolCallRequest, ToolCapability, ToolChoice, ToolDefinition, ToolOutput,
+    strip_unverified_client_parts,
 };
 
 #[cfg(test)]

@@ -370,13 +370,18 @@ impl LoaderRegistry {
     }
 
     /// Creates a registry pre-populated with all pure-Rust built-in loaders
-    /// (`Markdown`, `PlainText`, `Html`, `JsonCsv`).
+    /// (`Markdown`, `PlainText`, `Html`, `JsonCsv`, and Word and Excel with the `office` feature).
     pub fn with_defaults() -> Self {
         let mut reg = Self::new();
         reg.register(Arc::new(MarkdownLoader));
         reg.register(Arc::new(PlainTextLoader));
         reg.register(Arc::new(HtmlLoader));
         reg.register(Arc::new(JsonCsvLoader));
+        #[cfg(feature = "office")]
+        {
+            reg.register(Arc::new(crate::office::DocxLoader));
+            reg.register(Arc::new(crate::office::SpreadsheetLoader));
+        }
         reg
     }
 

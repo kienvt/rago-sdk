@@ -212,6 +212,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai_risk_tier: AiRiskTier::Medium,
         data_classification: DataClassification::Level1Public,
         strict_grounded: true,
+        ..Default::default()
     };
 
     let model: Arc<dyn Model> = Arc::new(mock);

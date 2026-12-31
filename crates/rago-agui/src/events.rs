@@ -15,6 +15,32 @@ pub enum ReasoningEventMode {
     Reasoning,
     Thinking,
     Both,
+    /// Sends no reasoning at all, for channels end users can read (#136).
+    Hidden,
+}
+
+/// One AG-UI 1.0 `Interrupt`: a question the run stopped on, answered through
+/// `RunAgentInput.resume[]` by `id` (#94, #117).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgUiInterrupt {
+    pub id: String,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<Value>,
+}
+
+/// AG-UI 1.0 `RunFinishedOutcome`, discriminated by `"type"` (#117).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum AgUiRunOutcome {
+    Success,
+    Interrupt { interrupts: Vec<AgUiInterrupt> },
+    Cancelled,
 }
 
 /// Official AG-UI 1.0 streaming event wire schema (`SCREAMING_SNAKE_CASE` discriminator `"type"`
@@ -37,12 +63,10 @@ pub enum AgUiEvent {
         run_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<Value>,
-        /// AG-UI 1.0 run outcome (`"success"` or `"interrupt"` on HITL pause, #94).
+        /// AG-UI 1.0 run outcome (`{"type":"success"}`, or `{"type":"interrupt","interrupts":[…]}`
+        /// on HITL pause, #94, #117).
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        outcome: Option<String>,
-        /// AG-UI 1.0 interrupt descriptor populated when `outcome == Some("interrupt")` (#94).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        interrupt: Option<Value>,
+        outcome: Option<AgUiRunOutcome>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timestamp: Option<i64>,
     },

@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rago_core::{RagoError, ToolCapability};
+use reqwest::header::{HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 
 /// OAuth 2.0 client configuration for remote Streamable HTTP MCP servers.
@@ -37,7 +38,7 @@ impl std::fmt::Debug for McpOAuthConfig {
 }
 
 /// Transport configuration for connecting to an external MCP server via `rmcp`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum McpTransportConfig {
     Stdio {
@@ -57,7 +58,45 @@ pub enum McpTransportConfig {
         bearer_token: Option<String>,
         #[serde(default)]
         oauth: Option<McpOAuthConfig>,
+        /// Extra headers sent with every request, for servers and API gateways that expect
+        /// something else than a bearer token (#154).
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: BTreeMap<String, String>,
     },
+}
+
+/// Prints the names of environment variables and headers, never their values.
+impl std::fmt::Debug for McpTransportConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stdio {
+                command,
+                args,
+                env,
+                auto_restart,
+                max_restarts,
+            } => f
+                .debug_struct("Stdio")
+                .field("command", command)
+                .field("args", args)
+                .field("env", &env.keys().collect::<Vec<_>>())
+                .field("auto_restart", auto_restart)
+                .field("max_restarts", max_restarts)
+                .finish(),
+            Self::StreamableHttp {
+                url,
+                bearer_token,
+                oauth,
+                headers,
+            } => f
+                .debug_struct("StreamableHttp")
+                .field("url", url)
+                .field("bearer_token", &bearer_token.as_ref().map(|_| "[REDACTED]"))
+                .field("oauth", oauth)
+                .field("headers", &headers.keys().collect::<Vec<_>>())
+                .finish(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -117,10 +156,19 @@ impl McpServerConfig {
                 url: url.into(),
                 bearer_token: None,
                 oauth: None,
+                headers: BTreeMap::new(),
             },
             capabilities: default_mcp_capabilities(),
             tool_timeout_secs: default_tool_timeout_secs(),
         }
+    }
+
+    /// Adds a header to every request of a Streamable HTTP connection (#154). Has no effect on stdio.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        if let McpTransportConfig::StreamableHttp { headers, .. } = &mut self.transport {
+            headers.insert(name.into(), value.into());
+        }
+        self
     }
 
     pub fn with_tool_timeout_secs(mut self, secs: u64) -> Self {
@@ -148,7 +196,13 @@ impl McpServerConfig {
                     ));
                 }
             }
-            McpTransportConfig::StreamableHttp { url, oauth, .. } => {
+            McpTransportConfig::StreamableHttp {
+                url,
+                oauth,
+                headers,
+                ..
+            } => {
+                http_headers(headers)?;
                 if !url.starts_with("http://") && !url.starts_with("https://") {
                     return Err(RagoError::InvalidSpec(format!(
                         "MCP Streamable HTTP url must start with http:// or https://, got '{url}'"
@@ -173,6 +227,22 @@ impl McpServerConfig {
     }
 }
 
+/// Parses configured headers. Errors name the header but never show its value.
+pub(crate) fn http_headers(
+    headers: &BTreeMap<String, String>,
+) -> Result<HashMap<HeaderName, HeaderValue>, RagoError> {
+    headers
+        .iter()
+        .map(|(name, value)| {
+            let invalid = || RagoError::InvalidSpec(format!("invalid MCP header '{name}'"));
+            let key = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
+            let mut value = HeaderValue::from_str(value).map_err(|_| invalid())?;
+            value.set_sensitive(true);
+            Ok((key, value))
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -191,6 +261,24 @@ mod tests {
 
         let bad_url = McpServerConfig::streamable_http("remote", "ftp://invalid");
         assert!(bad_url.validate().is_err());
+    }
+
+    #[test]
+    fn custom_headers_are_checked_and_never_printed() {
+        let cfg = McpServerConfig::streamable_http("remote", "https://mcp.example.com/mcp")
+            .with_header("X-Api-Key", "super-secret-header");
+        assert!(cfg.validate().is_ok());
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("X-Api-Key"));
+        assert!(!dbg.contains("super-secret-header"));
+
+        for (name, value) in [("bad name", "x"), ("X-Ok", "line\nbreak")] {
+            let err = McpServerConfig::streamable_http("remote", "https://mcp.example.com/mcp")
+                .with_header(name, value)
+                .validate()
+                .unwrap_err();
+            assert!(!err.to_string().contains(value) || name == "bad name");
+        }
     }
 
     #[test]

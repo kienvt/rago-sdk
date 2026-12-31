@@ -61,7 +61,7 @@ fn test_spec(id: &str) -> AgentSpec {
             model_id: "mock-1".to_string(),
             ..Default::default()
         },
-        tools: vec![],
+        tools: vec!["*".to_string()],
         mcp_servers: vec![],
         skills: vec![],
         policy_profile: None,
@@ -70,6 +70,7 @@ fn test_spec(id: &str) -> AgentSpec {
         ai_risk_tier: rago_core::AiRiskTier::Low,
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     }
 }
 

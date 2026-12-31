@@ -8,6 +8,8 @@ pub mod lexical;
 pub mod loader;
 #[cfg(feature = "milvus")]
 pub mod milvus;
+#[cfg(feature = "office")]
+pub mod office;
 #[cfg(feature = "opensearch")]
 pub mod opensearch;
 #[cfg(feature = "pgvector")]
@@ -57,6 +59,8 @@ pub use loader::{
 };
 #[cfg(feature = "milvus")]
 pub use milvus::{MilvusStore, compile_milvus_filter};
+#[cfg(feature = "office")]
+pub use office::{DocxLoader, SpreadsheetLoader};
 #[cfg(feature = "opensearch")]
 pub use opensearch::{OpenSearchStore, compile_opensearch_filter};
 #[cfg(feature = "pgvector")]
@@ -71,7 +75,7 @@ pub use rerank::{HttpReranker, NoOpReranker, Reranker};
 pub use sqlite_store::SqliteHybridStore;
 pub use store::{
     InMemoryVectorStore, SearchHit, VectorRecord, VectorStore, cosine_similarity,
-    matches_metadata_filter,
+    matches_metadata_filter, scope_doc_id_for_tenant, unscope_doc_id_for_tenant,
 };
 pub use sync::{
     ContentCipher, DocumentStatus, DocumentSyncRecord, InMemoryTocSyncStore, NoOpContentCipher,

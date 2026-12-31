@@ -12,11 +12,11 @@ pub mod utf8;
 pub use injection::{InjectionGuard, InjectionVerdict};
 pub use leak::{
     CanaryGuard, IdentityScrubMode, ModelIdentityScrubber, NgramLeakGuard, ScrubAction,
-    ScrubOutcome, strip_public_sections,
+    ScrubOutcome, remove_public_markers, strip_public_sections,
 };
 pub use mask_vault::{
-    MaskVault, MaskVaultSnapshot, UnmaskPolicy, derive_vault_key, luhn_valid,
-    redact_sensitive_json, shannon_entropy,
+    DEFAULT_REDACTION_TEXT, MaskVault, MaskVaultSnapshot, UnmaskPolicy, derive_legacy_vault_key,
+    derive_vault_key, luhn_valid, redact_sensitive_json, shannon_entropy, vault_key_configured,
 };
 #[cfg(feature = "ml-guard")]
 pub use ml_guard::{

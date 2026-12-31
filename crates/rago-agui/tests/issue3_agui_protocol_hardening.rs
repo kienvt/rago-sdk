@@ -6,8 +6,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures::StreamExt;
 use rago_agui::{
-    AgUiAdapter, AgUiEvent, AgUiEventTranslator, AgUiResume, RunAgentInput,
-    agui_input_to_rago_input,
+    AgUiAdapter, AgUiEvent, AgUiEventTranslator, AgUiResume, AgUiResumeStatus, AgUiRunOutcome,
+    RunAgentInput, agui_input_to_rago_input,
 };
 use rago_core::{
     ContentPart, Member, RagoError, RunContext, RunEvent, RunInput, RunOutput, TokenUsage,
@@ -173,10 +173,9 @@ fn i92_and_i93_subagent_lifecycle_suppressed_and_concurrent_message_ids_isolated
     assert!(root_evts.iter().any(|e| matches!(
         e,
         AgUiEvent::RunFinished {
-            outcome: Some(outcome),
-            interrupt: Some(intr),
+            outcome: Some(AgUiRunOutcome::Interrupt { interrupts }),
             ..
-        } if outcome == "interrupt" && intr["id"] == "team_cp_root"
+        } if interrupts.len() == 1 && interrupts[0].id == "team_cp_root"
     )));
 }
 
@@ -319,7 +318,7 @@ impl Member for PausingMockMember {
 async fn i94_agui_adapter_supports_native_hitl_interrupt_and_resume_protocol() {
     let adapter = AgUiAdapter::for_member(Arc::new(PausingMockMember));
 
-    // 1. Initial run pauses with AG-UI 1.0 `RUN_FINISHED { outcome: "interrupt", interrupt: { id } }`
+    // 1. Initial run pauses with AG-UI 1.0 `RUN_FINISHED { outcome: { type: "interrupt", interrupts: [{ id }] } }`
     let req1 = RunAgentInput {
         thread_id: "th-94".to_string(),
         run_id: "run-94".to_string(),
@@ -337,10 +336,9 @@ async fn i94_agui_adapter_supports_native_hitl_interrupt_and_resume_protocol() {
         .iter()
         .find_map(|e| match e {
             AgUiEvent::RunFinished {
-                outcome: Some(o),
-                interrupt: Some(intr),
+                outcome: Some(AgUiRunOutcome::Interrupt { interrupts }),
                 ..
-            } if o == "interrupt" => intr.get("id").and_then(|v| v.as_str()).map(str::to_string),
+            } => interrupts.first().map(|i| i.id.clone()),
             _ => None,
         })
         .expect(
@@ -351,10 +349,11 @@ async fn i94_agui_adapter_supports_native_hitl_interrupt_and_resume_protocol() {
     let req2 = RunAgentInput {
         thread_id: "th-94".to_string(),
         run_id: "run-94".to_string(),
-        resume: Some(AgUiResume {
+        resume: Some(vec![AgUiResume {
             interrupt_id: Some(interrupt_id),
+            status: Some(AgUiResumeStatus::Resolved),
             payload: json!({ "decision": "approve_once" }),
-        }),
+        }]),
         ..Default::default()
     };
     let evts2: Vec<AgUiEvent> = adapter
@@ -378,8 +377,8 @@ async fn i94_agui_adapter_supports_native_hitl_interrupt_and_resume_protocol() {
     assert!(evts2.iter().any(|e| matches!(
         e,
         AgUiEvent::RunFinished {
-            outcome: Some(o),
+            outcome: Some(AgUiRunOutcome::Success),
             ..
-        } if o == "success"
+        }
     )));
 }

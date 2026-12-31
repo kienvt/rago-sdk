@@ -6,7 +6,7 @@ use eventsource_stream::Eventsource;
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     ContentPart, EmbeddingModel, Message, Model, ModelRequest, ModelResponse, ModelStreamChunk,
-    ProviderErrorCode, RagoError, Role, TokenUsage, ToolCallRequest,
+    ProviderErrorCode, RagoError, Role, TokenUsage, ToolCallRequest, ToolChoice,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -211,6 +211,20 @@ impl GeminiModel {
                     "tools".to_string(),
                     json!([{ "functionDeclarations": decls }]),
                 );
+                if let Some(choice) = &req.tool_choice {
+                    let config = match choice {
+                        ToolChoice::Auto => json!({ "mode": "AUTO" }),
+                        ToolChoice::None => json!({ "mode": "NONE" }),
+                        ToolChoice::Required => json!({ "mode": "ANY" }),
+                        ToolChoice::Tool { name } => {
+                            json!({ "mode": "ANY", "allowedFunctionNames": [name] })
+                        }
+                    };
+                    obj.insert(
+                        "toolConfig".to_string(),
+                        json!({ "functionCallingConfig": config }),
+                    );
+                }
             }
             if let Some(ref extra) = req.extra_body {
                 for (k, v) in extra {
@@ -259,8 +273,11 @@ impl GeminiModel {
             if resp.status().is_success() {
                 return Ok(resp);
             }
-            if is_retryable_status(status) && attempt < self.cfg.retry.max_retries {
-                let retry_after = parse_retry_after(resp.headers());
+            let retry_after = parse_retry_after(resp.headers());
+            if is_retryable_status(status)
+                && attempt < self.cfg.retry.max_retries
+                && !self.cfg.retry.retry_after_exceeds_limit(retry_after)
+            {
                 if !self
                     .cfg
                     .retry

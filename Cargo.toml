@@ -26,8 +26,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.5.0"
 edition = "2024"
+# Set by sqlx 0.9.
+rust-version = "1.94"
 license = "Apache-2.0"
 
 [workspace.lints.clippy]
@@ -36,26 +38,26 @@ expect_used = "deny"
 panic = "deny"
 
 [workspace.dependencies]
-rago-core = { path = "crates/rago-core", version = "0.1.0" }
-rago-macros = { path = "crates/rago-macros", version = "0.1.0" }
-rago-provider = { path = "crates/rago-provider", version = "0.1.0" }
-rago-guardian = { path = "crates/rago-guardian", version = "0.1.0" }
-rago-security = { path = "crates/rago-security", version = "0.1.0" }
-rago-storage = { path = "crates/rago-storage", version = "0.1.0" }
-rago-harness = { path = "crates/rago-harness", version = "0.1.0" }
-rago-mcp = { path = "crates/rago-mcp", version = "0.1.0" }
-rago-skills = { path = "crates/rago-skills", version = "0.1.0" }
-rago-agent = { path = "crates/rago-agent", version = "0.1.0" }
-rago-team = { path = "crates/rago-team", version = "0.1.0" }
-rago-workflow = { path = "crates/rago-workflow", version = "0.1.0" }
-rago-knowledge = { path = "crates/rago-knowledge", version = "0.1.0" }
-rago-gateway-sdk = { path = "crates/rago-gateway-sdk", version = "0.1.0" }
-rago-agui = { path = "crates/rago-agui", version = "0.1.0" }
-rago-acp = { path = "crates/rago-acp", version = "0.1.0" }
-rago-eval = { path = "crates/rago-eval", version = "0.1.0" }
-rago-enterprise = { path = "crates/rago-enterprise", version = "0.1.0" }
-rago-gov-vn = { path = "crates/rago-gov-vn", version = "0.1.0" }
-rago-server = { path = "crates/rago-server", version = "0.1.0" }
+rago-core = { path = "crates/rago-core", version = "0.5.0" }
+rago-macros = { path = "crates/rago-macros", version = "0.5.0" }
+rago-provider = { path = "crates/rago-provider", version = "0.5.0" }
+rago-guardian = { path = "crates/rago-guardian", version = "0.5.0" }
+rago-security = { path = "crates/rago-security", version = "0.5.0" }
+rago-storage = { path = "crates/rago-storage", version = "0.5.0" }
+rago-harness = { path = "crates/rago-harness", version = "0.5.0" }
+rago-mcp = { path = "crates/rago-mcp", version = "0.5.0" }
+rago-skills = { path = "crates/rago-skills", version = "0.5.0" }
+rago-agent = { path = "crates/rago-agent", version = "0.5.0" }
+rago-team = { path = "crates/rago-team", version = "0.5.0" }
+rago-workflow = { path = "crates/rago-workflow", version = "0.5.0" }
+rago-knowledge = { path = "crates/rago-knowledge", version = "0.5.0" }
+rago-gateway-sdk = { path = "crates/rago-gateway-sdk", version = "0.5.0" }
+rago-agui = { path = "crates/rago-agui", version = "0.5.0" }
+rago-acp = { path = "crates/rago-acp", version = "0.5.0" }
+rago-eval = { path = "crates/rago-eval", version = "0.5.0" }
+rago-enterprise = { path = "crates/rago-enterprise", version = "0.5.0" }
+rago-gov-vn = { path = "crates/rago-gov-vn", version = "0.5.0" }
+rago-server = { path = "crates/rago-server", version = "0.5.0" }
 
 ahash = "0.8"
 aho-corasick = "1.1"
@@ -66,6 +68,7 @@ base64 = "0.22"
 blake3 = "1.8"
 bollard = "0.22"
 bytes = "1"
+calamine = { version = "0.40", default-features = false, features = ["chrono"] }
 chrono = { version = "0.4", features = ["serde"] }
 eventsource-stream = "0.2"
 futures = "0.3"
@@ -83,6 +86,7 @@ ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "l
 portable-pty = "0.9"
 proc-macro2 = "1"
 qdrant-client = { version = "1.20", default-features = false, features = ["serde"] }
+quick-xml = { version = "0.42", default-features = false }
 quote = "1"
 rand = "0.9"
 regex = "1"
@@ -114,4 +118,5 @@ url = "2.5"
 utoipa = { version = "6", features = ["axum_extras", "chrono", "uuid"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 wiremock = "0.6"
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 zeroize = { version = "1.8", features = ["derive"] }

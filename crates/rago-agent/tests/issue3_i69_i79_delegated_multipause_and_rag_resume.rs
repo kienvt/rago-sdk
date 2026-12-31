@@ -277,14 +277,14 @@ guardian:
         .await
         .unwrap();
 
-    // 1. Resumed turn model request MUST still include the RAG context block in instructions!
+    // 1. Resumed turn model request MUST still include the RAG context block with the question!
     let reqs = model.recorded_requests();
     assert_eq!(reqs.len(), 2);
-    let resumed_instr = reqs[1].instructions.as_deref().unwrap_or("");
+    let question = reqs[1].messages[0].text_content();
     assert!(
-        resumed_instr.contains("ND-79/2025")
-            && resumed_instr.contains("Quy định xử lý hồ sơ sau khi phê duyệt HITL"),
-        "i79: RAG retrieved_context_block was lost on HITL resume! instructions={resumed_instr}"
+        question.contains("ND-79/2025")
+            && question.contains("Quy định xử lý hồ sơ sau khi phê duyệt HITL"),
+        "i79: RAG retrieved_context_block was lost on HITL resume! question={question}"
     );
 
     // 2. Final RunOutput.metadata MUST still include rago.retrieved_citations!

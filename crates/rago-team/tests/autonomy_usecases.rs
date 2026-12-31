@@ -143,6 +143,7 @@ async fn uc1_dynamic_supervisor_multi_round_reflection() {
         max_tokens: 10_000,
         max_cost_usd: 5.0,
         max_parallel_tools: 4,
+        ..Default::default()
     }));
 
     let delegate_tool = Arc::new(
@@ -603,6 +604,7 @@ async fn uc6_dynamic_delegation_enforces_shared_budget_cap() {
         max_tokens: 1000,
         max_cost_usd: 1.0,
         max_parallel_tools: 2,
+        ..Default::default()
     }));
     let delegate = DelegateToMemberTool::new(vec![worker], tight_budget).unwrap();
     let ctx = RunContext::new();

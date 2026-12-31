@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use chrono::{DateTime, Utc};
 use futures::stream::BoxStream;
 use tokio_util::sync::CancellationToken;
 
@@ -7,7 +8,8 @@ use crate::event::RunEvent;
 use crate::types::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, ModelRequest,
     ModelResponse, ModelStreamChunk, RetrievedContext, RunCheckpoint, RunContext, RunInput,
-    RunOutput, RunRecord, SessionOwner, ToolCapability, ToolDefinition, ToolOutput,
+    RunOutput, RunQuery, RunRecord, SessionOwner, SessionSummary, ToolCapability, ToolDefinition,
+    ToolOutput,
 };
 
 /// Provider-agnostic LLM interface.
@@ -215,6 +217,10 @@ pub trait KnowledgeRetriever: Send + Sync {
 }
 
 /// Durable storage contract for sessions, runs, checkpoints, memories, audit logs, and erasure.
+fn session_management_unsupported() -> RagoError {
+    RagoError::Storage("this storage backend does not support session management".to_string())
+}
+
 #[async_trait]
 pub trait Storage: Send + Sync {
     async fn append_message(&self, session_id: &str, msg: &Message) -> Result<(), RagoError>;
@@ -230,6 +236,60 @@ pub trait Storage: Send + Sync {
         msg: &Message,
     ) -> Result<(), RagoError> {
         self.append_message(session_id, msg).await
+    }
+
+    /// Same as `append_message_scoped`, but also records which run produced the message so that
+    /// `list_run_messages` can return it (#132).
+    #[allow(clippy::too_many_arguments)]
+    async fn append_run_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        data_classification: DataClassification,
+        _run_id: &str,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.append_message_scoped(session_id, tenant_id, subject_id, data_classification, msg)
+            .await
+    }
+
+    /// Messages one run added to its session, oldest first (#132). Runs recorded before the backend
+    /// kept track of this return an empty list.
+    async fn list_run_messages(
+        &self,
+        _tenant_id: &str,
+        _run_id: &str,
+    ) -> Result<Vec<Message>, RagoError> {
+        Ok(Vec::new())
+    }
+
+    /// Lists stored conversations of a tenant, optionally of one subject, most recently active
+    /// first (#147).
+    async fn list_sessions(
+        &self,
+        _tenant_id: &str,
+        _subject_id: Option<&str>,
+        _limit: usize,
+        _offset: usize,
+    ) -> Result<Vec<SessionSummary>, RagoError> {
+        Err(session_management_unsupported())
+    }
+
+    /// Deletes one conversation: messages, runs, checkpoints and the PII vault. Long-term memories
+    /// belong to the subject and stay (#147). Returns whether anything was deleted.
+    async fn delete_session(&self, _tenant_id: &str, _session_id: &str) -> Result<bool, RagoError> {
+        Err(session_management_unsupported())
+    }
+
+    /// Deletes every conversation without activity since `cutoff`, for one tenant or for all, and
+    /// returns how many were deleted (#147).
+    async fn delete_inactive_sessions(
+        &self,
+        _tenant_id: Option<&str>,
+        _cutoff: DateTime<Utc>,
+    ) -> Result<u64, RagoError> {
+        Err(session_management_unsupported())
     }
 
     /// Returns the owning `(tenant_id, subject_id)` of an existing session, or `None` if unknown.
@@ -293,6 +353,23 @@ pub trait Storage: Send + Sync {
         _limit: usize,
     ) -> Result<Vec<RunRecord>, RagoError> {
         Ok(Vec::new())
+    }
+
+    /// Lists runs of a tenant that match `query`, newest first (#148).
+    async fn query_runs(
+        &self,
+        tenant_id: &str,
+        query: &RunQuery,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        let runs = self
+            .list_runs(tenant_id, query.session_id.as_deref(), usize::MAX)
+            .await?;
+        Ok(runs
+            .into_iter()
+            .filter(|run| query.matches(run))
+            .skip(query.offset)
+            .take(query.limit)
+            .collect())
     }
 
     async fn save_memory(&self, _record: &MemoryRecord) -> Result<(), RagoError> {

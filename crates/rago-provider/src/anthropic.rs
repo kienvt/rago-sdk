@@ -6,7 +6,7 @@ use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     ContentPart, MALFORMED_TOOL_ARGS_KEY, Message, Model, ModelRequest, ModelResponse,
     ModelStreamChunk, ProviderErrorCode, RagoError, ResponseFormat, Role, TokenUsage,
-    ToolCallRequest,
+    ToolCallRequest, ToolChoice,
 };
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -181,6 +181,13 @@ impl AnthropicMessagesModel {
             system_blocks.push(blk);
         }
 
+        if matches!(req.response_format, Some(ResponseFormat::JsonObject)) {
+            system_blocks.push(json!({
+                "type": "text",
+                "text": "Reply with a single valid JSON object only: no prose, no Markdown code fence."
+            }));
+        }
+
         let mut messages_json: Vec<Value> = Vec::new();
         for msg in &req.messages {
             if msg.role == Role::System {
@@ -255,17 +262,9 @@ impl AnthropicMessagesModel {
                             }),
                         );
                     }
-                    ResponseFormat::JsonObject => {
-                        obj.insert(
-                            "output_config".to_string(),
-                            json!({
-                                "format": {
-                                    "type": "json_schema",
-                                    "schema": { "type": "object", "additionalProperties": true }
-                                }
-                            }),
-                        );
-                    }
+                    // #124: the API only accepts schemas with `additionalProperties: false`, which
+                    // cannot describe "any object"; `system` carries the instruction instead.
+                    ResponseFormat::JsonObject => {}
                     ResponseFormat::Raw(raw) => {
                         obj.insert("output_config".to_string(), json!({ "format": raw }));
                     }
@@ -302,6 +301,22 @@ impl AnthropicMessagesModel {
                     })
                     .collect();
                 obj.insert("tools".to_string(), Value::Array(tools));
+                let parallel_off = req.parallel_tool_calls == Some(false);
+                if req.tool_choice.is_some() || parallel_off {
+                    let mut choice = match &req.tool_choice {
+                        None | Some(ToolChoice::Auto) => json!({ "type": "auto" }),
+                        Some(ToolChoice::None) => json!({ "type": "none" }),
+                        Some(ToolChoice::Required) => json!({ "type": "any" }),
+                        Some(ToolChoice::Tool { name }) => json!({ "type": "tool", "name": name }),
+                    };
+                    if parallel_off
+                        && req.tool_choice != Some(ToolChoice::None)
+                        && let Some(c) = choice.as_object_mut()
+                    {
+                        c.insert("disable_parallel_tool_use".to_string(), json!(true));
+                    }
+                    obj.insert("tool_choice".to_string(), choice);
+                }
             }
             if let Some(ref extra) = req.extra_body {
                 for (k, v) in extra {
@@ -350,8 +365,11 @@ impl AnthropicMessagesModel {
             if resp.status().is_success() {
                 return Ok(resp);
             }
-            if is_retryable_status(status) && attempt < self.cfg.retry.max_retries {
-                let retry_after = parse_retry_after(resp.headers());
+            let retry_after = parse_retry_after(resp.headers());
+            if is_retryable_status(status)
+                && attempt < self.cfg.retry.max_retries
+                && !self.cfg.retry.retry_after_exceeds_limit(retry_after)
+            {
                 if !self
                     .cfg
                     .retry
@@ -412,6 +430,7 @@ impl Model for AnthropicMessagesModel {
             let mut active_tool_id: Option<String> = None;
             let mut active_tool_name: Option<String> = None;
             let mut active_tool_json = String::new();
+            let mut active_thinking: Option<(String, String)> = None;
             let mut usage = TokenUsage::default();
 
             loop {
@@ -476,7 +495,30 @@ impl Model for AnthropicMessagesModel {
                         }
                     }
                     "content_block_start" => {
-                        if let Some(cb) = val.get("content_block")
+                        let block = val.get("content_block");
+                        match block.and_then(|b| b.get("type")).and_then(Value::as_str) {
+                            Some("thinking") => {
+                                active_thinking = Some((String::new(), String::new()));
+                            }
+                            // #122: encrypted reasoning arrives complete and must be sent back.
+                            Some("redacted_thinking") => {
+                                if let Some(data) =
+                                    block.and_then(|b| b.get("data")).and_then(Value::as_str)
+                                    && tx
+                                        .send(Ok(ModelStreamChunk::ThinkingBlock(
+                                            ContentPart::RedactedThinking {
+                                                data: data.to_string(),
+                                            },
+                                        )))
+                                        .await
+                                        .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                        if let Some(cb) = block
                             && cb.get("type").and_then(Value::as_str) == Some("tool_use")
                         {
                             active_tool_id = cb.get("id").and_then(Value::as_str).map(String::from);
@@ -501,6 +543,11 @@ impl Model for AnthropicMessagesModel {
                                 }
                                 Some("thinking_delta") => {
                                     if let Some(t) = delta.get("thinking").and_then(Value::as_str)
+                                        && let Some((text, _)) = &mut active_thinking
+                                    {
+                                        text.push_str(t);
+                                    }
+                                    if let Some(t) = delta.get("thinking").and_then(Value::as_str)
                                         && !t.is_empty()
                                         && tx
                                             .send(Ok(ModelStreamChunk::ThinkingDelta(
@@ -515,6 +562,12 @@ impl Model for AnthropicMessagesModel {
                                 Some("signature_delta") => {
                                     // #107: Preserve cryptographic thinking signature for multi-turn
                                     // extended-thinking tool calls!
+                                    if let Some(sig) =
+                                        delta.get("signature").and_then(Value::as_str)
+                                        && let Some((_, signature)) = &mut active_thinking
+                                    {
+                                        signature.push_str(sig);
+                                    }
                                     if let Some(sig) =
                                         delta.get("signature").and_then(Value::as_str)
                                         && !sig.is_empty()
@@ -540,6 +593,20 @@ impl Model for AnthropicMessagesModel {
                         }
                     }
                     "content_block_stop" => {
+                        // #120, #121: hand over each block separately and unedited; the signature
+                        // is only valid for the exact text it was issued with.
+                        if let Some((text, signature)) = active_thinking.take()
+                            && !signature.is_empty()
+                            && tx
+                                .send(Ok(ModelStreamChunk::ThinkingBlock(ContentPart::Thinking {
+                                    text,
+                                    signature: Some(signature),
+                                })))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
                         if let (Some(call_id), Some(name)) =
                             (active_tool_id.take(), active_tool_name.take())
                         {
@@ -630,6 +697,9 @@ fn encode_anthropic_message(msg: &Message) -> Option<Value> {
         match part {
             ContentPart::Text { text } if !text.is_empty() => {
                 blocks.push(json!({ "type": "text", "text": text }));
+            }
+            ContentPart::RedactedThinking { data } => {
+                blocks.push(json!({ "type": "redacted_thinking", "data": data }));
             }
             ContentPart::Thinking { text, signature }
                 if !text.is_empty() || signature.is_some() =>

@@ -66,3 +66,12 @@ Minh họa trọn vẹn các năng lực Đợt 3 không cần API key: `AgUiAda
 ```bash
 cargo run -p rago-examples --bin p3_ecosystem_agui_acp_eval_demo
 ```
+
+### Nhúng vào ứng dụng có sẵn & Đo độ trễ
+```bash
+# Ứng dụng Axum có đăng nhập riêng gọi agent, trả lời theo luồng, xoá hội thoại
+cargo run -p rago-examples --bin embed_in_app
+
+# Chi phí của SDK và (nếu đặt BENCH_BASE_URL) thời gian tới chữ đầu tiên với model thật
+cargo run --release -p rago-examples --bin latency_bench
+```

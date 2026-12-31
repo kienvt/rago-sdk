@@ -43,6 +43,10 @@ pub struct ModelSpec {
     pub temperature: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
+    /// Size of the model's context window in tokens. When set, the agent compacts the conversation
+    /// to fit it instead of using the fixed default (#151).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -81,6 +85,7 @@ impl std::fmt::Debug for ModelSpec {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("temperature", &self.temperature)
             .field("max_output_tokens", &self.max_output_tokens)
+            .field("context_window_tokens", &self.context_window_tokens)
             .field("top_p", &self.top_p)
             .field("frequency_penalty", &self.frequency_penalty)
             .field("presence_penalty", &self.presence_penalty)
@@ -107,6 +112,7 @@ impl Default for ModelSpec {
             api_key: None,
             temperature: None,
             max_output_tokens: None,
+            context_window_tokens: None,
             top_p: None,
             frequency_penalty: None,
             presence_penalty: None,
@@ -137,6 +143,10 @@ pub struct BudgetSpec {
     pub max_cost_usd: f64,
     #[serde(default = "default_max_parallel_tools")]
     pub max_parallel_tools: usize,
+    /// How many tool calls one run may execute in total (`None` = no limit, `0` = none). Calls over
+    /// the limit are refused and the model is asked to answer with what it already has (#149).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls: Option<u32>,
 }
 
 fn default_max_turns() -> u32 {
@@ -162,8 +172,34 @@ impl Default for BudgetSpec {
             max_tokens: default_max_tokens(),
             max_cost_usd: default_max_cost_usd(),
             max_parallel_tools: default_max_parallel_tools(),
+            max_tool_calls: None,
         }
     }
+}
+
+/// How much of a stored conversation is sent back to the model (#137). Whichever limit is reached
+/// first applies; an unset field keeps the agent's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HistorySpec {
+    /// Number of messages. `0` turns automatic recall off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_messages: Option<usize>,
+    /// Number of questions, each counted together with its tool calls and answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+}
+
+/// What is left out of the event stream. Use it for channels that end users can read (#136).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EventVisibilitySpec {
+    #[serde(default)]
+    pub hide_reasoning: bool,
+    /// Sends `{}` as the arguments of tools that run on the server. Frontend tools keep theirs,
+    /// since the client has to execute them.
+    #[serde(default)]
+    pub hide_tool_args: bool,
+    #[serde(default)]
+    pub hide_tool_output: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +236,10 @@ pub struct GuardianSpec {
     /// Tool names authorized to receive unmasked PII arguments right before execution.
     #[serde(default)]
     pub pii_unmask_tools: Vec<String>,
+}
+
+fn default_tools() -> Vec<String> {
+    vec!["*".to_string()]
 }
 
 fn default_true() -> bool {
@@ -242,7 +282,10 @@ pub struct AgentSpec {
     pub brand_name: String,
     pub instructions: String,
     pub model: ModelSpec,
-    #[serde(default)]
+    /// Names of the tools this agent may use. `["*"]` grants every registered tool and is also what
+    /// a YAML/JSON spec without a `tools` key gets; `[]` grants none (#159). When `mcp_servers` is
+    /// set, `"*"` is ignored: list the local tools by name.
+    #[serde(default = "default_tools")]
     pub tools: Vec<String>,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
@@ -260,6 +303,35 @@ pub struct AgentSpec {
     pub data_classification: DataClassification,
     #[serde(default)]
     pub strict_grounded: bool,
+    #[serde(default)]
+    pub history: HistorySpec,
+    #[serde(default)]
+    pub events: EventVisibilitySpec,
+}
+
+/// Defaults of a YAML/JSON spec. `id`, `instructions` and `model.model_id` still have to be filled
+/// in, otherwise [`AgentSpec::validate`] fails.
+impl Default for AgentSpec {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            brand_name: default_brand_name(),
+            instructions: String::new(),
+            model: ModelSpec::default(),
+            tools: default_tools(),
+            mcp_servers: Vec::new(),
+            skills: Vec::new(),
+            policy_profile: None,
+            budget: BudgetSpec::default(),
+            guardian: GuardianSpec::default(),
+            ai_risk_tier: AiRiskTier::default(),
+            data_classification: DataClassification::default(),
+            strict_grounded: false,
+            history: HistorySpec::default(),
+            events: EventVisibilitySpec::default(),
+        }
+    }
 }
 
 fn default_brand_name() -> String {
@@ -309,6 +381,11 @@ impl AgentSpec {
         if self.budget.max_parallel_tools == 0 {
             return Err(RagoError::InvalidSpec(
                 "budget.max_parallel_tools must be >= 1".to_string(),
+            ));
+        }
+        if self.model.context_window_tokens == Some(0) {
+            return Err(RagoError::InvalidSpec(
+                "model.context_window_tokens must be >= 1".to_string(),
             ));
         }
         Ok(())

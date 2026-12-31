@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Arc;
 
+use rago_agent::ToolRegistry;
 use rago_core::{DataClassification, RagoError};
+use rago_harness::{CalculatorTool, HttpApiTool, HttpApiToolSpec, SearxngSearch, WebSearchTool};
 use serde::{Deserialize, Serialize};
 
 /// Top-level dual-toggle runtime configuration (`platform.toml`) for `rago-server`
@@ -18,6 +21,46 @@ pub struct PlatformConfig {
     pub gov_vn: GovVnModulesToggle,
     #[serde(default)]
     pub gateways: GatewayBridgeConfig,
+    #[serde(default)]
+    pub tools: ToolsConfig,
+}
+
+/// Tools that agents of the stand-alone server may use, declared without writing Rust (#153, #155).
+/// An agent still has to be granted them through `tools` in its spec.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsConfig {
+    /// Registers the `calculator` tool.
+    #[serde(default)]
+    pub calculator: bool,
+    /// Address of a SearXNG instance; registers the `web_search` tool.
+    #[serde(default)]
+    pub searxng_url: Option<String>,
+    /// One tool per HTTP API endpoint (`[[tools.http]]`).
+    #[serde(default)]
+    pub http: Vec<HttpApiToolSpec>,
+}
+
+impl ToolsConfig {
+    pub fn build_registry(&self) -> Result<ToolRegistry, RagoError> {
+        let mut registry = ToolRegistry::new();
+        if self.calculator {
+            registry.register(CalculatorTool);
+        }
+        if let Some(url) = &self.searxng_url {
+            registry.register(WebSearchTool::new(Arc::new(SearxngSearch::new(url)?)));
+        }
+        for spec in &self.http {
+            if registry.get(&spec.name).is_some() {
+                return Err(RagoError::InvalidSpec(format!(
+                    "tool '{}' is declared twice",
+                    spec.name
+                )));
+            }
+            registry.register(HttpApiTool::new(spec.clone())?);
+        }
+        Ok(registry)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +101,9 @@ pub struct ServerConfig {
     pub api_keys: Vec<ServerApiKeyConfig>,
     #[serde(default = "default_profile")]
     pub profile: String,
+    /// Deletes conversations that have been inactive for this many days (`None` keeps them, #147).
+    #[serde(default)]
+    pub session_retention_days: Option<u32>,
 }
 
 fn default_bind_addr() -> String {
@@ -78,6 +124,7 @@ impl Default for ServerConfig {
             policy_file: None,
             api_keys: Vec::new(),
             profile: default_profile(),
+            session_retention_days: None,
         }
     }
 }

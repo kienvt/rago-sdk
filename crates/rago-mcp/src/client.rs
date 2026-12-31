@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 use tokio::process::Command;
 use tokio::sync::RwLock;
 
-use crate::config::{McpServerConfig, McpTransportConfig};
+use crate::config::{McpServerConfig, McpTransportConfig, http_headers};
 
 /// Managed connection to a single external MCP server via official `rmcp`.
 /// Supports concurrent tool invocations via `RwLock` read guards, per-call timeouts,
@@ -293,8 +293,10 @@ async fn spawn_rmcp_service(
             url,
             bearer_token,
             oauth,
+            headers,
         } => {
-            let mut http_cfg = StreamableHttpClientTransportConfig::with_uri(url.clone());
+            let mut http_cfg = StreamableHttpClientTransportConfig::with_uri(url.clone())
+                .custom_headers(http_headers(headers)?);
             let token = if let Some(tok) = bearer_token.clone() {
                 Some(tok)
             } else if let Some(oauth_cfg) = oauth {

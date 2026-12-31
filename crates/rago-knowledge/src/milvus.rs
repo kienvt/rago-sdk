@@ -298,6 +298,31 @@ impl VectorStore for MilvusStore {
             .unwrap_or(0))
     }
 
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError> {
+        let filter = format!(
+            "doc_id == \"{}\" and metadata[\"tenant_id\"] == \"{}\"",
+            escape_milvus_str(doc_id),
+            escape_milvus_str(tenant_id)
+        );
+        let resp = self
+            .post_v2(
+                "/v2/vectordb/entities/delete",
+                json!({
+                    "collectionName": self.collection_name,
+                    "filter": filter
+                }),
+            )
+            .await?;
+        Ok(resp
+            .pointer("/data/deleteCount")
+            .and_then(Value::as_u64)
+            .unwrap_or(0))
+    }
+
     async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
         let filter = format!("doc_id == \"{}\"", escape_milvus_str(doc_id));
         let resp = self

@@ -63,6 +63,7 @@ fn base_spec(id: &str) -> AgentSpec {
         ai_risk_tier: rago_core::AiRiskTier::Low,
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     }
 }
 

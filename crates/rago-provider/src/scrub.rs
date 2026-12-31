@@ -102,6 +102,12 @@ pub async fn scrub_http_response(provider: &str, resp: reqwest::Response) -> Rag
             body_bytes = body_text.len(),
             "upstream model backend returned non-success HTTP status"
         );
+        if matches!(status, 400 | 413 | 422) && is_context_length_error(&body_text) {
+            return RagoError::provider(
+                ProviderErrorCode::ContextLengthExceeded,
+                "conversation is longer than the model context window",
+            );
+        }
     } else {
         tracing::warn!(
             provider = %provider,
@@ -113,9 +119,39 @@ pub async fn scrub_http_response(provider: &str, resp: reqwest::Response) -> Rag
     scrub_http_status(status)
 }
 
+/// Recognizes the "prompt too long" wording used by hosted APIs and self-hosted servers (#134).
+fn is_context_length_error(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    [
+        "context_length_exceeded",
+        "exceed_context_size",
+        "maximum context length",
+        "prompt is too long",
+        "exceeds the maximum number of tokens",
+        "exceeds the available context size",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recognizes_context_length_errors() {
+        for body in [
+            r#"{"error":{"code":"context_length_exceeded"}}"#,
+            r#"{"error":{"type":"exceed_context_size_error"}}"#,
+            r#"{"message":"This model's maximum context length is 8192 tokens"}"#,
+            r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        ] {
+            assert!(is_context_length_error(body), "{body}");
+        }
+        assert!(!is_context_length_error(
+            r#"{"error":{"message":"invalid tool schema"}}"#
+        ));
+    }
 
     #[test]
     fn scrubbed_errors_never_contain_vendor_keywords() {

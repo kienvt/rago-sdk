@@ -312,7 +312,7 @@ async fn rt18_selective_unmask_across_sse_chunk_boundary() {
     .unwrap();
     assert_eq!(out, "Đã gửi thành công tới canbo@chinhphu.vn lúc 10h.");
 
-    // Now verify KeepRedacted policy leaves the placeholder masked.
+    // KeepRedacted hides the value and does not show the internal placeholder either (#138).
     let s_redacted = GuardedSession::new(
         GuardianConfig {
             unmask_policy: UnmaskPolicy::KeepRedacted,
@@ -332,7 +332,7 @@ async fn rt18_selective_unmask_across_sse_chunk_boundary() {
     )
     .await
     .unwrap();
-    assert_eq!(out_redacted, "Người nhận: [[RAGO_PII_EMAIL_1]]");
+    assert_eq!(out_redacted, "Người nhận: [REDACTED]");
 }
 
 #[tokio::test]

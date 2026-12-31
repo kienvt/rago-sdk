@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{Column, Row, TypeInfo};
 
+use crate::http_api_tool::read_capped;
 use crate::jail::WorkspaceJail;
 
 /// Validates that a SQL statement is strictly read-only (`SELECT` / `WITH ... SELECT` / `EXPLAIN`)
@@ -422,13 +423,13 @@ impl Tool for HttpFetchTool {
         };
 
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| RagoError::ToolExecution {
-            tool: "http_fetch".to_string(),
-            reason: format!("failed reading HTTP body: {e}"),
-        })?;
-        let truncated = bytes.len() > self.config.max_body_bytes;
-        let slice = &bytes[..bytes.len().min(self.config.max_body_bytes)];
-        let text = String::from_utf8_lossy(slice).into_owned();
+        let (bytes, truncated) = read_capped(resp, self.config.max_body_bytes)
+            .await
+            .map_err(|e| RagoError::ToolExecution {
+                tool: "http_fetch".to_string(),
+                reason: format!("failed reading HTTP body: {e}"),
+            })?;
+        let text = String::from_utf8_lossy(&bytes).into_owned();
 
         let out = json!({
             "status": status,
