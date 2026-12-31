@@ -1,14 +1,43 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-/// AG-UI 1.0 HITL interrupt resume payload (`RunAgentInput.resume`, #94).
+/// Whether an AG-UI 1.0 interrupt was answered or abandoned (`ResumeEntry.status`, #116).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgUiResumeStatus {
+    Resolved,
+    Cancelled,
+}
+
+/// One AG-UI 1.0 `ResumeEntry` answering a HITL interrupt (`RunAgentInput.resume[]`, #94, #116).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgUiResume {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interrupt_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<AgUiResumeStatus>,
     #[serde(default)]
     pub payload: Value,
+}
+
+/// Accepts the AG-UI 1.0 `ResumeEntry[]` form and the single-object form used by rago v0.4.0.
+fn deserialize_resume<'de, D>(deserializer: D) -> Result<Option<Vec<AgUiResume>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        Many(Vec<AgUiResume>),
+        One(AgUiResume),
+    }
+    Ok(
+        Option::<OneOrMany>::deserialize(deserializer)?.map(|value| match value {
+            OneOrMany::Many(entries) => entries,
+            OneOrMany::One(entry) => vec![entry],
+        }),
+    )
 }
 
 /// Standard AG-UI 1.0 request payload sent by CopilotKit (`@ag-ui/client`) or any AG-UI frontend.
@@ -29,9 +58,13 @@ pub struct RunAgentInput {
     pub context: Vec<AgUiContext>,
     #[serde(default)]
     pub forwarded_props: Value,
-    /// Optional AG-UI 1.0 interrupt resume payload for HITL approval continuation (#94).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub resume: Option<AgUiResume>,
+    /// AG-UI 1.0 answers to the interrupts of the previous run (#94, #116).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_resume"
+    )]
+    pub resume: Option<Vec<AgUiResume>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -142,6 +175,8 @@ pub enum AgUiInputContent {
 pub enum AgUiMessageContent {
     Text(String),
     Parts(Vec<AgUiInputContent>),
+    /// Open JSON payload of an `activity` message (#97). Never forwarded to the model.
+    Activity(Map<String, Value>),
 }
 
 impl AgUiMessageContent {
@@ -149,6 +184,7 @@ impl AgUiMessageContent {
     pub fn text_only(&self) -> String {
         match self {
             Self::Text(s) => s.clone(),
+            Self::Activity(_) => String::new(),
             Self::Parts(parts) => parts
                 .iter()
                 .filter_map(|p| match p {
@@ -174,6 +210,7 @@ impl AgUiMessageContent {
                     vec![rago_core::ContentPart::Text { text: s.clone() }]
                 }
             }
+            Self::Activity(_) => Vec::new(),
             Self::Parts(parts) => parts
                 .iter()
                 .map(|p| match p {
@@ -272,6 +309,9 @@ pub struct AgUiMessage {
     pub tool_calls: Option<Vec<AgUiToolCall>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Producer-defined kind of an `activity` message (#97).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub activity_type: Option<String>,
 }
 
 impl AgUiMessage {
@@ -283,6 +323,7 @@ impl AgUiMessage {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            activity_type: None,
         }
     }
 
@@ -294,6 +335,7 @@ impl AgUiMessage {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            activity_type: None,
         }
     }
 
@@ -305,6 +347,7 @@ impl AgUiMessage {
             name: None,
             tool_calls: None,
             tool_call_id: None,
+            activity_type: None,
         }
     }
 
@@ -320,6 +363,7 @@ impl AgUiMessage {
             name: None,
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            activity_type: None,
         }
     }
 }

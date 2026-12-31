@@ -1,6 +1,6 @@
 use std::sync::Arc;
+use std::time::Duration;
 
-use rago_agent::ToolRegistry;
 use rago_core::{HookRegistry, NoOpAuditExporter};
 use rago_provider::ProviderRegistry;
 use rago_security::{AuditSink, PolicyGate, SecurityGuard};
@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let providers = ProviderRegistry::new();
     let registry = AgentRegistry::with_factory(
         providers,
-        ToolRegistry::new(),
+        platform_cfg.tools.build_registry()?,
         HookRegistry::new(),
         Some(security_guard),
         Some(storage.clone()),
@@ -57,6 +57,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with_auth(server_auth)
         .with_profile(platform_cfg.server.profile.clone())
         .with_gateway_bridge(platform_cfg.gateways.clone());
+
+    let _retention = platform_cfg.server.session_retention_days.map(|days| {
+        state.spawn_session_retention(
+            Duration::from_secs(u64::from(days) * 86_400),
+            Duration::from_secs(3_600),
+        )
+    });
 
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(&platform_cfg.server.bind_addr).await?;

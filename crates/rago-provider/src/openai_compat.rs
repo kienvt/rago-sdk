@@ -8,7 +8,7 @@ use futures::stream::{BoxStream, StreamExt};
 use rago_core::{
     ContentPart, EmbeddingModel, MALFORMED_TOOL_ARGS_KEY, Message, Model, ModelRequest,
     ModelResponse, ModelStreamChunk, ProviderErrorCode, RagoError, ResponseFormat, Role,
-    TokenUsage, ToolCallRequest,
+    TokenUsage, ToolCallRequest, ToolChoice,
 };
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::retry::{RetryPolicy, parse_retry_after};
 use crate::schema::normalize_strict_json_schema;
 use crate::scrub::{is_retryable_status, scrub_http_response, scrub_transport_error};
+use crate::think_tags::{ThinkTagMode, ThinkTagSplitter, split_think_tags};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CompatApiMode {
@@ -38,6 +39,12 @@ pub struct OpenAiCompatConfig {
     pub connect_timeout: Duration,
     /// Idle timeout between consecutive SSE chunks on streaming calls (does not cap total stream length).
     pub stream_idle_timeout: Duration,
+    /// Maximum silence before the first piece of output, so `FallbackModel` can switch backend
+    /// early without shortening pauses allowed later in the answer (`None` = use
+    /// `stream_idle_timeout`, #152).
+    pub first_token_timeout: Option<Duration>,
+    /// How reasoning mixed into `content` is separated from the answer (#131).
+    pub think_tag_mode: ThinkTagMode,
     /// Sends `"stream_options": { "include_usage": true }` on streaming calls (default `true`).
     pub include_stream_usage: bool,
     /// Normalizes tool schemas for OpenAI strict mode (default `false` for OpenAI-compatible backends).
@@ -58,6 +65,8 @@ impl std::fmt::Debug for OpenAiCompatConfig {
             .field("mode", &self.mode)
             .field("connect_timeout", &self.connect_timeout)
             .field("stream_idle_timeout", &self.stream_idle_timeout)
+            .field("first_token_timeout", &self.first_token_timeout)
+            .field("think_tag_mode", &self.think_tag_mode)
             .field("include_stream_usage", &self.include_stream_usage)
             .field("strict_tool_schemas", &self.strict_tool_schemas)
             .field("exact_endpoint_url", &self.exact_endpoint_url)
@@ -76,6 +85,8 @@ impl OpenAiCompatConfig {
             timeout: Duration::from_secs(120),
             connect_timeout: Duration::from_secs(15),
             stream_idle_timeout: Duration::from_secs(60),
+            first_token_timeout: None,
+            think_tag_mode: ThinkTagMode::default(),
             include_stream_usage: true,
             strict_tool_schemas: false,
             exact_endpoint_url: false,
@@ -111,6 +122,16 @@ impl OpenAiCompatConfig {
 
     pub fn with_stream_idle_timeout(mut self, timeout: Duration) -> Self {
         self.stream_idle_timeout = timeout;
+        self
+    }
+
+    pub fn with_first_token_timeout(mut self, timeout: Duration) -> Self {
+        self.first_token_timeout = Some(timeout);
+        self
+    }
+
+    pub fn with_think_tag_mode(mut self, mode: ThinkTagMode) -> Self {
+        self.think_tag_mode = mode;
         self
     }
 
@@ -218,8 +239,11 @@ impl OpenAiCompatModel {
                     if resp.status().is_success() {
                         return Ok(resp);
                     }
-                    if is_retryable_status(status) && attempt < self.config.retry.max_retries {
-                        let retry_after = parse_retry_after(resp.headers());
+                    let retry_after = parse_retry_after(resp.headers());
+                    if is_retryable_status(status)
+                        && attempt < self.config.retry.max_retries
+                        && !self.config.retry.retry_after_exceeds_limit(retry_after)
+                    {
                         if !self
                             .config
                             .retry
@@ -336,6 +360,22 @@ fn build_chat_completions_payload(
                 })
                 .collect();
             obj.insert("tools".to_string(), Value::Array(tools));
+            if let Some(choice) = &req.tool_choice {
+                obj.insert(
+                    "tool_choice".to_string(),
+                    match choice {
+                        ToolChoice::Auto => json!("auto"),
+                        ToolChoice::None => json!("none"),
+                        ToolChoice::Required => json!("required"),
+                        ToolChoice::Tool { name } => {
+                            json!({ "type": "function", "function": { "name": name } })
+                        }
+                    },
+                );
+            }
+            if let Some(parallel) = req.parallel_tool_calls {
+                obj.insert("parallel_tool_calls".to_string(), json!(parallel));
+            }
         }
         if let Some(ref fmt) = req.response_format {
             match fmt {
@@ -471,6 +511,7 @@ fn encode_message_for_chat(msg: &Message, out: &mut Vec<Value>) {
                             }
                         }
                         ContentPart::Thinking { .. }
+                        | ContentPart::RedactedThinking { .. }
                         | ContentPart::ToolCall(_)
                         | ContentPart::ToolResult { .. } => {}
                     }
@@ -590,17 +631,23 @@ impl Model for OpenAiCompatModel {
             .and_then(|arr| arr.first())
             .and_then(|c| c.get("message"));
 
-        let text = choice_msg
+        let content = choice_msg
             .and_then(|m| m.get("content"))
             .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
+            .unwrap_or_default();
 
         let thinking = choice_msg
             .and_then(|m| m.get("reasoning_content").or_else(|| m.get("reasoning")))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned);
+        let (thinking, text) = match thinking {
+            Some(native) => (Some(native), content.to_string()),
+            None => {
+                let (reasoning, answer) = split_think_tags(self.config.think_tag_mode, content);
+                ((!reasoning.is_empty()).then_some(reasoning), answer)
+            }
+        };
 
         let mut tool_calls = Vec::new();
         if let Some(calls) = choice_msg
@@ -666,6 +713,8 @@ impl Model for OpenAiCompatModel {
         let (tx, rx) = mpsc::channel::<Result<ModelStreamChunk, RagoError>>(64);
         let byte_stream = resp.bytes_stream();
         let idle_timeout = self.config.stream_idle_timeout;
+        let first_token_timeout = self.config.first_token_timeout.unwrap_or(idle_timeout);
+        let mut splitter = ThinkTagSplitter::new(self.config.think_tag_mode);
 
         tokio::spawn(async move {
             let mut event_stream = byte_stream.eventsource();
@@ -673,14 +722,22 @@ impl Model for OpenAiCompatModel {
             let mut saw_done = false;
             let mut last_finish_reason: Option<String> = None;
             let mut last_usage: Option<TokenUsage> = None;
+            // Role-only and empty chunks must not reset the first-token clock.
+            let first_token_deadline = tokio::time::Instant::now() + first_token_timeout;
+            let mut got_output = false;
 
             loop {
+                let wait = if got_output {
+                    idle_timeout
+                } else {
+                    first_token_deadline.saturating_duration_since(tokio::time::Instant::now())
+                };
                 let next_evt = tokio::select! {
                     _ = cancel.cancelled() => {
                         let _ = tx.send(Err(RagoError::Cancelled)).await;
                         return;
                     }
-                    timed = tokio::time::timeout(idle_timeout, event_stream.next()) => match timed {
+                    timed = tokio::time::timeout(wait, event_stream.next()) => match timed {
                         Ok(evt) => evt,
                         Err(_) => {
                             let _ = tx
@@ -776,25 +833,31 @@ impl Model for OpenAiCompatModel {
                             .or_else(|| delta.get("reasoning"))
                             .and_then(Value::as_str)
                             && !reasoning.is_empty()
-                            && tx
+                        {
+                            got_output = true;
+                            splitter.saw_native_reasoning();
+                            if tx
                                 .send(Ok(ModelStreamChunk::ThinkingDelta(reasoning.to_string())))
                                 .await
                                 .is_err()
-                        {
-                            return;
+                            {
+                                return;
+                            }
                         }
 
                         if let Some(content) = delta.get("content").and_then(Value::as_str)
                             && !content.is_empty()
-                            && tx
-                                .send(Ok(ModelStreamChunk::TextDelta(content.to_string())))
-                                .await
-                                .is_err()
                         {
-                            return;
+                            got_output = true;
+                            for chunk in splitter.push(content) {
+                                if tx.send(Ok(chunk)).await.is_err() {
+                                    return;
+                                }
+                            }
                         }
 
                         if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+                            got_output = true;
                             for tc in calls {
                                 let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0);
                                 let entry = pending_calls.entry(idx).or_default();
@@ -825,6 +888,12 @@ impl Model for OpenAiCompatModel {
                     )))
                     .await;
                 return;
+            }
+
+            for chunk in splitter.finish() {
+                if tx.send(Ok(chunk)).await.is_err() {
+                    return;
+                }
             }
 
             // Flush accumulated tool calls in deterministic index order.
@@ -969,8 +1038,11 @@ impl EmbeddingModel for OpenAiCompatEmbeddingModel {
                     if resp.status().is_success() {
                         break resp;
                     }
-                    if is_retryable_status(status) && attempt < self.config.retry.max_retries {
-                        let retry_after = parse_retry_after(resp.headers());
+                    let retry_after = parse_retry_after(resp.headers());
+                    if is_retryable_status(status)
+                        && attempt < self.config.retry.max_retries
+                        && !self.config.retry.retry_after_exceeds_limit(retry_after)
+                    {
                         if !self
                             .config
                             .retry

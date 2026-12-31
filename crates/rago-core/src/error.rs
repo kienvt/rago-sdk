@@ -9,6 +9,8 @@ pub enum ProviderErrorCode {
     AuthFailed,
     RateLimited,
     InvalidRequest,
+    /// The conversation no longer fits the model's context window (#134).
+    ContextLengthExceeded,
     UpstreamUnavailable,
     Timeout,
     StreamInterrupted,

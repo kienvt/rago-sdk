@@ -9,7 +9,7 @@ from .client import (
     parse_sse_lines,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "AsyncRagoClient",

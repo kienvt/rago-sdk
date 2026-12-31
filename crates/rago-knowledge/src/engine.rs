@@ -507,6 +507,17 @@ impl KnowledgeEngine {
         }
 
         let existing = self.sync_ledger.get_sync_record(&doc.id).await?;
+        // S36: every index below is keyed by document ID, so writing to another tenant's ID would
+        // replace that tenant's document.
+        let tenant_id = doc.metadata.get("tenant_id").and_then(|v| v.as_str());
+        if let Some(owner) = existing.as_ref().and_then(|r| r.tenant_id.as_deref())
+            && owner != tenant_id.unwrap_or("default")
+        {
+            return Err(RagoError::InvalidSpec(
+                "document ID already belongs to another tenant; scope it with `scope_doc_id_for_tenant`"
+                    .to_string(),
+            ));
+        }
         // S15: Compare BOTH content hash AND metadata/ACL hash so permission changes re-sync!
         let diff = SyncDiff::compute_with_metadata(
             existing.as_ref(),

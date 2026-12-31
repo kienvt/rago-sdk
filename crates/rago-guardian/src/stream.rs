@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use futures::stream::{BoxStream, StreamExt};
 use rago_core::{ModelStreamChunk, PiiDetectorPlugin, RagoError};
@@ -8,8 +9,11 @@ use tokio_util::sync::CancellationToken;
 use crate::injection::{InjectionGuard, InjectionVerdict};
 use crate::leak::{
     CanaryGuard, IdentityScrubMode, ModelIdentityScrubber, NgramLeakGuard, ScrubAction,
+    remove_public_markers,
 };
-use crate::mask_vault::{MaskVault, MaskVaultSnapshot, UnmaskPolicy, redact_sensitive_json};
+use crate::mask_vault::{
+    DEFAULT_REDACTION_TEXT, MaskVault, MaskVaultSnapshot, UnmaskPolicy, redact_sensitive_json,
+};
 #[cfg(feature = "ml-guard")]
 use crate::ml_guard::MlInjectionGuard;
 use crate::normalizer::Normalizer;
@@ -31,6 +35,9 @@ pub struct GuardianConfig {
     pub model_identity_action: ScrubAction,
     pub model_identity_mode: IdentityScrubMode,
     pub unmask_policy: UnmaskPolicy,
+    /// Shown instead of hidden values under `UnmaskPolicy::KeepRedacted` (#138). Voice channels
+    /// should use words that sound natural, e.g. `"thông tin đã được ẩn"`.
+    pub redaction_text: String,
     pub extra_internal_tokens: Vec<String>,
     pub custom_injection_patterns: Vec<String>,
 }
@@ -52,6 +59,7 @@ impl Default for GuardianConfig {
             model_identity_action: ScrubAction::Rewrite,
             model_identity_mode: IdentityScrubMode::AllMentions,
             unmask_policy: UnmaskPolicy::UnmaskAuthorized,
+            redaction_text: DEFAULT_REDACTION_TEXT.to_string(),
             extra_internal_tokens: Vec::new(),
             custom_injection_patterns: Vec::new(),
         }
@@ -76,7 +84,15 @@ pub struct GuardedSession {
     ngram: NgramLeakGuard,
     scrubber: ModelIdentityScrubber,
     vault: Arc<Mutex<MaskVault>>,
+    /// Vault size when it was last read from or written to storage.
+    synced_len: Arc<AtomicUsize>,
+    /// Storage holds a vault for this session that this process cannot decrypt.
+    vault_locked: Arc<AtomicBool>,
 }
+
+/// Tells the model what placeholders mean; without it models claim the user never gave the
+/// information and ask again (#161). Constant text, so it does not disturb prompt caching.
+const PLACEHOLDER_DIRECTIVE: &str = "\n[Privacy placeholders: text like [[RAGO_PII_PHONE_1]] stands for a real detail that was already given and is hidden from you. Treat it as known: do not ask for it again and do not say it is missing or that you cannot access it. When asked to repeat, confirm or use such a detail, write the whole placeholder exactly as it appears; the real value is filled in afterwards.]";
 
 impl GuardedSession {
     pub fn new(
@@ -112,6 +128,8 @@ impl GuardedSession {
             ngram,
             scrubber,
             vault: Arc::new(Mutex::new(vault)),
+            synced_len: Arc::new(AtomicUsize::new(0)),
+            vault_locked: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -132,11 +150,14 @@ impl GuardedSession {
 
     /// Returns system instructions augmented with the session canary directive (if enabled).
     pub fn protected_system_prompt(&self, base_instructions: &str) -> String {
-        if self.config.enable_canary {
-            format!("{base_instructions}{}", self.canary.system_directive())
-        } else {
-            base_instructions.to_string()
+        let mut prompt = remove_public_markers(base_instructions);
+        if self.config.enable_mask_vault {
+            prompt.push_str(PLACEHOLDER_DIRECTIVE);
         }
+        if self.config.enable_canary {
+            prompt.push_str(&self.canary.system_directive());
+        }
+        prompt
     }
 
     /// Runs the full Ingress Defense pipeline:
@@ -211,6 +232,30 @@ impl GuardedSession {
         vault.export_snapshot()
     }
 
+    /// See [`MaskVault::avoid_existing_placeholders`].
+    pub async fn avoid_existing_placeholders(&self) {
+        self.vault.lock().await.avoid_existing_placeholders();
+    }
+
+    /// Marks the stored vault as belonging to another key, so it must not be overwritten.
+    pub fn lock_stored_vault(&self) {
+        self.vault_locked.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_stored_vault_locked(&self) -> bool {
+        self.vault_locked.load(Ordering::Relaxed)
+    }
+
+    /// Whether values were masked since the last `mark_vault_saved`.
+    pub async fn has_unsaved_values(&self) -> bool {
+        self.vault.lock().await.len() > self.synced_len.load(Ordering::Relaxed)
+    }
+
+    pub async fn mark_vault_saved(&self) {
+        let len = self.vault.lock().await.len();
+        self.synced_len.store(len, Ordering::Relaxed);
+    }
+
     /// Imports a previously exported zeroizing vault snapshot into this session.
     pub async fn import_vault_snapshot(&self, snapshot: MaskVaultSnapshot) {
         let mut vault = self.vault.lock().await;
@@ -231,7 +276,10 @@ impl GuardedSession {
         let window_bytes = self.config.inspection_window_bytes.max(256);
         let enable_canary = self.config.enable_canary;
         let enable_ngram = self.config.enable_ngram_guard;
-        let unmask_policy = self.config.unmask_policy;
+        let egress = EgressText {
+            policy: self.config.unmask_policy,
+            redaction: self.config.redaction_text.clone(),
+        };
 
         let canary = self.canary.clone();
         let ngram = self.ngram.clone();
@@ -244,6 +292,7 @@ impl GuardedSession {
             let mut upstream = upstream;
             let mut pending = String::new();
             let mut rolling_window = String::new();
+            let mut released_tail = String::new();
 
             while let Some(chunk_res) = upstream.next().await {
                 if cancel.is_cancelled() {
@@ -259,7 +308,43 @@ impl GuardedSession {
                     }
                 };
 
+                // Reasoning marks a new content block: release held-back text first so that
+                // blocks keep the order the model produced them in.
+                if matches!(
+                    chunk,
+                    ModelStreamChunk::ThinkingDelta(_) | ModelStreamChunk::ThinkingBlock(_)
+                ) && !pending.is_empty()
+                    && !flush_final(
+                        &mut pending,
+                        &released_tail,
+                        &rolling_window,
+                        enable_canary,
+                        enable_ngram,
+                        &canary,
+                        &ngram,
+                        &scrubber,
+                        &vault,
+                        &egress,
+                        &cancel,
+                        &tx,
+                    )
+                    .await
+                {
+                    return;
+                }
+
                 match chunk {
+                    ModelStreamChunk::ThinkingBlock(block) => {
+                        // Replay-only copy; its displayable text already went through the checks
+                        // above as `ThinkingDelta`.
+                        if tx
+                            .send(Ok(ModelStreamChunk::ThinkingBlock(block)))
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
                     ModelStreamChunk::ThinkingDelta(delta) => {
                         rolling_window.push_str(&delta);
                         if rolling_window.len() > window_bytes {
@@ -350,10 +435,7 @@ impl GuardedSession {
                         }
 
                         // Unmask any COMPLETE placeholders before splitting holdback.
-                        {
-                            let guard = vault.lock().await;
-                            pending = guard.unmask(&pending, unmask_policy);
-                        }
+                        pending = egress.apply(&vault, &released_tail, &pending).await;
 
                         // Release safe bytes according to holdback_bytes (0 = immediate low-TTFT)
                         // or sentence-boundary flush, always preserving UTF-8 & open placeholders.
@@ -369,12 +451,15 @@ impl GuardedSession {
                             None
                         };
 
-                        if let Some(safe_cut) = emit_cut
+                        if let Some(cut) = emit_cut
+                            && let safe_cut = egress.safe_cut(&pending, cut)
                             && safe_cut > 0
                         {
                             let to_emit = pending[..safe_cut].to_string();
                             let remainder = pending[safe_cut..].to_string();
                             pending = remainder;
+                            released_tail.push_str(&to_emit);
+                            released_tail = tail_within_bytes(&released_tail, 96).to_string();
 
                             if !to_emit.is_empty()
                                 && tx
@@ -428,6 +513,7 @@ impl GuardedSession {
                     ModelStreamChunk::Done => {
                         if !flush_final(
                             &mut pending,
+                            &released_tail,
                             &rolling_window,
                             enable_canary,
                             enable_ngram,
@@ -435,7 +521,7 @@ impl GuardedSession {
                             &ngram,
                             &scrubber,
                             &vault,
-                            unmask_policy,
+                            &egress,
                             &cancel,
                             &tx,
                         )
@@ -452,6 +538,7 @@ impl GuardedSession {
             // Upstream ended without explicit Done chunk: flush checked remainder safely.
             let _ = flush_final(
                 &mut pending,
+                &released_tail,
                 &rolling_window,
                 enable_canary,
                 enable_ngram,
@@ -459,7 +546,7 @@ impl GuardedSession {
                 &ngram,
                 &scrubber,
                 &vault,
-                unmask_policy,
+                &egress,
                 &cancel,
                 &tx,
             )
@@ -477,6 +564,7 @@ impl GuardedSession {
 #[allow(clippy::too_many_arguments)]
 async fn flush_final(
     pending: &mut String,
+    released_tail: &str,
     rolling_window: &str,
     enable_canary: bool,
     enable_ngram: bool,
@@ -484,7 +572,7 @@ async fn flush_final(
     ngram: &NgramLeakGuard,
     scrubber: &ModelIdentityScrubber,
     vault: &Arc<Mutex<MaskVault>>,
-    unmask_policy: UnmaskPolicy,
+    egress: &EgressText,
     cancel: &CancellationToken,
     tx: &mpsc::Sender<Result<ModelStreamChunk, RagoError>>,
 ) -> bool {
@@ -523,10 +611,7 @@ async fn flush_final(
         } else {
             std::mem::take(pending)
         };
-        let final_text = {
-            let guard = vault.lock().await;
-            guard.unmask(&scrubbed, unmask_policy)
-        };
+        let final_text = egress.apply(vault, released_tail, &scrubbed).await;
         pending.clear();
         if !final_text.is_empty()
             && tx
@@ -540,12 +625,74 @@ async fn flush_final(
     true
 }
 
+/// Turns model output into what the caller may see.
+struct EgressText {
+    policy: UnmaskPolicy,
+    redaction: String,
+}
+
+impl EgressText {
+    async fn apply(&self, vault: &Mutex<MaskVault>, released_tail: &str, text: &str) -> String {
+        let guard = vault.lock().await;
+        match self.policy {
+            UnmaskPolicy::UnmaskAuthorized => guard.unmask(text, self.policy),
+            UnmaskPolicy::KeepRedacted => guard.redact(released_tail, text, &self.redaction),
+        }
+    }
+
+    /// Moves `cut` back so that a value which may still be growing (a phone number, an e-mail, a
+    /// number spelled out in words) is judged as a whole instead of leaking piece by piece (#138).
+    fn safe_cut(&self, pending: &str, cut: usize) -> usize {
+        const MAX_VALUE_BYTES: usize = 96;
+        if self.policy != UnmaskPolicy::KeepRedacted {
+            return cut;
+        }
+        let floor = cut.saturating_sub(MAX_VALUE_BYTES);
+        let mut start = cut;
+        // The word touching the cut is always incomplete until whitespace follows it.
+        let mut touching = true;
+        for (idx, word) in split_words_rev(&pending[..cut]) {
+            let at_edge = std::mem::take(&mut touching) && idx + word.len() == cut;
+            if idx < floor || !(at_edge || may_be_part_of_value(word)) {
+                break;
+            }
+            start = idx;
+        }
+        start
+    }
+}
+
+/// Yields `(byte offset, word)` from the last word to the first.
+fn split_words_rev(text: &str) -> impl Iterator<Item = (usize, &str)> {
+    text.rsplit(char::is_whitespace)
+        .filter(|w| !w.is_empty())
+        .map(move |w| (w.as_ptr() as usize - text.as_ptr() as usize, w))
+}
+
+fn may_be_part_of_value(word: &str) -> bool {
+    const SPOKEN_DIGITS: &[&str] = &[
+        "không", "một", "mốt", "hai", "ba", "bốn", "tư", "năm", "lăm", "sáu", "bảy", "bẩy", "tám",
+        "chín",
+    ];
+    word.contains(|c: char| c.is_ascii_digit() || c == '@')
+        || SPOKEN_DIGITS.contains(
+            &word
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_lowercase()
+                .as_str(),
+        )
+}
+
 /// Prevents slicing in the middle of an incomplete `[[RAGO_...` placeholder near the holdback edge.
 fn adjust_for_open_placeholder(prefix: &str) -> usize {
-    if let Some(idx) = prefix.rfind("[[RAGO_")
+    if let Some(idx) = prefix.rfind("[[")
         && !prefix[idx..].contains("]]")
+        && ("[[RAGO_".starts_with(&prefix[idx..]) || prefix[idx..].starts_with("[[RAGO_"))
     {
         return floor_char_boundary(prefix, idx);
+    }
+    if prefix.ends_with('[') {
+        return prefix.len() - 1;
     }
     prefix.len()
 }
@@ -570,6 +717,75 @@ mod tests {
     use futures::stream;
 
     use super::*;
+
+    async fn redacted(answer: &str, holdback_bytes: usize, chunk_chars: usize) -> String {
+        let session = GuardedSession::new(
+            GuardianConfig {
+                holdback_bytes,
+                unmask_policy: UnmaskPolicy::KeepRedacted,
+                redaction_text: "***".to_string(),
+                ..Default::default()
+            },
+            "System",
+            vec![],
+        );
+        let chars: Vec<char> = answer.chars().collect();
+        let mut chunks: Vec<Result<ModelStreamChunk, RagoError>> = chars
+            .chunks(chunk_chars)
+            .map(|c| Ok(ModelStreamChunk::TextDelta(c.iter().collect())))
+            .collect();
+        chunks.push(Ok(ModelStreamChunk::Done));
+        let mut out = String::new();
+        let mut guarded =
+            session.guard_stream(stream::iter(chunks).boxed(), CancellationToken::new());
+        while let Some(item) = guarded.next().await {
+            if let ModelStreamChunk::TextDelta(t) = item.unwrap() {
+                out.push_str(&t);
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn keep_redacted_hides_new_pii_at_every_chunk_size_and_holdback() {
+        let answer = "Anh Nam: 0987 654 321, email nam.tran@x.vn, mã [[RAGO_PII_PHONE_1]]. Còn 12 đơn, giá 45.000 đồng ạ.";
+        for holdback in [0, 16, 96] {
+            for step in [1, 2, 3, 5, 11, 200] {
+                assert_eq!(
+                    redacted(answer, holdback, step).await,
+                    "Anh Nam: ***, email ***, mã ***. Còn 12 đơn, giá 45.000 đồng ạ.",
+                    "holdback={holdback} step={step}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn placeholders_split_across_chunks_never_leak_with_zero_holdback() {
+        let session = GuardedSession::new(
+            GuardianConfig {
+                holdback_bytes: 0,
+                ..Default::default()
+            },
+            "System",
+            vec![],
+        );
+        session.guard_ingress("số em 0912345678").await.unwrap();
+        let mut chunks: Vec<Result<ModelStreamChunk, RagoError>> = "Số [[RAGO_PII_PHONE_1]] ạ [1]"
+            .chars()
+            .map(|c| Ok(ModelStreamChunk::TextDelta(c.to_string())))
+            .collect();
+        chunks.push(Ok(ModelStreamChunk::Done));
+        let mut out = String::new();
+        let mut guarded =
+            session.guard_stream(stream::iter(chunks).boxed(), CancellationToken::new());
+        while let Some(item) = guarded.next().await {
+            if let ModelStreamChunk::TextDelta(t) = item.unwrap() {
+                out.push_str(&t);
+            }
+        }
+        assert_eq!(out, "Số 0912345678 ạ [1]");
+    }
 
     #[tokio::test]
     async fn guarded_stream_preserves_vietnamese_and_emoji_at_every_chunk_size() {

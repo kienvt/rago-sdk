@@ -14,9 +14,11 @@ pub use adapter::{
     agui_input_to_rago, agui_input_to_rago_input, translate_run_stream,
     translate_run_stream_with_mode,
 };
-pub use events::{AgUiEvent, ReasoningEventMode, encode_sse_data, parse_sse_data};
+pub use events::{
+    AgUiEvent, AgUiInterrupt, AgUiRunOutcome, ReasoningEventMode, encode_sse_data, parse_sse_data,
+};
 pub use types::{
     AgUiContext, AgUiInputContent, AgUiMediaSource, AgUiMessage, AgUiMessageContent, AgUiResume,
-    AgUiRole, AgUiTool, AgUiToolCall, AgUiToolFunction, JsonPatchOp, RunAgentInput,
-    compute_json_patch,
+    AgUiResumeStatus, AgUiRole, AgUiTool, AgUiToolCall, AgUiToolFunction, JsonPatchOp,
+    RunAgentInput, compute_json_patch,
 };

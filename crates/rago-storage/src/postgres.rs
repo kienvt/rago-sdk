@@ -1,11 +1,15 @@
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rago_core::{
     AuditRecord, DataClassification, ErasureReport, MemoryRecord, Message, RagoError, Role,
-    RunCheckpoint, RunRecord, SessionOwner, Storage, TaintLevel, TokenUsage,
+    RunCheckpoint, RunQuery, RunRecord, SessionOwner, SessionSummary, Storage, TaintLevel,
+    TokenUsage,
 };
-use sqlx::Row;
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::{AssertSqlSafe, Row};
+use tokio::sync::OnceCell;
 
 use crate::memory::MemoryEntry;
 
@@ -17,7 +21,29 @@ pub const POSTGRES_INIT_SQL: &str = include_str!("../migrations/postgres/0001_in
 #[derive(Debug, Clone)]
 pub struct PostgresStore {
     pool: PgPool,
+    schema: Arc<OnceCell<Option<String>>>,
 }
+
+/// Schema created when none is configured.
+const DEFAULT_SCHEMA: &str = "rago";
+/// Advisory lock key ("rago" in ASCII).
+const MIGRATION_LOCK: i64 = 0x7261_676f;
+/// Every statement is idempotent, so databases migrated by v0.4.0 or earlier pass through safely.
+const MIGRATIONS: &[(i32, &str)] = &[
+    (1, POSTGRES_INIT_SQL),
+    (
+        2,
+        include_str!("../migrations/postgres/0002_runs_metrics.sql"),
+    ),
+    (
+        3,
+        include_str!("../migrations/postgres/0003_session_vaults.sql"),
+    ),
+    (
+        4,
+        include_str!("../migrations/postgres/0004_message_run_id.sql"),
+    ),
+];
 
 impl PostgresStore {
     /// Connects to a PostgreSQL database URL and runs embedded PostgreSQL migrations.
@@ -35,39 +61,132 @@ impl PostgresStore {
             .await
             .map_err(|e| RagoError::Storage(format!("failed connecting to postgres: {e}")))?;
 
-        let store = Self { pool };
+        let store = Self::from_pool(pool);
         store.migrate().await?;
         Ok(store)
     }
 
-    /// Creates a `PostgresStore` from an existing `PgPool` (useful for shared pools in `rago-server`).
+    /// Creates a `PostgresStore` from an existing `PgPool`, which may be shared with the host
+    /// application. Call [`Self::migrate`] once before use.
     pub fn from_pool(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            schema: Arc::new(OnceCell::new()),
+        }
     }
 
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
 
-    pub async fn migrate(&self) -> Result<(), RagoError> {
-        sqlx::migrate!("./migrations/postgres")
-            .run(&self.pool)
+    /// Keeps all tables in the given schema. Without this, an empty or shared database gets a
+    /// schema named `rago`, while databases set up by v0.4.0 or earlier keep using the tables they
+    /// already have (#146).
+    pub fn with_schema(mut self, schema: &str) -> Result<Self, RagoError> {
+        let valid = !schema.is_empty()
+            && schema.len() <= 63
+            && !schema.starts_with(|c: char| c.is_ascii_digit())
+            && schema
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !valid {
+            return Err(RagoError::InvalidSpec(
+                "postgres schema must contain only a-z, 0-9 and '_' and not start with a digit"
+                    .to_string(),
+            ));
+        }
+        self.schema = Arc::new(OnceCell::new_with(Some(Some(schema.to_string()))));
+        Ok(self)
+    }
+
+    /// Schema holding the tables, or `None` for the connection's default schema.
+    async fn schema(&self) -> Result<Option<&str>, RagoError> {
+        self.schema
+            .get_or_try_init(|| async {
+                let (own, legacy): (bool, bool) = sqlx::query_as(
+                    "SELECT to_regclass('rago.run_checkpoints') IS NOT NULL,
+                            to_regclass('run_checkpoints') IS NOT NULL
+                                AND to_regclass('memories') IS NOT NULL
+                                AND to_regclass('audit_logs') IS NOT NULL",
+                )
+                .fetch_one(&self.pool)
+                .await
+                .map_err(|e| {
+                    RagoError::Storage(format!("failed inspecting postgres schema: {e}"))
+                })?;
+                Ok((own || !legacy).then(|| DEFAULT_SCHEMA.to_string()))
+            })
             .await
-            .map_err(|e| RagoError::Storage(format!("postgres migration failed: {e}")))?;
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS session_vaults (
-                tenant_id TEXT NOT NULL,
-                session_id TEXT NOT NULL,
-                subject_key TEXT NOT NULL DEFAULT '',
-                encrypted_blob BYTEA NOT NULL,
-                updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-                PRIMARY KEY (tenant_id, session_id, subject_key)
+            .map(Option::as_deref)
+    }
+
+    /// Resolves `{s}` in a statement to the schema prefix.
+    async fn sql(&self, statement: &'static str) -> Result<AssertSqlSafe<String>, RagoError> {
+        let prefix = match self.schema().await? {
+            Some(schema) => format!("\"{schema}\"."),
+            None => String::new(),
+        };
+        Ok(AssertSqlSafe(statement.replace("{s}", &prefix)))
+    }
+
+    /// Creates or upgrades the tables. Applied versions are recorded in `rago_migrations`, never in
+    /// `_sqlx_migrations`, which may belong to the host application.
+    pub async fn migrate(&self) -> Result<(), RagoError> {
+        let failed = |e: sqlx::Error| RagoError::Storage(format!("postgres migration failed: {e}"));
+        let schema = self.schema().await?;
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        // Several instances may start at once.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(MIGRATION_LOCK)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        if let Some(schema) = schema {
+            // `CREATE SCHEMA IF NOT EXISTS` needs the CREATE privilege even when it exists.
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)")
+                    .bind(schema)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            if !exists {
+                sqlx::raw_sql(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            }
+            sqlx::raw_sql(AssertSqlSafe(format!(
+                "SET LOCAL search_path TO \"{schema}\""
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+        }
+        sqlx::raw_sql(
+            "CREATE TABLE IF NOT EXISTS rago_migrations (
+                version INTEGER PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
             )",
         )
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await
-        .map_err(|e| RagoError::Storage(format!("postgres session_vaults init failed: {e}")))?;
-        Ok(())
+        .map_err(failed)?;
+        for (version, statements) in MIGRATIONS {
+            let applied = sqlx::query(
+                "INSERT INTO rago_migrations (version) VALUES ($1) ON CONFLICT DO NOTHING",
+            )
+            .bind(version)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
+            if applied.rows_affected() > 0 {
+                sqlx::raw_sql(*statements)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(failed)?;
+            }
+        }
+        tx.commit().await.map_err(failed)
     }
 
     pub async fn append_message_with_subject(
@@ -78,16 +197,34 @@ impl PostgresStore {
         data_classification: DataClassification,
         msg: &Message,
     ) -> Result<(), RagoError> {
+        self.insert_message(
+            session_id,
+            tenant_id,
+            subject_id,
+            data_classification,
+            None,
+            msg,
+        )
+        .await
+    }
+
+    async fn insert_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        data_classification: DataClassification,
+        run_id: Option<&str>,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
         let role = role_to_str(msg.role);
         let content_json = serde_json::to_value(&msg.content)?;
         let level = i16::from(u8::from(data_classification));
 
-        sqlx::query(
-            "INSERT INTO sessions (session_id, tenant_id, subject_id, data_classification, created_at)
+        sqlx::query(self.sql("INSERT INTO {s}sessions (session_id, tenant_id, subject_id, data_classification, created_at)
              VALUES ($1, $2, $3, $4, $5)
              ON CONFLICT (session_id) DO UPDATE SET
-               data_classification = GREATEST(sessions.data_classification, EXCLUDED.data_classification)",
-        )
+               data_classification = GREATEST(sessions.data_classification, EXCLUDED.data_classification)").await?)
         .bind(session_id)
         .bind(tenant_id)
         .bind(subject_id)
@@ -97,16 +234,15 @@ impl PostgresStore {
         .await
         .map_err(|e| RagoError::Storage(format!("failed upserting postgres session: {e}")))?;
 
-        sqlx::query(
-            "INSERT INTO messages (session_id, tenant_id, subject_id, role, content_json, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6)",
-        )
+        sqlx::query(self.sql("INSERT INTO {s}messages (session_id, tenant_id, subject_id, role, content_json, created_at, run_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)").await?)
         .bind(session_id)
         .bind(tenant_id)
         .bind(subject_id)
         .bind(role)
         .bind(content_json)
         .bind(msg.timestamp)
+        .bind(run_id)
         .execute(&self.pool)
         .await
         .map_err(|e| RagoError::Storage(format!("failed inserting postgres message: {e}")))?;
@@ -123,16 +259,14 @@ impl PostgresStore {
         let classification = i16::from(u8::from(cp.data_classification));
 
         let eff_subject = subject_id.or(cp.subject_id.as_deref());
-        sqlx::query(
-            "INSERT INTO run_checkpoints
+        sqlx::query(self.sql("INSERT INTO {s}run_checkpoints
              (checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
              ON CONFLICT (checkpoint_id) DO UPDATE SET
                subject_id = COALESCE(EXCLUDED.subject_id, run_checkpoints.subject_id),
                state_json = EXCLUDED.state_json,
                taint = EXCLUDED.taint,
-               data_classification = EXCLUDED.data_classification",
-        )
+               data_classification = EXCLUDED.data_classification").await?)
         .bind(&cp.checkpoint_id)
         .bind(&cp.run_id)
         .bind(&cp.session_id)
@@ -151,20 +285,21 @@ impl PostgresStore {
     }
 
     pub async fn delete_checkpoint(&self, checkpoint_id: &str) -> Result<bool, RagoError> {
-        let res = sqlx::query("DELETE FROM run_checkpoints WHERE checkpoint_id = $1")
-            .bind(checkpoint_id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| RagoError::Storage(format!("failed deleting postgres checkpoint: {e}")))?;
+        let res = sqlx::query(
+            self.sql("DELETE FROM {s}run_checkpoints WHERE checkpoint_id = $1")
+                .await?,
+        )
+        .bind(checkpoint_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed deleting postgres checkpoint: {e}")))?;
         Ok(res.rows_affected() > 0)
     }
 
     pub async fn save_memory(&self, entry: &MemoryEntry) -> Result<(), RagoError> {
-        sqlx::query(
-            "INSERT INTO memories (memory_id, tenant_id, subject_id, agent_id, key, value_json, created_at)
+        sqlx::query(self.sql("INSERT INTO {s}memories (memory_id, tenant_id, subject_id, agent_id, key, value_json, created_at)
              VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (memory_id) DO UPDATE SET value_json = EXCLUDED.value_json",
-        )
+             ON CONFLICT (memory_id) DO UPDATE SET value_json = EXCLUDED.value_json").await?)
         .bind(&entry.memory_id)
         .bind(&entry.tenant_id)
         .bind(&entry.subject_id)
@@ -184,10 +319,13 @@ impl PostgresStore {
         subject_id: &str,
     ) -> Result<Vec<MemoryEntry>, RagoError> {
         let rows = sqlx::query(
-            "SELECT memory_id, tenant_id, subject_id, agent_id, key, value_json, created_at
-             FROM memories
+            self.sql(
+                "SELECT memory_id, tenant_id, subject_id, agent_id, key, value_json, created_at
+             FROM {s}memories
              WHERE tenant_id = $1 AND subject_id = $2
              ORDER BY created_at ASC",
+            )
+            .await?,
         )
         .bind(tenant_id)
         .bind(subject_id)
@@ -231,11 +369,9 @@ impl PostgresStore {
         entry_hash: Option<&str>,
     ) -> Result<(), RagoError> {
         let details_json = serde_json::to_value(&event.details)?;
-        sqlx::query(
-            "INSERT INTO audit_logs
+        sqlx::query(self.sql("INSERT INTO {s}audit_logs
              (event_id, timestamp, tenant_id, run_id, actor, action, outcome, details_json, prev_hash, entry_hash)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
-        )
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)").await?)
         .bind(&event.event_id)
         .bind(event.timestamp)
         .bind(&event.tenant_id)
@@ -253,12 +389,10 @@ impl PostgresStore {
     }
 
     pub async fn list_audit_logs(&self, tenant_id: &str) -> Result<Vec<AuditRecord>, RagoError> {
-        let rows = sqlx::query(
-            "SELECT event_id, timestamp, tenant_id, run_id, actor, action, outcome, details_json
-             FROM audit_logs
+        let rows = sqlx::query(self.sql("SELECT event_id, timestamp, tenant_id, run_id, actor, action, outcome, details_json
+             FROM {s}audit_logs
              WHERE tenant_id = $1
-             ORDER BY seq_no ASC",
-        )
+             ORDER BY seq_no ASC").await?)
         .bind(tenant_id)
         .fetch_all(&self.pool)
         .await
@@ -330,15 +464,187 @@ impl Storage for PostgresStore {
         .await
     }
 
+    async fn append_run_message(
+        &self,
+        session_id: &str,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        data_classification: DataClassification,
+        run_id: &str,
+        msg: &Message,
+    ) -> Result<(), RagoError> {
+        self.insert_message(
+            session_id,
+            tenant_id,
+            subject_id,
+            data_classification,
+            Some(run_id),
+            msg,
+        )
+        .await
+    }
+
+    async fn list_run_messages(
+        &self,
+        tenant_id: &str,
+        run_id: &str,
+    ) -> Result<Vec<Message>, RagoError> {
+        let rows = sqlx::query(self.sql("SELECT role, content_json, created_at FROM {s}messages WHERE tenant_id = $1 AND run_id = $2 ORDER BY id ASC").await?)
+            .bind(tenant_id)
+            .bind(run_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("failed listing postgres run messages: {e}")))?;
+        rows.iter().map(row_to_message).collect()
+    }
+
+    async fn list_sessions(
+        &self,
+        tenant_id: &str,
+        subject_id: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<SessionSummary>, RagoError> {
+        let failed =
+            |e: sqlx::Error| RagoError::Storage(format!("failed listing postgres sessions: {e}"));
+        let rows = sqlx::query(
+            self.sql(
+                "SELECT s.session_id, s.tenant_id, s.subject_id, s.created_at,
+                    COUNT(m.id) AS message_count,
+                    COALESCE(MAX(m.created_at), s.created_at) AS last_activity_at
+             FROM {s}sessions s
+             LEFT JOIN {s}messages m ON m.session_id = s.session_id AND m.tenant_id = s.tenant_id
+             WHERE s.tenant_id = $1 AND ($2::text IS NULL OR s.subject_id = $2)
+             GROUP BY s.session_id, s.tenant_id, s.subject_id, s.created_at
+             ORDER BY last_activity_at DESC, s.session_id
+             LIMIT $3 OFFSET $4",
+            )
+            .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .bind(i64::try_from(limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(offset).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(failed)?;
+        rows.iter()
+            .map(|row| {
+                Ok(SessionSummary {
+                    session_id: row.try_get("session_id").map_err(failed)?,
+                    tenant_id: row.try_get("tenant_id").map_err(failed)?,
+                    subject_id: row.try_get("subject_id").map_err(failed)?,
+                    message_count: u64::try_from(
+                        row.try_get::<i64, _>("message_count").map_err(failed)?,
+                    )
+                    .unwrap_or(0),
+                    created_at: row.try_get("created_at").map_err(failed)?,
+                    last_activity_at: row.try_get("last_activity_at").map_err(failed)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn delete_session(&self, tenant_id: &str, session_id: &str) -> Result<bool, RagoError> {
+        let failed =
+            |e: sqlx::Error| RagoError::Storage(format!("failed deleting postgres session: {e}"));
+        let mut tx = self.pool.begin().await.map_err(failed)?;
+        let mut deleted = 0;
+        deleted += sqlx::query(
+            self.sql("DELETE FROM {s}messages WHERE tenant_id = $1 AND session_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        deleted += sqlx::query(
+            self.sql("DELETE FROM {s}run_checkpoints WHERE tenant_id = $1 AND session_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        deleted += sqlx::query(
+            self.sql("DELETE FROM {s}runs WHERE tenant_id = $1 AND session_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        deleted += sqlx::query(
+            self.sql("DELETE FROM {s}session_vaults WHERE tenant_id = $1 AND session_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        deleted += sqlx::query(
+            self.sql("DELETE FROM {s}sessions WHERE tenant_id = $1 AND session_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?
+        .rows_affected();
+        tx.commit().await.map_err(failed)?;
+        Ok(deleted > 0)
+    }
+
+    async fn delete_inactive_sessions(
+        &self,
+        tenant_id: Option<&str>,
+        cutoff: DateTime<Utc>,
+    ) -> Result<u64, RagoError> {
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            self.sql(
+                "SELECT s.tenant_id, s.session_id FROM {s}sessions s
+             WHERE ($1::text IS NULL OR s.tenant_id = $1)
+               AND s.created_at < $2
+               AND NOT EXISTS (SELECT 1 FROM {s}messages m
+                               WHERE m.session_id = s.session_id AND m.created_at >= $2)
+               AND NOT EXISTS (SELECT 1 FROM {s}runs r
+                               WHERE r.tenant_id = s.tenant_id AND r.session_id = s.session_id
+                                 AND r.updated_at >= $2)",
+            )
+            .await?,
+        )
+        .bind(tenant_id)
+        .bind(cutoff)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| {
+            RagoError::Storage(format!("failed listing inactive postgres sessions: {e}"))
+        })?;
+        let mut deleted = 0;
+        for (tenant_id, session_id) in rows {
+            deleted += u64::from(Storage::delete_session(self, &tenant_id, &session_id).await?);
+        }
+        Ok(deleted)
+    }
+
     async fn get_session_owner(&self, session_id: &str) -> Result<Option<SessionOwner>, RagoError> {
-        let row_opt =
-            sqlx::query("SELECT tenant_id, subject_id FROM sessions WHERE session_id = $1")
-                .bind(session_id)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| {
-                    RagoError::Storage(format!("failed loading postgres session owner: {e}"))
-                })?;
+        let row_opt = sqlx::query(
+            self.sql("SELECT tenant_id, subject_id FROM {s}sessions WHERE session_id = $1")
+                .await?,
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed loading postgres session owner: {e}")))?;
         if let Some(row) = row_opt {
             return Ok(Some(SessionOwner {
                 tenant_id: row
@@ -349,9 +655,7 @@ impl Storage for PostgresStore {
                     .map_err(|e| RagoError::Storage(e.to_string()))?,
             }));
         }
-        let msg_row = sqlx::query(
-            "SELECT tenant_id, subject_id FROM messages WHERE session_id = $1 ORDER BY id ASC LIMIT 1",
-        )
+        let msg_row = sqlx::query(self.sql("SELECT tenant_id, subject_id FROM {s}messages WHERE session_id = $1 ORDER BY id ASC LIMIT 1").await?)
         .bind(session_id)
         .fetch_optional(&self.pool)
         .await
@@ -376,13 +680,16 @@ impl Storage for PostgresStore {
     ) -> Result<Vec<Message>, RagoError> {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = sqlx::query(
-            "SELECT role, content_json, created_at FROM (
+            self.sql(
+                "SELECT role, content_json, created_at FROM (
                  SELECT id, role, content_json, created_at
-                 FROM messages
+                 FROM {s}messages
                  WHERE session_id = $1
                  ORDER BY id DESC
                  LIMIT $2
              ) sub ORDER BY id ASC",
+            )
+            .await?,
         )
         .bind(session_id)
         .bind(limit_i64)
@@ -390,24 +697,7 @@ impl Storage for PostgresStore {
         .await
         .map_err(|e| RagoError::Storage(format!("failed listing postgres messages: {e}")))?;
 
-        let mut msgs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let role_str: String = row
-                .try_get("role")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let content_val: serde_json::Value = row
-                .try_get("content_json")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let timestamp: DateTime<Utc> = row
-                .try_get("created_at")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            msgs.push(Message {
-                role: str_to_role(&role_str),
-                content: serde_json::from_value(content_val)?,
-                timestamp,
-            });
-        }
-        Ok(msgs)
+        rows.iter().map(row_to_message).collect()
     }
 
     async fn list_messages_scoped(
@@ -420,13 +710,16 @@ impl Storage for PostgresStore {
         let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
         let rows = if let Some(sub) = subject_id {
             sqlx::query(
-                "SELECT role, content_json, created_at FROM (
+                self.sql(
+                    "SELECT role, content_json, created_at FROM (
                      SELECT id, role, content_json, created_at
-                     FROM messages
+                     FROM {s}messages
                      WHERE session_id = $1 AND tenant_id = $2 AND subject_id = $3
                      ORDER BY id DESC
                      LIMIT $4
                  ) sub ORDER BY id ASC",
+                )
+                .await?,
             )
             .bind(session_id)
             .bind(tenant_id)
@@ -439,13 +732,16 @@ impl Storage for PostgresStore {
             })?
         } else {
             sqlx::query(
-                "SELECT role, content_json, created_at FROM (
+                self.sql(
+                    "SELECT role, content_json, created_at FROM (
                      SELECT id, role, content_json, created_at
-                     FROM messages
+                     FROM {s}messages
                      WHERE session_id = $1 AND tenant_id = $2 AND subject_id IS NULL
                      ORDER BY id DESC
                      LIMIT $3
                  ) sub ORDER BY id ASC",
+                )
+                .await?,
             )
             .bind(session_id)
             .bind(tenant_id)
@@ -457,24 +753,7 @@ impl Storage for PostgresStore {
             })?
         };
 
-        let mut msgs = Vec::with_capacity(rows.len());
-        for row in rows {
-            let role_str: String = row
-                .try_get("role")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let content_val: serde_json::Value = row
-                .try_get("content_json")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            let timestamp: DateTime<Utc> = row
-                .try_get("created_at")
-                .map_err(|e| RagoError::Storage(e.to_string()))?;
-            msgs.push(Message {
-                role: str_to_role(&role_str),
-                content: serde_json::from_value(content_val)?,
-                timestamp,
-            });
-        }
-        Ok(msgs)
+        rows.iter().map(row_to_message).collect()
     }
 
     async fn save_checkpoint(&self, cp: &RunCheckpoint) -> Result<(), RagoError> {
@@ -486,11 +765,9 @@ impl Storage for PostgresStore {
         &self,
         checkpoint_id: &str,
     ) -> Result<Option<RunCheckpoint>, RagoError> {
-        let row_opt = sqlx::query(
-            "SELECT checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at
-             FROM run_checkpoints
-             WHERE checkpoint_id = $1",
-        )
+        let row_opt = sqlx::query(self.sql("SELECT checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at
+             FROM {s}run_checkpoints
+             WHERE checkpoint_id = $1").await?)
         .bind(checkpoint_id)
         .fetch_optional(&self.pool)
         .await
@@ -506,11 +783,9 @@ impl Storage for PostgresStore {
         &self,
         checkpoint_id: &str,
     ) -> Result<Option<RunCheckpoint>, RagoError> {
-        let row_opt = sqlx::query(
-            "DELETE FROM run_checkpoints
+        let row_opt = sqlx::query(self.sql("DELETE FROM {s}run_checkpoints
              WHERE checkpoint_id = $1
-             RETURNING checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at",
-        )
+             RETURNING checkpoint_id, run_id, session_id, tenant_id, subject_id, agent_id, state_json, taint, data_classification, created_at").await?)
         .bind(checkpoint_id)
         .fetch_optional(&self.pool)
         .await
@@ -528,8 +803,7 @@ impl Storage for PostgresStore {
 
     async fn upsert_run(&self, record: &RunRecord) -> Result<(), RagoError> {
         let tools_val = serde_json::to_value(&record.tools_used)?;
-        sqlx::query(
-            "INSERT INTO runs
+        sqlx::query(self.sql("INSERT INTO {s}runs
              (run_id, session_id, tenant_id, subject_id, agent_id, status, created_at, updated_at,
               model_id, prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
               tools_used_json, finish_reason, error_message)
@@ -545,8 +819,7 @@ impl Storage for PostgresStore {
                duration_ms = EXCLUDED.duration_ms,
                tools_used_json = EXCLUDED.tools_used_json,
                finish_reason = COALESCE(EXCLUDED.finish_reason, runs.finish_reason),
-               error_message = EXCLUDED.error_message",
-        )
+               error_message = EXCLUDED.error_message").await?)
         .bind(&record.run_id)
         .bind(&record.session_id)
         .bind(&record.tenant_id)
@@ -572,10 +845,13 @@ impl Storage for PostgresStore {
 
     async fn get_run(&self, run_id: &str) -> Result<Option<RunRecord>, RagoError> {
         let row_opt = sqlx::query(
-            "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+            self.sql(
+                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
                     prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
                     tools_used_json, finish_reason, error_message, created_at, updated_at
-             FROM runs WHERE run_id = $1",
+             FROM {s}runs WHERE run_id = $1",
+            )
+            .await?,
         )
         .bind(run_id)
         .fetch_optional(&self.pool)
@@ -593,39 +869,50 @@ impl Storage for PostgresStore {
         session_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>, RagoError> {
-        let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
-        let rows = if let Some(sid) = session_id {
-            sqlx::query(
-                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
-                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
-                        tools_used_json, finish_reason, error_message, created_at, updated_at
-                 FROM runs
-                 WHERE tenant_id = $1 AND session_id = $2
-                 ORDER BY created_at DESC
-                 LIMIT $3",
-            )
-            .bind(tenant_id)
-            .bind(sid)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await
-        } else {
-            sqlx::query(
-                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
-                        prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
-                        tools_used_json, finish_reason, error_message, created_at, updated_at
-                 FROM runs
-                 WHERE tenant_id = $1
-                 ORDER BY created_at DESC
-                 LIMIT $2",
-            )
-            .bind(tenant_id)
-            .bind(limit_i64)
-            .fetch_all(&self.pool)
-            .await
-        }
-        .map_err(|e| RagoError::Storage(format!("failed listing postgres runs: {e}")))?;
+        let query = RunQuery {
+            session_id: session_id.map(ToOwned::to_owned),
+            limit,
+            ..RunQuery::default()
+        };
+        self.query_runs(tenant_id, &query).await
+    }
 
+    async fn query_runs(
+        &self,
+        tenant_id: &str,
+        query: &RunQuery,
+    ) -> Result<Vec<RunRecord>, RagoError> {
+        let rows = sqlx::query(
+            self.sql(
+                "SELECT run_id, session_id, tenant_id, subject_id, agent_id, model_id, status,
+                    prompt_tokens, completion_tokens, total_tokens, cost_usd, duration_ms,
+                    tools_used_json, finish_reason, error_message, created_at, updated_at
+             FROM {s}runs
+             WHERE tenant_id = $1
+               AND ($2::text IS NULL OR session_id = $2)
+               AND ($3::text IS NULL OR agent_id = $3)
+               AND ($4::text IS NULL OR status = $4)
+               AND ($5::text IS NULL OR subject_id = $5 OR ($6 AND subject_id IS NULL))
+               AND ($7::timestamptz IS NULL OR created_at >= $7)
+               AND ($8::timestamptz IS NULL OR created_at < $8)
+             ORDER BY created_at DESC, run_id
+             LIMIT $9 OFFSET $10",
+            )
+            .await?,
+        )
+        .bind(tenant_id)
+        .bind(&query.session_id)
+        .bind(&query.agent_id)
+        .bind(&query.status)
+        .bind(&query.subject_id)
+        .bind(query.include_unowned)
+        .bind(query.created_from)
+        .bind(query.created_to)
+        .bind(i64::try_from(query.limit).unwrap_or(i64::MAX))
+        .bind(i64::try_from(query.offset).unwrap_or(i64::MAX))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed listing postgres runs: {e}")))?;
         rows.iter().map(pg_row_to_run_record).collect()
     }
 
@@ -655,54 +942,67 @@ impl Storage for PostgresStore {
             .await
             .map_err(|e| RagoError::Storage(format!("failed starting erasure tx: {e}")))?;
 
-        let msg_res = sqlx::query("DELETE FROM messages WHERE tenant_id = $1 AND subject_id = $2")
-            .bind(tenant_id)
-            .bind(subject_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| RagoError::Storage(format!("failed erasing postgres messages: {e}")))?;
+        let msg_res = sqlx::query(
+            self.sql("DELETE FROM {s}messages WHERE tenant_id = $1 AND subject_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed erasing postgres messages: {e}")))?;
 
-        let cp_res =
-            sqlx::query("DELETE FROM run_checkpoints WHERE tenant_id = $1 AND subject_id = $2")
-                .bind(tenant_id)
-                .bind(subject_id)
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| {
-                    RagoError::Storage(format!("failed erasing postgres checkpoints: {e}"))
-                })?;
+        let cp_res = sqlx::query(
+            self.sql("DELETE FROM {s}run_checkpoints WHERE tenant_id = $1 AND subject_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed erasing postgres checkpoints: {e}")))?;
 
-        let mem_res = sqlx::query("DELETE FROM memories WHERE tenant_id = $1 AND subject_id = $2")
-            .bind(tenant_id)
-            .bind(subject_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| RagoError::Storage(format!("failed erasing postgres memories: {e}")))?;
+        let mem_res = sqlx::query(
+            self.sql("DELETE FROM {s}memories WHERE tenant_id = $1 AND subject_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed erasing postgres memories: {e}")))?;
 
         // S32: Propagate ALL delete errors inside the PostgreSQL transaction — swallowing an error
         // leaves the tx in aborted state so `commit()` rolls back while falsely reporting success!
-        sqlx::query("DELETE FROM runs WHERE tenant_id = $1 AND subject_id = $2")
-            .bind(tenant_id)
-            .bind(subject_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| RagoError::Storage(format!("failed erasing postgres runs: {e}")))?;
+        sqlx::query(
+            self.sql("DELETE FROM {s}runs WHERE tenant_id = $1 AND subject_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed erasing postgres runs: {e}")))?;
 
-        sqlx::query("DELETE FROM sessions WHERE tenant_id = $1 AND subject_id = $2")
-            .bind(tenant_id)
-            .bind(subject_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| RagoError::Storage(format!("failed erasing postgres sessions: {e}")))?;
+        sqlx::query(
+            self.sql("DELETE FROM {s}sessions WHERE tenant_id = $1 AND subject_id = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed erasing postgres sessions: {e}")))?;
 
-        sqlx::query("DELETE FROM session_vaults WHERE tenant_id = $1 AND subject_key = $2")
-            .bind(tenant_id)
-            .bind(subject_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| {
-                RagoError::Storage(format!("failed erasing postgres session vaults: {e}"))
-            })?;
+        sqlx::query(
+            self.sql("DELETE FROM {s}session_vaults WHERE tenant_id = $1 AND subject_key = $2")
+                .await?,
+        )
+        .bind(tenant_id)
+        .bind(subject_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| RagoError::Storage(format!("failed erasing postgres session vaults: {e}")))?;
 
         tx.commit()
             .await
@@ -725,13 +1025,11 @@ impl Storage for PostgresStore {
         subject_id: Option<&str>,
         encrypted_blob: &[u8],
     ) -> Result<(), RagoError> {
-        sqlx::query(
-            "INSERT INTO session_vaults (tenant_id, session_id, subject_key, encrypted_blob, updated_at)
+        sqlx::query(self.sql("INSERT INTO {s}session_vaults (tenant_id, session_id, subject_key, encrypted_blob, updated_at)
              VALUES ($1, $2, $3, $4, NOW())
              ON CONFLICT (tenant_id, session_id, subject_key) DO UPDATE SET
                encrypted_blob = EXCLUDED.encrypted_blob,
-               updated_at = NOW()",
-        )
+               updated_at = NOW()").await?)
         .bind(tenant_id)
         .bind(session_id)
         .bind(subject_id.unwrap_or_default())
@@ -749,8 +1047,11 @@ impl Storage for PostgresStore {
         subject_id: Option<&str>,
     ) -> Result<Option<Vec<u8>>, RagoError> {
         let row = sqlx::query(
-            "SELECT encrypted_blob FROM session_vaults
+            self.sql(
+                "SELECT encrypted_blob FROM {s}session_vaults
              WHERE tenant_id = $1 AND session_id = $2 AND subject_key = $3",
+            )
+            .await?,
         )
         .bind(tenant_id)
         .bind(session_id)
@@ -768,6 +1069,16 @@ impl Storage for PostgresStore {
             None => Ok(None),
         }
     }
+}
+
+fn row_to_message(row: &sqlx::postgres::PgRow) -> Result<Message, RagoError> {
+    let failed = |e: sqlx::Error| RagoError::Storage(e.to_string());
+    let role: String = row.try_get("role").map_err(failed)?;
+    Ok(Message {
+        role: str_to_role(&role),
+        content: serde_json::from_value(row.try_get("content_json").map_err(failed)?)?,
+        timestamp: row.try_get("created_at").map_err(failed)?,
+    })
 }
 
 fn pg_row_to_run_record(row: &sqlx::postgres::PgRow) -> Result<RunRecord, RagoError> {

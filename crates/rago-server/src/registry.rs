@@ -1,6 +1,6 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use arc_swap::ArcSwap;
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
@@ -25,6 +25,8 @@ pub struct AgentRegistry {
     agents: Arc<ArcSwap<BTreeMap<String, RegisteredAgent>>>,
     skills: Arc<ArcSwap<Option<Arc<dyn SkillCatalog>>>>,
     builder: AgentBuilderFn,
+    /// Agent ids loaded from each spec directory.
+    from_files: Arc<Mutex<BTreeMap<PathBuf, BTreeSet<String>>>>,
 }
 
 impl AgentRegistry {
@@ -33,6 +35,7 @@ impl AgentRegistry {
             agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             skills: Arc::new(ArcSwap::from_pointee(None)),
             builder,
+            from_files: Arc::default(),
         }
     }
 
@@ -80,6 +83,7 @@ impl AgentRegistry {
             agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             skills: skills_slot,
             builder,
+            from_files: Arc::default(),
         }
     }
 
@@ -138,6 +142,7 @@ impl AgentRegistry {
             agents: Arc::new(ArcSwap::from_pointee(BTreeMap::new())),
             skills: skills_slot,
             builder,
+            from_files: Arc::default(),
         }
     }
 
@@ -151,9 +156,25 @@ impl AgentRegistry {
 
     /// Atomically inserts a pre-built `Agent` into the `ArcSwap` map.
     pub fn upsert_agent(&self, spec: AgentSpec, agent: Arc<Agent>) {
-        let mut next = (**self.agents.load()).clone();
-        next.insert(spec.id.clone(), RegisteredAgent { spec, agent });
-        self.agents.store(Arc::new(next));
+        let entry = RegisteredAgent { spec, agent };
+        self.agents.rcu(|current| {
+            let mut next = (**current).clone();
+            next.insert(entry.spec.id.clone(), entry.clone());
+            next
+        });
+    }
+
+    /// Removes an agent and returns whether it was registered (#135). Runs in progress keep their
+    /// own handle and finish normally. An agent whose spec file is still in the watched directory
+    /// comes back with the next reload.
+    pub fn remove(&self, agent_id: &str) -> bool {
+        self.agents
+            .rcu(|current| {
+                let mut next = (**current).clone();
+                next.remove(agent_id);
+                next
+            })
+            .contains_key(agent_id)
     }
 
     pub fn get(&self, agent_id: &str) -> Option<RegisteredAgent> {
@@ -169,7 +190,8 @@ impl AgentRegistry {
     }
 
     /// Loads all `*.yaml`, `*.yml`, and `*.json` `AgentSpec` files from `dir` and atomically swaps
-    /// them into the live registry (zero-downtime hot reload).
+    /// them into the live registry (zero-downtime hot reload). Agents that an earlier call loaded
+    /// from `dir` and whose file is gone are removed (#135).
     pub fn reload_from_dir(&self, dir: impl AsRef<Path>) -> Result<usize, RagoError> {
         let dir = dir.as_ref();
         if !dir.exists() {
@@ -182,8 +204,7 @@ impl AgentRegistry {
             ))
         })?;
 
-        let mut next = (**self.agents.load()).clone();
-        let mut loaded = 0usize;
+        let mut loaded: Vec<RegisteredAgent> = Vec::new();
 
         for entry_res in entries {
             let entry = entry_res.map_err(|e| RagoError::InvalidSpec(e.to_string()))?;
@@ -207,12 +228,31 @@ impl AgentRegistry {
                 _ => continue,
             };
             let agent = (self.builder)(&spec)?;
-            next.insert(spec.id.clone(), RegisteredAgent { spec, agent });
-            loaded += 1;
+            loaded.push(RegisteredAgent { spec, agent });
         }
 
-        self.agents.store(Arc::new(next));
-        Ok(loaded)
+        let ids: BTreeSet<String> = loaded.iter().map(|r| r.spec.id.clone()).collect();
+        let gone: Vec<String> = {
+            let mut from_files = self
+                .from_files
+                .lock()
+                .map_err(|_| RagoError::Internal("agent registry lock poisoned".to_string()))?;
+            let before = from_files
+                .insert(dir.to_path_buf(), ids.clone())
+                .unwrap_or_default();
+            before.difference(&ids).cloned().collect()
+        };
+        self.agents.rcu(|current| {
+            let mut next = (**current).clone();
+            for id in &gone {
+                next.remove(id);
+            }
+            for entry in &loaded {
+                next.insert(entry.spec.id.clone(), entry.clone());
+            }
+            next
+        });
+        Ok(loaded.len())
     }
 
     /// Starts a filesystem watcher (`notify`) on `dir` that automatically triggers `reload_from_dir`

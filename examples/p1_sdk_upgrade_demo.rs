@@ -146,6 +146,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai_risk_tier: rago::AiRiskTier::Low,
         data_classification: rago::DataClassification::Level2Internal,
         strict_grounded: false,
+        ..Default::default()
     };
     spec.guardian.enabled = true;
 

@@ -12,5 +12,6 @@ pub use compaction::{
 pub use factory::AgentFactory;
 pub use memory_tools::{RecallMemoryTool, SaveMemoryTool, memory_tools};
 pub use runtime::{
-    Agent, DEFAULT_MAX_TOOL_OUTPUT_BYTES, DEFAULT_SESSION_HISTORY_LIMIT, ToolRegistry,
+    Agent, ClientHistoryPolicy, DEFAULT_MAX_TOOL_OUTPUT_BYTES, DEFAULT_SESSION_HISTORY_LIMIT,
+    ToolRegistry,
 };

@@ -122,6 +122,7 @@ async fn issue1_4_agent_spec_filters_tools_and_mcp_servers_and_errors_on_unknown
         ai_risk_tier: Default::default(),
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     };
     let spec_b = AgentSpec {
         id: "agent-b".to_string(),
@@ -185,6 +186,7 @@ async fn issue1_16_ngram_guard_allows_rag_quotes_and_blocks_protected_secret_ins
         ai_risk_tier: Default::default(),
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     };
 
     let mock = Arc::new(MockModel::new("openai", "m1"));
@@ -315,6 +317,7 @@ capabilities = ["external_write"]
         ai_risk_tier: Default::default(),
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     };
 
     let agent = Agent::new(spec, mock, tools, HookRegistry::new())
@@ -437,6 +440,7 @@ async fn issue1_9_21_23_25_26_28_from_messages_drop_cancel_graceful_max_turns_ze
         ai_risk_tier: Default::default(),
         data_classification: DataClassification::Level1Public,
         strict_grounded: false,
+        ..Default::default()
     };
     let cancel_agent = Agent::new(
         spec.clone(),
@@ -503,6 +507,7 @@ async fn issue1_9_21_23_25_26_28_from_messages_drop_cancel_graceful_max_turns_ze
         max_tokens: 100_000,
         max_cost_usd: 1.0,
         max_parallel_tools: 2,
+        ..Default::default()
     };
     let agent2 = Agent::new(spec2.clone(), mock.clone(), tools, HookRegistry::new())
         .with_tool_timeout(Some(Duration::from_millis(60)))

@@ -313,6 +313,7 @@ mod tests {
             ai_risk_tier: AiRiskTier::High,
             data_classification: rago_core::DataClassification::Level3Confidential,
             strict_grounded: false,
+            ..Default::default()
         }
     }
 

@@ -631,6 +631,20 @@ impl VectorStore for SqliteHybridStore {
         Ok(res.rows_affected())
     }
 
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError> {
+        let res = sqlx::query("DELETE FROM kb_vectors WHERE doc_id = ?1 AND tenant_id = ?2")
+            .bind(doc_id)
+            .bind(tenant_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| RagoError::Storage(format!("sqlite delete doc vectors failed: {e}")))?;
+        Ok(res.rows_affected())
+    }
+
     async fn delete_by_ids(&self, ids: &[String]) -> Result<u64, RagoError> {
         let mut removed = 0u64;
         for id in ids {

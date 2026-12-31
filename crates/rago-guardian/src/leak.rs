@@ -79,6 +79,18 @@ pub fn strip_public_sections(text: &str) -> String {
     out
 }
 
+/// Removes the public-section tags themselves, keeping their content, so models never see them.
+pub fn remove_public_markers(text: &str) -> String {
+    [
+        "<!-- RAGO_PUBLIC_START -->",
+        "<!-- RAGO_PUBLIC_END -->",
+        "[RAGO_PUBLIC_START]",
+        "[RAGO_PUBLIC_END]",
+    ]
+    .iter()
+    .fold(text.to_string(), |acc, tag| acc.replace(tag, ""))
+}
+
 impl NgramLeakGuard {
     pub fn from_system_prompt(system_prompt: &str, window_size: usize) -> Self {
         let window_size = window_size.clamp(4, 9);

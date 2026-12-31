@@ -18,7 +18,8 @@ Tài liệu này hướng dẫn triển khai Rago SDK & `rago-server` từ môi 
 
 ### 2.1 Chuẩn bị Hạ tầng
 1. **PostgreSQL 16+ (`PostgresStore` + tùy chọn `pgvector`):**
-   - `PostgresStore::connect(&database_url)` tự động chạy migration từ `crates/rago-storage/migrations/postgres/0001_init.sql` (tạo sẵn 6 bảng `sessions`, `messages`, `runs`, `run_checkpoints`, `memories`, `audit_logs` với cột `prev_hash`/`entry_hash` và index `(tenant_id, subject_id)`).
+   - `PostgresStore::connect(&database_url)` tự động chạy migration từ `crates/rago-storage/migrations/postgres/` (tạo sẵn 6 bảng `sessions`, `messages`, `runs`, `run_checkpoints`, `memories`, `audit_logs` với cột `prev_hash`/`entry_hash` và index `(tenant_id, subject_id)`).
+   - Bảng nằm trong schema riêng `rago`, nên dùng chung database với ứng dụng khác được. Đổi tên bằng `PostgresStore::from_pool(pool).with_schema("ten_schema")?`. Database tạo từ v0.4.0 trở về trước tiếp tục dùng các bảng đang có.
 2. **Vector DB:**
    - **Qdrant (khuyến nghị tốc độ cao qua gRPC):** mở cổng `6334` gRPC, kết nối bằng `QdrantStore::connect("http://qdrant:6334", "rago_docs")`.
    - **PostgreSQL `pgvector`:** bật extension `CREATE EXTENSION IF NOT EXISTS vector;` và dùng `PgVectorStore`.
@@ -27,6 +28,7 @@ Tài liệu này hướng dẫn triển khai Rago SDK & `rago-server` từ môi 
    export DATABASE_URL="postgres://rago_user:<strong-pass>@postgres:5432/rago"
    export OPENAI_API_KEY="sk-..."              # chỉ cần khi dùng Hybrid Cloud cho dữ liệu Cấp 1-2
    export RAGO_PLATFORM_CONFIG="/etc/rago/platform.enterprise.toml"
+   export RAGO_VAULT_KEY="<chuỗi ngẫu nhiên dài>"  # khoá mã hoá bộ che PII; mọi tiến trình dùng chung database phải đặt giống nhau
    export RUST_LOG="info,rago_server=info,rago_security=info"
    ```
 
@@ -101,15 +103,35 @@ Sau khi `rago-server` khởi chạy:
 - **OpenAPI 3.1 Spec tự động (`utoipa 6`):** `GET /openapi.json`
 - **Quản trị Agent nóng (`ArcSwap`):**
   - `GET /v1/agents`, `POST /v1/agents` (upsert `AgentSpec` ngay lập tức không gián đoạn request đang chạy).
-  - Hoặc sửa file `*.yaml`/`*.json` trong thư mục `server.agent_specs_dir` → `notify` tự động reload.
+  - `DELETE /v1/agents/{id}` gỡ agent; lượt đang chạy vẫn chạy xong. Agent còn file spec sẽ trở lại ở lần nạp kế tiếp.
+  - Hoặc thêm, sửa, xoá file `*.yaml`/`*.json` trong thư mục `server.agent_specs_dir` → `notify` tự động reload.
 - **Thực thi Agent & HITL:**
   - `POST /v1/runs` (`stream: false` trả kết quả/checkpoint; `stream: true` trả `stream_url`).
   - `GET /v1/runs/{id}/stream` (HTTP Server-Sent Events phát từng `RunEvent`).
   - `POST /v1/runs/{id}/approve` (`approve_once` | `approve_session` | `deny` + `feedback`).
+  - `GET /v1/runs?agent_id=&status=&created_from=&created_to=&limit=&offset=` và `GET /v1/runs/{id}/messages` để thống kê và xem lại từng lượt.
+- **Quản lý hội thoại:** `GET /v1/sessions`, `DELETE /v1/sessions/{id}`; đặt `session_retention_days = 90` trong `[server]` để tự xoá hội thoại không hoạt động.
 - **Right-to-Erasure (Luật BVDLCN 91/2025):**
   - `DELETE /v1/subjects/{id}` — xóa đồng bộ trên cả `Storage` (messages, checkpoints, memories, sessions) + `VectorStore` và ghi chứng thư `blake3` ẩn danh vào `audit_logs`.
 - **Polyglot External Gateway Bridge (Python / Go / Node / Java):**
   - `POST /v1/gateways/{channel_id}/webhook` và `POST /v1/gateways/{channel_id}/approval` kèm header `X-Rago-Signature` (HMAC-SHA256 hex).
+
+### 2.5 Khai báo tool trong `platform.toml`
+Agent chỉ dùng được tool có tên trong `tools` của spec (hoặc mọi tool khi spec không khai `tools`).
+
+```toml
+[tools]
+calculator = true
+searxng_url = "http://searxng.internal:8080" # bật tool web_search
+
+[[tools.http]]
+name = "get_order"
+description = "Tra một đơn hàng theo mã."
+url = "https://api.example.com/orders/{order_id}"
+headers = { Authorization = "Bearer ${ORDER_API_TOKEN}", X-User-Id = "{subject_id}" }
+parameters = [{ name = "order_id", required = true, description = "Mã đơn" }]
+response_pointer = "/data"
+```
 
 ---
 

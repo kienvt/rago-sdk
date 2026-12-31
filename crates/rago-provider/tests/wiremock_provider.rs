@@ -85,6 +85,8 @@ mod openai_tests {
             temperature: Some(0.1),
             max_output_tokens: Some(256),
             prompt_cache_key: Some("rago:default:calc_agent".to_string()),
+            tool_choice: None,
+            parallel_tool_calls: None,
             ..Default::default()
         };
 
@@ -151,7 +153,9 @@ mod openai_tests {
 
         while let Some(item) = stream.next().await {
             match item.unwrap() {
-                ModelStreamChunk::ThinkingDelta(_) | ModelStreamChunk::ThinkingSignature(_) => {}
+                ModelStreamChunk::ThinkingDelta(_)
+                | ModelStreamChunk::ThinkingSignature(_)
+                | ModelStreamChunk::ThinkingBlock(_) => {}
                 ModelStreamChunk::TextDelta(d) => text.push_str(&d),
                 ModelStreamChunk::ToolCall(tc) => calls.push(tc),
                 ModelStreamChunk::Usage(u) => total_tokens = u.total_tokens,

@@ -109,6 +109,10 @@ def _build_default_headers(
     return headers
 
 
+def _drop_none(**params: Any) -> dict[str, Any]:
+    return {name: value for name, value in params.items() if value is not None}
+
+
 def _raise_for_error(response: Any) -> None:
     if 200 <= response.status_code < 300:
         return
@@ -185,7 +189,7 @@ class RagoClient:
     ) -> Any:
         resp = self._client.request(method, path, params=params, json=json_body)
         _raise_for_error(resp)
-        return resp.json()
+        return resp.json() if resp.content else None
 
     # ── Health & Agents ──────────────────────────────────────────────
 
@@ -200,6 +204,9 @@ class RagoClient:
 
     def upsert_agent(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         return self._request_json("POST", "/v1/agents", json_body=spec)
+
+    def delete_agent(self, agent_id: str) -> None:
+        self._request_json("DELETE", f"/v1/agents/{quote(agent_id, safe='')}")
 
     # ── Runs & Sessions ──────────────────────────────────────────────
 
@@ -225,11 +232,43 @@ class RagoClient:
         *,
         session_id: Optional[str] = None,
         limit: int = 50,
+        offset: int = 0,
+        subject_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        status: Optional[str] = None,
+        created_from: Optional[str] = None,
+        created_to: Optional[str] = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"limit": limit}
-        if session_id is not None:
-            params["session_id"] = session_id
+        """``created_from`` (inclusive) and ``created_to`` (exclusive) are RFC 3339 times."""
+        params = _drop_none(
+            session_id=session_id,
+            limit=limit,
+            offset=offset,
+            subject_id=subject_id,
+            agent_id=agent_id,
+            status=status,
+            created_from=created_from,
+            created_to=created_to,
+        )
         return self._request_json("GET", "/v1/runs", params=params)
+
+    def list_run_messages(self, run_id: str) -> dict[str, Any]:
+        return self._request_json(
+            "GET", f"/v1/runs/{quote(run_id, safe='')}/messages"
+        )
+
+    def list_sessions(
+        self,
+        *,
+        subject_id: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params = _drop_none(subject_id=subject_id, limit=limit, offset=offset)
+        return self._request_json("GET", "/v1/sessions", params=params)
+
+    def delete_session(self, session_id: str) -> None:
+        self._request_json("DELETE", f"/v1/sessions/{quote(session_id, safe='')}")
 
     def get_run(self, run_id: str) -> dict[str, Any]:
         return self._request_json("GET", f"/v1/runs/{quote(run_id, safe='')}")
@@ -434,7 +473,7 @@ class AsyncRagoClient:
     ) -> Any:
         resp = await self._client.request(method, path, params=params, json=json_body)
         _raise_for_error(resp)
-        return resp.json()
+        return resp.json() if resp.content else None
 
     async def health(self) -> dict[str, Any]:
         return await self._request_json("GET", "/healthz")
@@ -447,6 +486,9 @@ class AsyncRagoClient:
 
     async def upsert_agent(self, spec: Mapping[str, Any]) -> dict[str, Any]:
         return await self._request_json("POST", "/v1/agents", json_body=spec)
+
+    async def delete_agent(self, agent_id: str) -> None:
+        await self._request_json("DELETE", f"/v1/agents/{quote(agent_id, safe='')}")
 
     async def create_run(
         self,
@@ -470,11 +512,43 @@ class AsyncRagoClient:
         *,
         session_id: Optional[str] = None,
         limit: int = 50,
+        offset: int = 0,
+        subject_id: Optional[str] = None,
+        agent_id: Optional[str] = None,
+        status: Optional[str] = None,
+        created_from: Optional[str] = None,
+        created_to: Optional[str] = None,
     ) -> dict[str, Any]:
-        params: dict[str, Any] = {"limit": limit}
-        if session_id is not None:
-            params["session_id"] = session_id
+        """``created_from`` (inclusive) and ``created_to`` (exclusive) are RFC 3339 times."""
+        params = _drop_none(
+            session_id=session_id,
+            limit=limit,
+            offset=offset,
+            subject_id=subject_id,
+            agent_id=agent_id,
+            status=status,
+            created_from=created_from,
+            created_to=created_to,
+        )
         return await self._request_json("GET", "/v1/runs", params=params)
+
+    async def list_run_messages(self, run_id: str) -> dict[str, Any]:
+        return await self._request_json(
+            "GET", f"/v1/runs/{quote(run_id, safe='')}/messages"
+        )
+
+    async def list_sessions(
+        self,
+        *,
+        subject_id: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        params = _drop_none(subject_id=subject_id, limit=limit, offset=offset)
+        return await self._request_json("GET", "/v1/sessions", params=params)
+
+    async def delete_session(self, session_id: str) -> None:
+        await self._request_json("DELETE", f"/v1/sessions/{quote(session_id, safe='')}")
 
     async def get_run(self, run_id: str) -> dict[str, Any]:
         return await self._request_json("GET", f"/v1/runs/{quote(run_id, safe='')}")

@@ -31,6 +31,13 @@ static BANK_ACCT_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r"\b\
 static VN_PHONE_RE: LazyLock<Option<Regex>> =
     LazyLock::new(|| Regex::new(r"(?:\+84|\b0)(?:3|5|7|8|9)(?:[\s.-]?\d){8}\b").ok());
 
+/// Digits read out one by one ("không chín một hai…"), as speech recognition transcribes them (#139).
+/// At least four in a row; shorter runs are ordinary counting words.
+static SPOKEN_DIGITS_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    const DIGIT: &str = "(?:không|một|mốt|hai|ba|bốn|tư|năm|lăm|sáu|bảy|bẩy|tám|chín)";
+    Regex::new(&format!(r"(?i)\b{DIGIT}(?:[\s,.-]+{DIGIT}){{3,}}\b")).ok()
+});
+
 /// Dual-toggle configuration for the Vietnam PII Pack (Luật BVDLCN 91/2025/QH15).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VnPiiConfig {
@@ -250,6 +257,35 @@ impl PiiDetectorPlugin for VnPiiDetectorPlugin {
             }
         }
 
+        // 7. Số đọc bằng lời: từ 6 chữ số trở lên, hoặc từ 4 chữ số khi ngay trước đó nhắc tới mã.
+        if let Some(re) = SPOKEN_DIGITS_RE.as_ref() {
+            for m in re.find_iter(text) {
+                let ctx = preceding_context_lower(text, m.start(), 48);
+                let is_code = has_any_keyword(
+                    &ctx,
+                    &[
+                        "otp",
+                        "mã pin",
+                        "mật khẩu",
+                        "mã xác thực",
+                        "mã xác nhận",
+                        "cvv",
+                    ],
+                );
+                if is_code || m.as_str().split_whitespace().count() >= 6 {
+                    spans.push(PiiSpan {
+                        byte_range: m.start()..m.end(),
+                        entity_type: if is_code {
+                            "SECRET_OTP".to_string()
+                        } else {
+                            "VN_SPOKEN_NUMBER".to_string()
+                        },
+                        confidence: 0.9,
+                    });
+                }
+            }
+        }
+
         // Guarantee every returned byte range aligns with UTF-8 char boundaries.
         spans.retain(|s| {
             s.byte_range.start < s.byte_range.end
@@ -295,6 +331,18 @@ mod tests {
         assert!(
             neg_spans.is_empty(),
             "expected zero false positives, got {neg_spans:?}"
+        );
+
+        // Digits read out loud, as transcribed by speech recognition.
+        let spoken = plugin.detect("Số em là không chín một hai ba bốn năm sáu bảy tám ạ");
+        assert_eq!(spoken.len(), 1);
+        assert_eq!(spoken[0].entity_type, "VN_SPOKEN_NUMBER");
+        let code = plugin.detect("mã OTP là bốn tám hai chín một ba");
+        assert_eq!(code[0].entity_type, "SECRET_OTP");
+        assert!(
+            plugin
+                .detect("Nhà em có hai ba người, năm nay không đi")
+                .is_empty()
         );
 
         // Runtime toggle disabled -> empty.

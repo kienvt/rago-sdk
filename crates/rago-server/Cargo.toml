@@ -2,6 +2,7 @@
 name = "rago-server"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [lints]
@@ -17,6 +18,7 @@ gov-vn = ["enterprise", "dep:rago-gov-vn"]
 rago-core.workspace = true
 rago-agent.workspace = true
 rago-agui.workspace = true
+rago-harness.workspace = true
 rago-knowledge.workspace = true
 rago-provider.workspace = true
 rago-security.workspace = true

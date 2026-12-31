@@ -58,27 +58,29 @@ pub use rago_acp::{
     StopReason,
 };
 pub use rago_agent::{
-    Agent, AgentFactory, AsyncContextCompactor, ContextCompactor, LlmSummarizationCompactor,
-    RecallMemoryTool, SaveMemoryTool, SlidingWindowCompactor, ToolRegistry, memory_tools,
+    Agent, AgentFactory, AsyncContextCompactor, ClientHistoryPolicy, ContextCompactor,
+    LlmSummarizationCompactor, RecallMemoryTool, SaveMemoryTool, SlidingWindowCompactor,
+    ToolRegistry, memory_tools,
 };
 #[cfg(feature = "agui")]
 pub use rago_agui::{
-    AgUiAdapter, AgUiContext, AgUiEvent, AgUiEventTranslator, AgUiMessage, AgUiRole,
-    AgUiTargetResolver, AgUiTool, AgUiToolCall, AgUiToolFunction, FrontendToolProxy, JsonPatchOp,
-    RunAgentInput, StaticMemberResolver, agui_input_to_rago, agui_input_to_rago_input,
-    compute_json_patch, encode_sse_data, parse_sse_data, translate_run_stream,
+    AgUiAdapter, AgUiContext, AgUiEvent, AgUiEventTranslator, AgUiInterrupt, AgUiMessage,
+    AgUiResume, AgUiResumeStatus, AgUiRole, AgUiRunOutcome, AgUiTargetResolver, AgUiTool,
+    AgUiToolCall, AgUiToolFunction, FrontendToolProxy, JsonPatchOp, RunAgentInput,
+    StaticMemberResolver, agui_input_to_rago, agui_input_to_rago_input, compute_json_patch,
+    encode_sse_data, parse_sse_data, translate_run_stream,
 };
 pub use rago_core::{
     AgentMiddleware, AgentSpec, AiRiskTier, AuditExporter, AuditRecord, BudgetSpec,
     ComplianceDirective, ComplianceHook, ComplianceIncident, ContentPart, DataClassification,
-    EmbeddingModel, ErasureReport, GuardianSpec, HookRegistry, KnowledgeQuery, Member,
-    MemoryRecord, Message, MetadataFilter, MockModel, Model, ModelRequest, ModelResponse,
-    ModelRouterHook, ModelSpec, ModelStreamChunk, NoOpAuditExporter, NoOpComplianceHook,
-    NoOpModelRouter, NoOpPiiDetector, NoOpRagFilter, PiiDetectorPlugin, PiiSpan, Principal,
-    ProviderErrorCode, RagFilterHook, RagoError, Role, RouteDecision, RouteRequest, RunCheckpoint,
-    RunContext, RunEvent, RunInput, RunOutput, Storage, StructuredOutputSpec, TaintLevel,
-    TeamModeSpec, TeamSpec, TokenUsage, Tool, ToolCallRequest, ToolCapability, ToolDefinition,
-    ToolOutput, WorkflowSpec,
+    EmbeddingModel, ErasureReport, EventVisibilitySpec, GuardianSpec, HistorySpec, HookRegistry,
+    KnowledgeQuery, Member, MemoryRecord, Message, MetadataFilter, MockModel, Model, ModelRequest,
+    ModelResponse, ModelRouterHook, ModelSpec, ModelStreamChunk, NoOpAuditExporter,
+    NoOpComplianceHook, NoOpModelRouter, NoOpPiiDetector, NoOpRagFilter, PiiDetectorPlugin,
+    PiiSpan, Principal, ProviderErrorCode, RagFilterHook, RagoError, Role, RouteDecision,
+    RouteRequest, RunCheckpoint, RunContext, RunEvent, RunInput, RunOutput, RunQuery, RunRecord,
+    SessionSummary, Storage, StructuredOutputSpec, TaintLevel, TeamModeSpec, TeamSpec, TokenUsage,
+    Tool, ToolCallRequest, ToolCapability, ToolChoice, ToolDefinition, ToolOutput, WorkflowSpec,
 };
 #[cfg(feature = "eval")]
 pub use rago_eval::{
@@ -98,11 +100,15 @@ pub use rago_gateway_sdk::{
 pub use rago_guardian::{GuardedSession, GuardianConfig, MaskVault, ScrubAction, UnmaskPolicy};
 #[cfg(feature = "ml-guard")]
 pub use rago_guardian::{MlClassifier, MlGuardConfig, MlInjectionGuard, OnnxInjectionClassifier};
+#[cfg(all(feature = "harness", feature = "postgres"))]
+pub use rago_harness::PostgresReadOnlyTool;
 #[cfg(feature = "harness")]
 pub use rago_harness::{
-    BashAstInspector, BubblewrapSandbox, DirectSandbox, HarnessContext, SandboxBackend,
-    SandboxExecOutput, SandboxExecSpec, SeatbeltSandbox, WorkspaceJail, all_harness_tools,
-    default_os_sandbox,
+    BashAstInspector, BubblewrapSandbox, CalculatorTool, CsvInspectTool, DirectSandbox,
+    HarnessContext, HttpApiTool, HttpApiToolSpec, HttpFetchTool, HttpParamLocation, HttpParamSpec,
+    SandboxBackend, SandboxExecOutput, SandboxExecSpec, SearxngSearch, SeatbeltSandbox,
+    SqlReadOnlyTool, TavilySearch, WebSearchProvider, WebSearchResult, WebSearchTool,
+    WorkspaceJail, all_harness_tools, default_os_sandbox,
 };
 #[cfg(feature = "docker-sandbox")]
 pub use rago_harness::{DockerSandbox, DockerSandboxConfig};
@@ -132,6 +138,8 @@ pub use rago_knowledge::{
 pub use rago_knowledge::{
     CompiledPgFilter, PgBindValue, PgVectorStore, PostgresGraphStore, compile_pg_filter,
 };
+#[cfg(feature = "office")]
+pub use rago_knowledge::{DocxLoader, SpreadsheetLoader};
 #[cfg(feature = "milvus")]
 pub use rago_knowledge::{MilvusStore, compile_milvus_filter};
 #[cfg(feature = "neo4j")]
@@ -147,8 +155,6 @@ pub use rago_mcp::{
     FnPiiMasker, KbMcpServer, McpClient, McpManager, McpOAuthConfig, McpServerConfig,
     McpToolAdapter, McpTransportConfig, NoOpPiiMasker, PiiMasker,
 };
-#[cfg(feature = "provider-openai-compat")]
-pub use rago_provider::OpenAiCompatEmbeddingModel;
 #[cfg(feature = "provider-anthropic")]
 pub use rago_provider::{AnthropicConfig, AnthropicMessagesModel};
 pub use rago_provider::{
@@ -156,6 +162,8 @@ pub use rago_provider::{
 };
 #[cfg(feature = "provider-gemini")]
 pub use rago_provider::{GeminiConfig, GeminiEmbeddingModel, GeminiModel};
+#[cfg(feature = "provider-openai-compat")]
+pub use rago_provider::{OpenAiCompatEmbeddingModel, ThinkTagMode};
 #[cfg(feature = "security")]
 pub use rago_security::{
     ApprovalDecision, AuditSink, BudgetSnapshot, BudgetTracker, CircuitBreaker, PolicyAction,

@@ -83,6 +83,7 @@ impl DelegateToMemberTool {
             max_tokens: snap.max_tokens.saturating_sub(snap.tokens_used),
             max_cost_usd: snap.remaining_cost_usd(),
             max_parallel_tools: 4,
+            max_tool_calls: snap.remaining_tool_calls(),
         };
         let mut tool = Self::from_budget_spec(members, spec)?;
         tool.observer_budget = Some(budget);
@@ -984,13 +985,20 @@ async fn execute_swarm(
     tx: &mpsc::Sender<Result<RunEvent, RagoError>>,
 ) -> Result<(), RagoError> {
     let taint = parent_ctx.taint;
+    // #130: hand-offs replay this transcript to every member as swarm-owned history, so anything a
+    // client could forge must be removed before the first hop.
+    let history = if input.client_history {
+        rago_core::strip_unverified_client_parts(input.history, |_| false)
+    } else {
+        input.history
+    };
     execute_swarm_loop(
         swarm,
         parent_ctx,
         input.message.clone(),
         swarm.entry_member_id.clone(),
         input.message,
-        input.history,
+        history,
         Vec::new(),
         0,
         TokenUsage::default(),

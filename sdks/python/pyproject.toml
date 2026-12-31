@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rago-client"
-version = "0.1.0"
+version = "0.5.0"
 description = "Lightweight Python REST, SSE, and AG-UI 1.0 client for rago-server (Rago SDK)."
 readme = "README.md"
 license = { text = "Apache-2.0" }

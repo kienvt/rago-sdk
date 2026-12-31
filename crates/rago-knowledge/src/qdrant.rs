@@ -219,6 +219,28 @@ impl VectorStore for QdrantStore {
         Ok(1)
     }
 
+    async fn delete_by_doc_for_tenant(
+        &self,
+        tenant_id: &str,
+        doc_id: &str,
+    ) -> Result<u64, RagoError> {
+        let filter = Filter::must([
+            Condition::matches("_rago_doc_id".to_string(), doc_id.to_string()),
+            Condition::matches("tenant_id".to_string(), tenant_id.to_string()),
+        ]);
+        self.client
+            .delete_points(
+                DeletePointsBuilder::new(&self.collection)
+                    .points(filter)
+                    .wait(true),
+            )
+            .await
+            .map_err(|e| {
+                RagoError::Storage(format!("Qdrant delete_by_doc_for_tenant failed: {e}"))
+            })?;
+        Ok(1)
+    }
+
     async fn delete_by_doc(&self, doc_id: &str) -> Result<u64, RagoError> {
         let filter = Filter::must([Condition::matches(
             "_rago_doc_id".to_string(),

@@ -87,6 +87,7 @@ fn gov_spec(risk_tier: AiRiskTier, strict_grounded: bool) -> AgentSpec {
         ai_risk_tier: risk_tier,
         data_classification: DataClassification::Level1Public,
         strict_grounded,
+        ..Default::default()
     }
 }
 
